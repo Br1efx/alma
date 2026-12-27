@@ -102,12 +102,11 @@ var (
 	roomHumanActiveWindow = 10 * time.Minute
 	// roomRouteTimeout bounds the routing call for a message naming bots.
 	roomRouteTimeout = 8 * time.Second
-	// roomRestartWithin: a member the owner speaks to again this soon after
-	// it began starts over, reading both messages at once. Later than that
-	// its turn is worth more than the wait: it finishes, and what the owner
-	// added is read with the draft (HELD) or right after it. Starting over
-	// every time, a local model that needs two minutes never answered an
-	// owner who writes once a minute (#701).
+	// roomRestartWithin: a member that was only talking with teammates (not
+	// already answering the owner) and has just begun stops when the owner
+	// speaks; later than that its turn is worth more than the wait and it
+	// finishes (HELD against the owner's word). A member already answering the
+	// owner is never interrupted by a follow-up unless told to stop (#701).
 	roomRestartWithin = 15 * time.Second
 	// roomRoutedPoll: a finished draft waits for the owner's newest message
 	// to be routed, looking this often.
@@ -805,14 +804,15 @@ func (o *Orchestrator) cancelRoomLanesExcept(roomID, exceptBotID string, markPau
 // to stop. It returns how many were stopped and how many go on.
 //
 // Stopping them all, as this used to, lost answers: "@a …" then "@b …" and
-// a never answered, and a slow model spoken to once a minute began again
-// each time (#701). Cumora never stops a turn for a message. So:
+// a never answered, and a slow model spoken to again mid-turn never got to
+// finish (#701). Cumora never stops a turn for a message. So:
 //
-//   - one it is for begins again when its turn is young or the word is
-//     "stop", else it finishes and reads the word next;
-//   - one it is not for that still owes the owner an answer goes on;
-//   - one that was only talking with teammates stops, unless it has been at
-//     it for long: that is work, and its draft is HELD against the word.
+//   - one that already owes the owner an answer goes on unless the word is
+//     "stop" for it — if the new word is also for it, it finishes its turn
+//     and reads the follow-up via HELD or its next turn instead of being
+//     cancelled mid-generation;
+//   - one that was only talking with teammates stops when its turn is young,
+//     else it finishes and its draft is HELD against the word.
 //
 // The caller wakes those it is for. o.mu is held.
 func (o *Orchestrator) ownerSpokeLocked(roomID string, members []BotProfile, only []string, stop bool) (stopped, kept int) {
@@ -832,7 +832,7 @@ func (o *Orchestrator) ownerSpokeLocked(roomID string, members []BotProfile, onl
 		if owes && r.owed.Before(since) {
 			since = r.owed
 		}
-		if r.cancel != nil && !(forIt && stop) && now.Sub(since) >= roomRestartWithin {
+		if r.cancel != nil && !(forIt && stop) && (owes || now.Sub(since) >= roomRestartWithin) {
 			kept++
 			continue
 		}
@@ -2107,8 +2107,8 @@ var (
 
 // roomNoMentions is text without the members' names it calls.
 func roomNoMentions(text string, members []BotProfile) string {
-	rs := foldMention(text)
-	for _, m := range slices.Backward(findMentions(rs, members)) {
+	rs, ms := resolveMentions(text, members)
+	for _, m := range slices.Backward(ms) {
 		rs = slices.Delete(rs, m.at, m.end)
 	}
 	return string(rs)
@@ -2118,7 +2118,7 @@ func roomNoMentions(text string, members []BotProfile) string {
 // is how people say whom they are talking to, and has no words that may
 // mean the rest of the room too.
 func roomOpensWithName(text string, members []BotProfile, wide bool) bool {
-	ms := findMentions(foldMention(strings.TrimSpace(text)), members)
+	_, ms := resolveMentions(strings.TrimSpace(text), members)
 	return !wide && len(ms) > 0 && ms[0].at == 0
 }
 

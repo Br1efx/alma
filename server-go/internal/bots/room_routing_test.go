@@ -209,22 +209,97 @@ func TestRoomSlowBotAnswersAnOwnerWhoKeepsWriting(t *testing.T) {
 	}
 }
 
-// A second word soon after the first starts the turn over, reading both.
-func TestRoomQuickSecondWordStartsOver(t *testing.T) {
+// A second word for the same bot does not cancel its in-flight turn even when
+// sent right away: the turn finishes, is HELD once to read the follow-up, and
+// answers without losing work (#701).
+func TestRoomFollowUpContinuesWithoutCancelling(t *testing.T) {
 	g := newGroupFixture(t)
 	s := g.slow("W1", "W2")
 	g.owner(t, "@developer W1")
 	g.waitTurns(t, 1)
 	g.owner(t, "@developer W2")
-	turns := func() int { return len(g.turns()) }
-	waitForCondition(t, 2*time.Second, func() bool { return turns() == 2 })
-	if n := s.stopped.Load(); n != 1 {
-		t.Fatalf("%d turn(s) stopped, want 1", n)
+	time.Sleep(30 * time.Millisecond)
+	if n := s.stopped.Load(); n != 0 {
+		t.Fatalf("%d turn(s) stopped by follow-up to the same bot, want 0", n)
+	}
+	s.let(1) // W1 draft is HELD against W2; dev rethinks with W2
+	g.waitTurns(t, 2)
+	if n := s.stopped.Load(); n != 0 {
+		t.Fatalf("%d turn(s) stopped after HELD rethink, want 0", n)
 	}
 	s.let(1)
 	g.settle(t)
 	if got, want := postTexts(g.posts()), []string{"developer answers W2"}; !slices.Equal(got, want) {
 		t.Fatalf("posts = %q, want %q", got, want)
+	}
+	g.orch.mu.Lock()
+	defer g.orch.mu.Unlock()
+	for _, r := range g.orch.rooms[g.room.ThreadID].runners {
+		if !r.owed.IsZero() || !r.owedNext.IsZero() {
+			t.Fatalf("a bot still owes an answer after the room settled: %+v", r.slug)
+		}
+	}
+}
+
+// An unmentioned owner follow-up while one bot is already answering the owner
+// does not cancel that bot's in-flight turn either (#701).
+func TestRoomUnmentionedFollowUpKeepsInFlightBot(t *testing.T) {
+	g := newGroupFixture(t)
+	s := g.slow("W1")
+	g.owner(t, "@developer W1")
+	g.waitTurns(t, 1)
+	g.owner(t, "顺便再补充个细节")
+	g.waitTurns(t, 3) // alma and designer wake on the unmentioned follow-up
+	if n := s.stopped.Load(); n != 0 {
+		t.Fatalf("%d turn(s) stopped by unmentioned follow-up, want 0", n)
+	}
+	s.let(8)
+	g.settle(t)
+	if got, want := postTexts(g.posts()), []string{"developer answers W1"}; !slices.Equal(got, want) {
+		t.Fatalf("posts = %q, want %q", got, want)
+	}
+}
+
+// An inline reference chip wrapping a bot mention (such as an accidental
+// crystal pick on "@磐石叫你呢") still routes to that bot instead of waking
+// everyone when the router times out (#701).
+func TestRoomRoutingInlineReferenceChipOnRouterTimeout(t *testing.T) {
+	g := newGroupFixture(t)
+	members := g.orch.memberProfiles(g.ctx, g.room)
+	for i := range members {
+		if members[i].ID == g.dev.ID {
+			members[i].Name = "磐石 🪨"
+		}
+	}
+	dev := []string{g.dev.ID}
+	cases := []struct {
+		text  string
+		asked bool
+		none  []string // router timed out ("")
+	}{
+		{"@[磐石叫你呢](alma://crystal/c1)", false, dev},
+		{"@[磐石](alma://crystal/c1) 叫你呢", false, dev},
+		{"请 @[磐石叫你呢](alma://crystal/c1)", true, dev},
+		{"@[磐石](alma://crystal/c1) 大家觉得呢", true, nil},
+		{"@developer 看下 @[Alma](alma://crystal/c1)", false, dev},
+		{"看下 @[Alma](alma://thread/t1)", false, nil},
+		{"看下 @[developer.go](alma://file/src/developer.go)", false, nil},
+	}
+	for _, c := range cases {
+		var calls atomic.Int32
+		g.set(func(h *fakeHost) {
+			h.smallFn = func(string, string) string { calls.Add(1); return "" }
+		})
+		got := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, c.text, RoomLine{})
+		if !slices.Equal(got, c.none) || (got == nil) != (c.none == nil) {
+			t.Errorf("%q on router timeout: wakes %v, want %v", c.text, got, c.none)
+		}
+		if asked := calls.Load() > 0; asked != c.asked {
+			t.Errorf("%q: router asked = %v, want %v", c.text, asked, c.asked)
+		}
+	}
+	if !roomStopRE.MatchString(roomNoMentions("@[磐石](alma://crystal/c1) 停", members)) {
+		t.Errorf("stop word after inline mention chip was not recognized")
 	}
 }
 

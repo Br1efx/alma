@@ -102,7 +102,7 @@ func TestRoomLeftoverTurnIsStoppedForTheNextWake(t *testing.T) {
 	})
 	g.owner(t, "@"+g.des.Slug+" 画一个图标")
 	g.waitDesigns(t, 1)
-	g.owner(t, "@"+g.des.Slug+" 用什么颜色？")
+	g.owner(t, "@"+g.des.Slug+" 停，用什么颜色？")
 	g.settle(t)
 	turns := g.turnsOf(g.des.ID)
 	if len(turns) != 2 || !strings.Contains(turns[1], "用什么颜色") {
@@ -131,7 +131,7 @@ func TestRoomLeftoverAnswerIsNotTheNextTurns(t *testing.T) {
 	})
 	g.owner(t, "@"+g.des.Slug+" 画一个图标")
 	g.waitDesigns(t, 1)
-	g.owner(t, "@"+g.des.Slug+" 用什么颜色？")
+	g.owner(t, "@"+g.des.Slug+" 停，用什么颜色？")
 	time.Sleep(40 * time.Millisecond) // the new wake is waiting for the lane
 	if n := len(g.turnsOf(g.des.ID)); n != 1 {
 		t.Fatalf("%d turns with the lane still held", n)
@@ -163,7 +163,7 @@ func TestRoomStuckLaneIsReplaced(t *testing.T) {
 	g.owner(t, "@"+g.des.Slug+" 画一个图标")
 	g.waitDesigns(t, 1)
 	old := g.host.laneOf(g.room.ThreadID, g.des.ID)
-	g.owner(t, "@"+g.des.Slug+" 用什么颜色？")
+	g.owner(t, "@"+g.des.Slug+" 停，用什么颜色？")
 	waitForCondition(t, 5*time.Second, func() bool { return len(g.postsOf(g.des.ID)) == 1 })
 	if lane := g.host.laneOf(g.room.ThreadID, g.des.ID); lane == old || lane == "" {
 		t.Fatalf("lane %q, the stuck one was %q", lane, old)
@@ -232,7 +232,7 @@ func TestRoomTurnStoppedBeforeItsMessageLosesNothing(t *testing.T) {
 			return "好的"
 		}))
 	})
-	for i, say := range []string{"画一个图标", "要圆角", "用蓝色"} {
+	for i, say := range []string{"画一个图标", "停，要圆角", "停，用蓝色"} {
 		g.owner(t, "@"+g.des.Slug+" "+say)
 		g.waitDesigns(t, i+1)
 	}

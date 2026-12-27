@@ -131,3 +131,32 @@ func TestRoomRoutesChineseName(t *testing.T) {
 		t.Errorf("@all narrowed to %v", only)
 	}
 }
+
+func TestMentionInlineReferenceChip(t *testing.T) {
+	team := mentionTeam()
+	for _, c := range []struct {
+		text string
+		want []string
+	}{
+		// Accidental crystal/memory/snippet reference pick wrapping a bot mention (#701).
+		{"@[磐石叫你呢](alma://crystal/c1)", []string{"architect"}},
+		{"@[磐石](alma://crystal/c1) 叫你呢", []string{"architect"}},
+		{"@[磐石 🪨](alma://crystal/c1) 看下", []string{"architect"}},
+		{"请 @[磐石](alma://crystal/c1) 看一下", []string{"architect"}},
+		{"@[architect](alma://crystal/c1)look", []string{"architect"}},
+		{"@[磐石](alma://memory/m1) 查一下", []string{"architect"}},
+		{"@[磐石](alma://snippet/s1) 查一下", []string{"architect"}},
+		{"@[architect](alma://bot/architect) 看下", []string{"architect"}},
+		{"＠[磐石叫你呢](alma://crystal/c1)", []string{"architect"}},
+		// Plain mentions take precedence over knowledge chips; structured refs are ignored.
+		{"@鏨子 看下 @[磐石](alma://crystal/c1)", []string{"chisel"}},
+		{"看下 @[architect.go](alma://file/src/architect.go)", nil},
+		{"看看 @[Alma](alma://thread/t1)", nil},
+		{"看看 @[Alma](alma://project/p1)", nil},
+		{"@[磐石](https://example.com)", nil},
+	} {
+		if got := botIDs(ExtractMentionedBots(c.text, team, "", len(team), false)); !slices.Equal(got, c.want) {
+			t.Errorf("%q names %v, want %v", c.text, got, c.want)
+		}
+	}
+}

@@ -34,8 +34,7 @@ func ExtractMentionedBots(text string, candidates []BotProfile, excludeBotID str
 	usable := func(b BotProfile) bool {
 		return b.Enabled && (excludeBotID == "" || b.ID != excludeBotID)
 	}
-	rs := foldMention(text)
-	found := findMentions(rs, candidates)
+	rs, found := resolveMentions(text, candidates)
 	if slices.ContainsFunc(found, func(m mention) bool { return m.all }) {
 		out := make([]BotProfile, 0, len(candidates))
 		for _, bot := range candidates {
@@ -98,6 +97,118 @@ func ExtractMentionedBots(text string, candidates []BotProfile, excludeBotID str
 // candidate's own name.
 func mentionsAll(text string, candidates []BotProfile) bool {
 	return slices.ContainsFunc(findMentions(foldMention(text), candidates), func(m mention) bool { return m.all })
+}
+
+// resolveMentions folds text and finds its "@name" mentions. Plain "@name"
+// mentions (plus explicit "@[label](alma://bot/...)") are resolved first; when
+// none match, inline text/knowledge reference chips such as
+// "@[磐石叫你呢](alma://crystal/...)" are unwrapped to "@label" and scanned so an
+// accidental picker selection on "@name..." still routes to that bot, while
+// structured resource links (file, thread, project, ...) are left alone (#701).
+func resolveMentions(text string, candidates []BotProfile) ([]rune, []mention) {
+	rs := foldMention(text)
+	if hasInlineChip(rs) {
+		rs = unwrapMentionChips(rs, true)
+	}
+	found := findMentions(rs, candidates)
+	if len(found) > 0 || !hasInlineChip(rs) {
+		return rs, found
+	}
+	unwrapped := unwrapMentionChips(rs, false)
+	if slices.Equal(unwrapped, rs) {
+		return rs, nil
+	}
+	var botOnly []mention
+	for _, m := range findMentions(unwrapped, candidates) {
+		if len(m.bots) > 0 {
+			botOnly = append(botOnly, m)
+		}
+	}
+	if len(botOnly) > 0 {
+		return unwrapped, botOnly
+	}
+	return rs, nil
+}
+
+func hasInlineChip(rs []rune) bool {
+	for i := 0; i+1 < len(rs); i++ {
+		if rs[i] == '@' && rs[i+1] == '[' {
+			return true
+		}
+	}
+	return false
+}
+
+func unwrapMentionChipKind(kind string, botOnly bool) bool {
+	if botOnly {
+		return kind == "bot"
+	}
+	switch kind {
+	case "bot", "agent", "crystal", "memory", "snippet", "scratch", "bundle", "rearview":
+		return true
+	}
+	return false
+}
+
+var inlineAlmaPrefix = []rune("(alma://")
+
+// matchInlineChip parses "@[label](alma://<kind>/<id>)" at rs[i] (after
+// foldMention has lowercased and normalized "@").
+func matchInlineChip(rs []rune, i int) (label []rune, kind string, end int, ok bool) {
+	if i+2 >= len(rs) || rs[i] != '@' || rs[i+1] != '[' {
+		return nil, "", 0, false
+	}
+	j := i + 2
+	for j < len(rs) && rs[j] != ']' {
+		if rs[j] == '\n' || j-(i+2) >= 200 {
+			return nil, "", 0, false
+		}
+		j++
+	}
+	if j == i+2 || j >= len(rs) {
+		return nil, "", 0, false
+	}
+	uStart := j + 1
+	if uStart+len(inlineAlmaPrefix) >= len(rs) || !slices.Equal(rs[uStart:uStart+len(inlineAlmaPrefix)], inlineAlmaPrefix) {
+		return nil, "", 0, false
+	}
+	uStart += len(inlineAlmaPrefix)
+	k := uStart
+	for k < len(rs) && rs[k] != ')' {
+		if rs[k] == '(' || rs[k] == '\n' || unicode.IsSpace(rs[k]) {
+			return nil, "", 0, false
+		}
+		k++
+	}
+	if k >= len(rs) {
+		return nil, "", 0, false
+	}
+	rest := rs[uStart:k]
+	slash := slices.Index(rest, '/')
+	if slash <= 0 || slash >= len(rest)-1 {
+		return nil, "", 0, false
+	}
+	return rs[i+2 : j], string(rest[:slash]), k + 1, true
+}
+
+func unwrapMentionChips(rs []rune, botOnly bool) []rune {
+	out := make([]rune, 0, len(rs))
+	for i := 0; i < len(rs); {
+		if rs[i] == '@' {
+			if label, kind, end, ok := matchInlineChip(rs, i); ok && unwrapMentionChipKind(kind, botOnly) {
+				out = append(out, '@')
+				out = append(out, label...)
+				if len(label) > 0 && isSpacedWord(label[len(label)-1]) && end < len(rs) && isSpacedWord(rs[end]) {
+					out = append(out, ' ')
+				}
+				i = end
+				continue
+			}
+		}
+		out = append(out, rs[i])
+		i++
+	}
+	return out
 }
 
 // findMentions reads every "@" of a folded text. Of the names that fit at
