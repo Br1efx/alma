@@ -1943,18 +1943,27 @@ When you are unsure, answer "each". Waking an extra agent costs tokens; failing 
 Respond ONLY with a single JSON object: {"responseMode": "me"|"each"}.`
 
 // routeRoomMessage is who a human message wakes: nil for everyone, else
-// the bots it names, or with no names those whose messages it replies to,
-// when the router says it is aimed at them (Cumora routing.ts: @all, no
-// names, or everyone named → each; unsure → each). msg is the message's
+// the bots it explicitly @mentions (when not @all and not every member),
+// or with no @mentions those whose messages it replies to when the router
+// says the reply is aimed at them (Cumora routing.ts: @all, no names, or
+// everyone named → each; unsure quote reply → each). msg is the message's
 // line in the room, for what it replies to.
 func (o *Orchestrator) routeRoomMessage(ctx context.Context, host RoomHost, room *BotRoomSummary, members []BotProfile, text string, msg RoomLine) []string {
 	if mentionsAll(text, members) {
 		return nil
 	}
 	named := ExtractMentionedBots(text, members, "", len(members), false)
-	if len(named) == 0 {
-		named = roomQuotedBots(msg, members)
+	if len(named) >= len(members) {
+		return nil
 	}
+	if len(named) > 0 {
+		// An explicit "@bot" wakes those bots without asking the small
+		// model: none being set, a timeout, or an "each" guess on phrases
+		// like "@gpt 你觉得呢" used to wake the whole room instead
+		// (GitHub: #498).
+		return botIDs(named)
+	}
+	named = roomQuotedBots(msg, members)
 	if len(named) == 0 || len(named) >= len(members) {
 		return nil
 	}

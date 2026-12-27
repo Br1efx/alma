@@ -697,7 +697,9 @@ func TestRoomNamedBotAloneAnswers(t *testing.T) {
 	}
 }
 
-// The router never narrows @all, and an answer it cannot read wakes all.
+// The router never narrows @all, wakes only explicitly @mentioned bots
+// without asking the small model (#498), and fails open on unreadable
+// quote-only routes.
 func TestRoomRouterFailsOpen(t *testing.T) {
 	g := newGroupFixture(t)
 	members := g.orch.memberProfiles(g.ctx, g.room)
@@ -711,20 +713,63 @@ func TestRoomRouterFailsOpen(t *testing.T) {
 		t.Fatalf("a message naming nobody narrowed to %v", only)
 	}
 	g.host.mu.Lock()
-	calls := g.host.smallCalls
+	g.host.smallFn = func(string, string) string { return `{"responseMode":"each"}` }
+	g.host.mu.Unlock()
+	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "@developer 你觉得呢", RoomLine{}); !slices.Equal(only, []string{g.dev.ID}) {
+		t.Fatalf("explicit mention with small model each = %v, want developer", only)
+	}
+	g.host.mu.Lock()
 	g.host.smallFn = func(string, string) string { return "not json" }
 	g.host.mu.Unlock()
-	if calls != 0 {
-		t.Fatalf("router asked %d time(s) for @all / no names", calls)
+	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "@developer 看下", RoomLine{}); !slices.Equal(only, []string{g.dev.ID}) {
+		t.Fatalf("explicit mention with unreadable route = %v, want developer", only)
 	}
-	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "@developer 看下", RoomLine{}); only != nil {
-		t.Fatalf("unreadable route narrowed to %v", only)
+	g.host.mu.Lock()
+	calls := g.host.smallCalls
+	g.host.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("router asked %d time(s) for @all / no names / explicit @mention", calls)
+	}
+	reply := RoomLine{ID: "h", Kind: "human", Text: "啥", Quotes: []RoomQuote{{ID: "q", Kind: "bot", BotID: g.des.ID, Name: g.des.Name, Slug: g.des.Slug, Text: "prev"}}}
+	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "啥", reply); only != nil {
+		t.Fatalf("unreadable quote-only route narrowed to %v", only)
 	}
 	g.host.mu.Lock()
 	g.host.smallFn = func(string, string) string { return `{"responseMode":"me"}` }
 	g.host.mu.Unlock()
-	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "@developer 看下", RoomLine{}); !slices.Equal(only, []string{g.dev.ID}) {
-		t.Fatalf("route = %v, want developer", only)
+	if only := g.orch.routeRoomMessage(g.ctx, g.host, g.room, members, "啥", reply); !slices.Equal(only, []string{g.des.ID}) {
+		t.Fatalf("quote-only route = %v, want designer", only)
+	}
+}
+
+// Mid-discussion "@developer 你觉得呢" stops other bots that were thinking
+// and wakes only Developer even when the small model returns "each" (#498).
+func TestRoomExplicitMentionMidDiscussionWakesOnlyNamed(t *testing.T) {
+	g := newGroupFixture(t)
+	g.host.mu.Lock()
+	g.host.smallFn = gateFn(`{"responseMode":"each"}`, `{"actionable": false, "reason": "addressed to developer"}`)
+	g.host.turnFn = func(opts StartBotTurnOpts, stop <-chan struct{}) (string, string) {
+		if opts.BotID == g.dev.ID && strings.Contains(opts.UserText, "@developer 你觉得呢") {
+			return "我觉得可以这样改", ""
+		}
+		select {
+		case <-stop:
+			return "stale reply", ""
+		case <-time.After(2 * time.Second):
+			return "late reply", ""
+		}
+	}
+	g.host.mu.Unlock()
+
+	g.owner(t, "大家讨论一下方案")
+	g.waitTurns(t, 3)
+
+	g.owner(t, "@developer 你觉得呢")
+	g.settle(t)
+
+	posts := g.posts()
+	if len(posts) != 1 || posts[0].botID != g.dev.ID {
+		t.Fatalf("posts = %+v, want only Developer's reply", posts)
 	}
 }
 
