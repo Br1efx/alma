@@ -69,9 +69,13 @@ type CoreStatus struct {
 	transcripts map[string]transcriptAt
 	// asking: whether a terminal's screen, as last read, waits on the person.
 	asking map[string]bool
+	// agyBox: whether a blocked agy's screen, as last read, shows its ready
+	// input box with no dialog or approval bar over it.
+	agyBox map[string]bool
 	// screenOf: the agent whose own way a terminal's screen was last read:
-	// "agy" for a dialog of its own (AgyDialogAsks), "hermes" for all it does
-	// (HermesScreen), none for WaitsOnPerson.
+	// "agy" for a dialog of its own (AgyDialogAsks), "agy_box" for a blocked
+	// agy's input box check, "hermes" for all it does (HermesScreen), none
+	// for WaitsOnPerson.
 	screenOf map[string]string
 	// hermes: what a terminal's Hermes did when its screen last told.
 	hermes        map[string]string
@@ -90,6 +94,7 @@ func NewCoreStatus(deps CoreStatusDeps) *CoreStatus {
 		turns:         map[string]*statusTurn{},
 		transcripts:   map[string]transcriptAt{},
 		asking:        map[string]bool{},
+		agyBox:        map[string]bool{},
 		screenOf:      map[string]string{},
 		hermes:        map[string]string{},
 		screenReadAt:  map[string]float64{},
@@ -220,6 +225,8 @@ func (s *CoreStatus) ScreenRead(address, text string) {
 	switch s.screenOf[address] {
 	case "agy":
 		s.asking[address] = AgyDialogAsks(text)
+	case "agy_box":
+		s.agyBox[address] = InputBoxShows(text) && !AgyDialogAsks(text) && !DialogShows(text)
 	case "hermes":
 		if state := HermesScreen(text); state != "" {
 			s.hermes[address] = state
@@ -289,6 +296,8 @@ func (s *CoreStatus) transcriptFile(agent, kind, value, cwd string) string {
 		file = herdrtranscript.FindClaudeTranscript(value, cwd, s.Deps.Home, dirs, c.Deps.EnvDir)
 	case agent == "codex":
 		file = herdrtranscript.FindCodexTranscript(value, s.codexHomes())
+	case agent == "agy":
+		file = herdrtranscript.FindAgyTranscript(value, herdrtranscript.AgyDataDirs(s.Deps.Home, os.Getenv))
 	case herdrtranscript.IsPiAgent(agent):
 		file = herdrtranscript.FindPiTranscript(kind, value, s.Deps.Home)
 	}
@@ -298,6 +307,46 @@ func (s *CoreStatus) transcriptFile(agent, kind, value, cwd string) string {
 		return known.file
 	}
 	return file
+}
+
+// agyTurn reads a terminal's agy transcript, reusing the cached turn while
+// file, mtime and size are unchanged. Returns nil when there is no session or
+// readable transcript.
+func (s *CoreStatus) agyTurn(address string, t *jsonx.Object, now float64) *statusTurn {
+	if s.Deps.Sessions == nil {
+		return nil
+	}
+	session := s.Deps.Sessions.SessionOf(t, "agy")
+	if session == nil {
+		return nil
+	}
+	kind, _ := strAt(session, "kind")
+	value, _ := strAt(session, "value")
+	file := s.transcriptFile("agy", kind, value, cwdOf(t))
+	if file == "" {
+		return nil
+	}
+	mtime, size, ok := statFile(file)
+	if !ok {
+		return nil
+	}
+	entry := s.turns[address]
+	if entry == nil || entry.file != file || entry.mtime != mtime || entry.size != size {
+		same := entry != nil && entry.file == file
+		written := mtime
+		state := ""
+		if same {
+			written = max(mtime, now)
+			state = entry.state
+		}
+		since := 0.0
+		if entry != nil {
+			since = entry.since
+		}
+		entry = &statusTurn{file: file, mtime: mtime, size: size, written: written, turn: AgyTurn(TailLines(file, 0)), state: state, since: since}
+		s.turns[address] = entry
+	}
+	return entry
 }
 
 // statusWith is `{ ...t.status, app, state, kind }`: the status with app
@@ -384,6 +433,37 @@ func (s *CoreStatus) InferStatus(terminals []*jsonx.Object) {
 			st.Set("screen", true)
 			t.Set("status", st)
 			t.Set("status_ms", s.screenAskedAt[address])
+			continue
+		}
+		// hc can misread a finished agy reply ending in a numbered list
+		// ("1. … 2. …") as a choice and report blocked. Cross-check the
+		// screen and transcript: when the input box is ready with no dialog
+		// or approval bar and the transcript has no pending question, pending
+		// tool call, or active turn, settle it back to done (or idle if it
+		// ended before Alma started watching).
+		if reported == "blocked" && c.AgentOf(t) == "agy" {
+			kept[address] = true
+			s.readScreen(address, "agy_box")
+			if !s.agyBox[address] {
+				continue
+			}
+			entry := s.agyTurn(address, t, now)
+			if entry == nil || entry.turn == nil || entry.turn.Asks || entry.turn.ToolPending || TranscriptBusy(entry.turn, entry.written, now) {
+				continue
+			}
+			state := "done"
+			if entry.written < s.startedAt {
+				state = "idle"
+			}
+			if state != entry.state {
+				entry.state = state
+				entry.since = now
+			}
+			st := statusWith(status, "", state, "")
+			st.Delete("kind")
+			st.Delete("screen")
+			t.Set("status", st)
+			t.Set("status_ms", entry.since)
 			continue
 		}
 		if jsonx.Truthy(reported) && (reported == "blocked" || c.AgentOf(t) != "claude") {
@@ -527,6 +607,11 @@ func (s *CoreStatus) InferStatus(terminals []*jsonx.Object) {
 	for a := range s.asking {
 		if !kept[a] {
 			delete(s.asking, a)
+		}
+	}
+	for a := range s.agyBox {
+		if !kept[a] || s.screenOf[a] != "agy_box" {
+			delete(s.agyBox, a)
 		}
 	}
 	for a := range s.screenReadAt {

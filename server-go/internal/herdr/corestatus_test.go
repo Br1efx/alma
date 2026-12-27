@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
@@ -254,5 +255,203 @@ func TestAskProcessesOneAtATime(t *testing.T) {
 	queue[1]()
 	if lists != 2 {
 		t.Fatalf("lists %d", lists)
+	}
+}
+
+// hc can report a finished agy reply ending in a numbered list as blocked;
+// CoreStatus must cross-check the screen and agy transcript and settle it back
+// to done/idle only when the input box is ready and nothing asks or waits.
+func TestCoreStatusAgyNumberedReplyNotBlocked(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_GEMINI_DIR", "")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("JETSKI_APP_DATA_DIR", "")
+
+	const sessID = "11111111-2222-3333-4444-555555555555"
+	const startClock = 1_000_000_000.0
+	readyScreen := "Here is the summary:\n1. Fixed the parser\n2. Added tests\n\n────────────────────\n> \n────────────────────\n? for shortcuts\n"
+	quotaScreen := "Antigravity CLI\n\nYou have reached your quota limit.\n\n❯ Add AI credits\n  Switch model\n  Not now\n\nEnter to confirm · Esc to cancel\n"
+	approvalScreen := "┃ ctrl+k approve · alt+j manage\n────────────────────\n> \n────────────────────\n? for shortcuts\n"
+	workingScreen := "⣿ Working...\n────────────────────\n> \n──────────────────── esc to cancel\n"
+
+	doneLine := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[]}`
+	askLine := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}]}`
+	pendingToolLine := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}`
+	workingLine := `{"step_index":2,"type":"USER_INPUT"}`
+
+	cases := []struct {
+		name       string
+		transcript string
+		mtime      float64
+		screen     string
+		statusJSON string
+		wantState  string
+		wantNoKind bool
+	}{
+		{
+			name:       "finished numbered reply after start becomes done",
+			transcript: doneLine,
+			mtime:      startClock + 5_000,
+			screen:     readyScreen,
+			statusJSON: `{"app":"agy","state":"blocked","kind":"ask"}`,
+			wantState:  "done",
+			wantNoKind: true,
+		},
+		{
+			name:       "finished numbered reply before start becomes idle",
+			transcript: doneLine,
+			mtime:      startClock - 5_000,
+			screen:     readyScreen,
+			statusJSON: `{"app":"agy","state":"blocked","kind":"approve"}`,
+			wantState:  "idle",
+			wantNoKind: true,
+		},
+		{
+			name:       "quota dialog stays blocked",
+			transcript: doneLine,
+			mtime:      startClock + 5_000,
+			screen:     quotaScreen,
+			statusJSON: `{"app":"agy","state":"blocked"}`,
+			wantState:  "blocked",
+		},
+		{
+			name:       "subagent approval bar stays blocked",
+			transcript: doneLine,
+			mtime:      startClock + 5_000,
+			screen:     approvalScreen,
+			statusJSON: `{"app":"agy","state":"blocked"}`,
+			wantState:  "blocked",
+		},
+		{
+			name:       "unanswered ask_question stays blocked",
+			transcript: askLine,
+			mtime:      startClock + 5_000,
+			screen:     readyScreen,
+			statusJSON: `{"app":"agy","state":"blocked"}`,
+			wantState:  "blocked",
+		},
+		{
+			name:       "pending tool call stays blocked",
+			transcript: pendingToolLine,
+			mtime:      startClock + 5_000,
+			screen:     readyScreen,
+			statusJSON: `{"app":"agy","state":"blocked"}`,
+			wantState:  "blocked",
+		},
+		{
+			name:       "active working turn stays blocked instead of done",
+			transcript: workingLine,
+			mtime:      startClock + 5_000,
+			screen:     workingScreen,
+			statusJSON: `{"app":"agy","state":"blocked"}`,
+			wantState:  "blocked",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			trFile := filepath.Join(home, ".gemini", "antigravity-cli", "brain", sessID, ".system_generated", "logs", "transcript.jsonl")
+			if err := os.MkdirAll(filepath.Dir(trFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(trFile, []byte(tc.transcript+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mt := time.UnixMilli(int64(tc.mtime))
+			if err := os.Chtimes(trFile, mt, mt); err != nil {
+				t.Fatal(err)
+			}
+
+			clock := startClock
+			now := func() float64 { return clock }
+			cc := NewCoreClaude(CoreClaudeDeps{Home: home, Now: now})
+			sessions := NewCoreSessions(CoreSessionsDeps{Home: home, Claude: cc, Now: now})
+			reads := 0
+			s := NewCoreStatus(CoreStatusDeps{
+				Home:     home,
+				Claude:   cc,
+				Sessions: sessions,
+				Now:      now,
+				ReadScreen: func(address string) {
+					reads++
+				},
+			})
+
+			makeTerm := func() *jsonx.Object {
+				raw := `{"address":"t1","state":"live","cwd":"/work","labels":{"alma.session":"agy:id:` + sessID + `"},"status":` + tc.statusJSON + `,"foreground":{"pid":7,"name":"agy","argv":["agy"],"cwd":"/work"}}`
+				v, err := jsonx.Parse([]byte(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v.(*jsonx.Object)
+			}
+
+			// First look requests the screen read and leaves hc's state alone.
+			clock = startClock + 10_000
+			t1 := makeTerm()
+			s.InferStatus([]*jsonx.Object{t1})
+			if reads != 1 {
+				t.Fatalf("expected 1 screen read, got %d", reads)
+			}
+			if got, _ := strAt(objOf(t1.Val("status")), "state"); got != "blocked" {
+				t.Fatalf("before screen read: state = %q, want blocked", got)
+			}
+
+			// Hand back the screen and check the next poll.
+			s.ScreenRead("t1", tc.screen)
+			t2 := makeTerm()
+			s.InferStatus([]*jsonx.Object{t2})
+			st := objOf(t2.Val("status"))
+			got, _ := strAt(st, "state")
+			if got != tc.wantState {
+				t.Fatalf("after screen read: state = %q, want %q", got, tc.wantState)
+			}
+			if tc.wantNoKind && st.Has("kind") {
+				t.Fatalf("stale kind should be cleared, got %v", st.Val("kind"))
+			}
+		})
+	}
+}
+
+// AgyBoxOnScreen must inspect local hc:* terminals (Windows/Linux herdr-core)
+// instead of short-circuiting on isCoreID, while still skipping remote panes.
+func TestAgyBoxOnScreenCoreID(t *testing.T) {
+	calls := []string{}
+	r := &PaneReaders{
+		Call: func(method string, params any, _ time.Duration) (any, error) {
+			id := jsonx.ToString(routeField(params, "pane_id"))
+			calls = append(calls, method+":"+id)
+			return obj("read", obj("text", "1. One\n2. Two\n────────────────────\n> \n────────────────────\n? for shortcuts\n")), nil
+		},
+		RemoteAddress: func(id string) string {
+			if strings.Contains(id, "/") {
+				return id
+			}
+			return ""
+		},
+		Now:   func() float64 { return 10_000 },
+		Spawn: func(f func()) { f() },
+		After: func(float64, func()) {},
+	}
+
+	localPane := obj("pane_id", "hc:a1", "agent", "agy", "agent_status", "blocked")
+	// First call starts the read; second call returns the cached true result.
+	if got := r.AgyBoxOnScreen("hc:a1", localPane); got {
+		t.Fatalf("first call should return false before read completes")
+	}
+	if !r.AgyBoxOnScreen("hc:a1", localPane) {
+		t.Fatalf("expected AgyBoxOnScreen(hc:a1) to return true once input box was read")
+	}
+	if len(calls) != 1 || calls[0] != "pane.read:hc:a1" {
+		t.Fatalf("unexpected calls for local hc pane: %v", calls)
+	}
+
+	calls = nil
+	remotePane := obj("pane_id", "hc:box/a2", "agent", "agy", "agent_status", "blocked")
+	if r.AgyBoxOnScreen("hc:box/a2", remotePane) {
+		t.Fatalf("remote pane must return false")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("remote pane must not trigger pane.read, got %v", calls)
 	}
 }

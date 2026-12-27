@@ -504,7 +504,7 @@ func (r *PaneReaders) PiAsksOnScreen(id string, p *jsonx.Object) bool {
 // question is up (herdr reads a finished answer ending in "1. … 2. …" as a
 // choice).
 func (r *PaneReaders) AgyBoxOnScreen(id string, p *jsonx.Object) bool {
-	if isCoreID(id) || agentOf(p) != "agy" || p.Val("agent_status") != "blocked" {
+	if r.remote(id) || agentOf(p) != "agy" || p.Val("agent_status") != "blocked" {
 		r.mu.Lock()
 		delete(r.agyScreens, id)
 		r.mu.Unlock()
