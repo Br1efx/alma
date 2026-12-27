@@ -772,11 +772,12 @@ func (a *App) artTermInput(st *artTermState, ss *artTermSession, m *artTermMetri
 }
 
 // artTermClipKey is the herdr screen's clipKey in this terminal: on
-// Windows and Linux (hdtCtrlCopies) Ctrl+Shift+C copies and Ctrl+Shift+V
-// pastes, as Windows Terminal and the Linux terminals do, and Ctrl+C
-// copies a selection, letting go of it, and is ^C without one. Before,
-// only the Edit menu's Copy and Paste reached it, which the window on
-// Windows and Linux has not got: Ctrl+Shift+V typed ^V (Discord: tangcuyu).
+// Windows and Linux (hdtCtrlCopies) Ctrl+Shift+C / Ctrl+Insert copies and
+// Ctrl+Shift+V / Shift+Insert pastes, as Windows Terminal and the Linux
+// terminals do, and Ctrl+C copies a selection, letting go of it, and is ^C
+// without one. Before, only the Edit menu's Copy and Paste reached it,
+// which the window on Windows and Linux has not got: Ctrl+Shift+V typed ^V
+// (Discord: tangcuyu).
 func artTermClipKey(st *artTermState, ss *artTermSession, ev ui.InputEvent) bool {
 	if !hdtCtrlCopies {
 		return false
@@ -786,12 +787,14 @@ func artTermClipKey(st *artTermState, ss *artTermSession, ev ui.InputEvent) bool
 		key = ev.PhysicalKey // a non-Latin layout: the key where C and V are
 	}
 	switch mods := ev.Mods & (ui.Ctrl | ui.Shift | ui.Alt | ui.Super); {
-	case key == ui.KeyC && (mods == ui.Ctrl && !ss.sel.empty() || mods == ui.Ctrl|ui.Shift):
+	case key == ui.KeyC && (mods == ui.Ctrl && !ss.sel.empty() || mods == ui.Ctrl|ui.Shift),
+		key == ui.KeyInsert && mods == ui.Ctrl:
 		if !ss.sel.empty() {
 			st.copyReq, st.copyClear = true, true
 		}
 		return true
-	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift:
+	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift,
+		key == ui.KeyInsert && mods == ui.Shift:
 		st.pasteReq = true
 		return true
 	}

@@ -403,6 +403,20 @@ func TestE2EHdtScreenClipboard(t *testing.T) {
 	tt.Key(ui.Ctrl|ui.Shift, ui.KeyV)
 	pastedText("Ctrl+Shift+V")
 
+	selectWord()
+	reset()
+	tt.SetClipboard("")
+	tt.Key(ui.Ctrl, ui.KeyInsert)
+	quiet("Ctrl+Insert")
+	if got := tt.Clipboard(); got != "README" {
+		t.Errorf("Ctrl+Insert copied %q", got)
+	}
+	tt.Key(ui.Ctrl, ui.KeyInsert)
+	quiet("Ctrl+Insert without a selection")
+	tt.SetClipboard(pasted)
+	tt.Key(ui.Shift, ui.KeyInsert)
+	pastedText("Shift+Insert")
+
 	// The right-click menu: Copy only with a selection, Paste always, and
 	// the opt-in to send right-clicks to a program that takes the mouse.
 	tt.RightClickAt(100, 652)

@@ -22,6 +22,10 @@ func (ed *editor) selection() (int, int) {
 
 func (ed *editor) selectAll() { ed.editorSelection = editorSelection{caret: ed.buf.n} }
 
+// editorCUAKeys enables CUA clipboard keys (Shift+Insert paste, Ctrl+Insert
+// copy, Shift+Delete cut) outside macOS, matching ui/editor/keymap.go.
+var editorCUAKeys = runtime.GOOS != "darwin"
+
 // wants reports whether the editor handles a key, rather than letting it
 // reach shortcuts.
 func (ed *editor) wants(k keyEvent) bool {
@@ -31,6 +35,8 @@ func (ed *editor) wants(k keyEvent) bool {
 		switch k.key {
 		case KeyA, KeyC:
 			return k.mods == Cmd
+		case KeyInsert:
+			return editorCUAKeys && k.mods == Ctrl
 		case KeyLeft, KeyRight, KeyUp, KeyDown, KeyHome, KeyEnd:
 			return k.mods&Shift != 0
 		}
@@ -66,6 +72,8 @@ func (ed *editor) wants(k keyEvent) bool {
 		if k.mods == Cmd {
 			return true
 		}
+	case KeyInsert:
+		return editorCUAKeys && (k.mods == Shift || k.mods == Ctrl)
 	}
 	if m == Ctrl && runtime.GOOS == "darwin" {
 		if _, ok := emacsKeys[k.key]; ok || k.key == KeyA || k.key == KeyE || k.key == KeyK {
@@ -271,12 +279,24 @@ func (ed *editor) key(c *context, st *state, k editEvent) {
 		return
 	case KeyDelete:
 		switch {
+		case editorCUAKeys && k.mods == Shift:
+			ed.command(c, "cut")
 		case a != z:
 			ed.insert("")
 		case word:
 			ed.deleteRange(ed.caret, b.nextWord(ed.caret))
 		case ed.caret < b.n:
 			ed.deleteRange(ed.caret, ed.graphemes.next(b, ed.caret))
+		}
+		return
+	case KeyInsert:
+		if editorCUAKeys {
+			switch k.mods {
+			case Shift:
+				ed.command(c, "paste")
+			case Ctrl:
+				ed.command(c, "copy")
+			}
 		}
 		return
 	case KeyEnter:

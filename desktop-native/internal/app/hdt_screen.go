@@ -1077,9 +1077,9 @@ func (st *hdtScreenState) pos(x, y float32) [2]int {
 // hdtCtrlCopies has Ctrl take the clipboard keys, as Windows Terminal
 // does, on Windows and Linux: Ctrl+C copies a selection, and lets go of
 // it, instead of reaching the program (a coding agent clears its input
-// with ^C), and is ^C again without one; Ctrl+Shift+C copies and
-// Ctrl+Shift+V pastes. On macOS Command+C and Command+V come from the
-// Edit menu (InputCommand), and Ctrl+C is always ^C.
+// with ^C), and is ^C again without one; Ctrl+Shift+C and Ctrl+Insert
+// copy, and Ctrl+Shift+V and Shift+Insert paste. On macOS Command+C and
+// Command+V come from the Edit menu (InputCommand), and Ctrl+C is always ^C.
 var hdtCtrlCopies = runtime.GOOS != "darwin"
 
 // clipKey takes a clipboard key of hdtCtrlCopies.
@@ -1092,12 +1092,14 @@ func (st *hdtScreenState) clipKey(ev ui.InputEvent) bool {
 		key = ev.PhysicalKey // a non-Latin layout: the key where C and V are
 	}
 	switch mods := ev.Mods & (ui.Ctrl | ui.Shift | ui.Alt | ui.Super); {
-	case key == ui.KeyC && (mods == ui.Ctrl && !st.sel.empty() || mods == ui.Ctrl|ui.Shift):
+	case key == ui.KeyC && (mods == ui.Ctrl && !st.sel.empty() || mods == ui.Ctrl|ui.Shift),
+		key == ui.KeyInsert && mods == ui.Ctrl:
 		if !st.sel.empty() {
 			st.copyReq, st.copyClear = true, true
 		}
 		return true
-	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift:
+	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift,
+		key == ui.KeyInsert && mods == ui.Shift:
 		st.pasteReq = true
 		return true
 	}

@@ -37,10 +37,44 @@ func TestArtTermClipKey(t *testing.T) {
 		t.Fatal("Ctrl+V stays the program's ^V")
 	}
 
+	st = &artTermState{}
+	ss.sel = artTermSel{}
+	if !artTermClipKey(st, ss, key(ui.KeyInsert, ui.Shift)) || !st.pasteReq {
+		t.Fatal("Shift+Insert should paste")
+	}
+	if !artTermClipKey(st, ss, key(ui.KeyInsert, ui.Ctrl)) || st.copyReq {
+		t.Fatal("Ctrl+Insert is taken, and copies nothing with no selection")
+	}
+	ss.sel = artTermSel{on: true, a: [2]int{0, 0}, b: [2]int{0, 3}}
+	if !artTermClipKey(st, ss, key(ui.KeyInsert, ui.Ctrl)) || !st.copyReq || !st.copyClear {
+		t.Fatal("Ctrl+Insert with a selection copies it and lets go")
+	}
+	if artTermClipKey(st, ss, key(ui.KeyInsert, 0)) {
+		t.Fatal("plain Insert stays the program's Insert")
+	}
+
+	// Shift+Insert must not fall through to artTermKey as a raw Insert sequence.
+	a := &App{}
+	st = &artTermState{}
+	ss = &artTermSession{vt: newVT(80, 24), sel: artTermSel{on: true, a: [2]int{0, 0}, b: [2]int{0, 2}}}
+	if !a.artTermInput(st, ss, &artTermMetrics{}, key(ui.KeyInsert, ui.Shift)) {
+		t.Fatal("artTermInput should consume Shift+Insert")
+	}
+	if !st.pasteReq {
+		t.Fatal("artTermInput Shift+Insert should set pasteReq")
+	}
+	if ss.sel.empty() {
+		t.Fatal("artTermInput Shift+Insert should not clear selection as raw PTY input")
+	}
+
 	hdtCtrlCopies = false
 	st = &artTermState{}
-	if artTermClipKey(st, ss, key(ui.KeyC, ui.Ctrl)) || artTermClipKey(st, ss, key(ui.KeyV, ui.Ctrl|ui.Shift)) {
-		t.Fatal("on macOS Ctrl keys are the program's; Command+C/V come from the Edit menu")
+	ss.sel = artTermSel{on: true, a: [2]int{0, 0}, b: [2]int{0, 3}}
+	if artTermClipKey(st, ss, key(ui.KeyC, ui.Ctrl)) ||
+		artTermClipKey(st, ss, key(ui.KeyV, ui.Ctrl|ui.Shift)) ||
+		artTermClipKey(st, ss, key(ui.KeyInsert, ui.Shift)) ||
+		artTermClipKey(st, ss, key(ui.KeyInsert, ui.Ctrl)) {
+		t.Fatal("on macOS Ctrl/Insert clipboard keys are not intercepted; Command+C/V come from the Edit menu")
 	}
 }
 

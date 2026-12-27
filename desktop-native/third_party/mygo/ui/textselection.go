@@ -485,7 +485,7 @@ func (rt *engine) textSelectionKey(s *state, k keyEvent) bool {
 	if s.flags&flagDisabled != 0 {
 		return true
 	}
-	if k.mods == Cmd && (k.key == KeyA || k.key == KeyC) {
+	if k.mods == Cmd && (k.key == KeyA || k.key == KeyC) || editorCUAKeys && k.mods == Ctrl && k.key == KeyInsert {
 		name := "copy"
 		if k.key == KeyA {
 			name = "selectAll"
