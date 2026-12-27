@@ -52,3 +52,43 @@ func TestG249RecentConversation(t *testing.T) {
 		t.Errorf("last 8: %q", got)
 	}
 }
+
+func TestEarlierMatches(t *testing.T) {
+	row := func(role, text string) any {
+		p := jsonx.NewObject()
+		p.Set("type", "text")
+		p.Set("text", text)
+		m := jsonx.NewObject()
+		m.Set("role", role)
+		m.Set("parts", []any{p})
+		r := jsonx.NewObject()
+		r.Set("message", m)
+		return r
+	}
+	rows := []any{
+		row("assistant", "提醒你一下：下午三点记得提交周报。"),
+		row("assistant", `[System Event - CronJob "x"] 提醒`),
+		row("assistant", "Deploy to TestFlight finished cleanly."),
+	}
+	for i := 0; i < 8; i++ {
+		rows = append(rows, row("user", "闲聊消息"))
+	}
+	// CJK query finds the earlier reminder beyond the recent 8 window, skipping cron prompts.
+	got := EarlierMatches(rows, "为啥你没提醒我？还是我没看到你的提醒？")
+	if got != "assistant: 提醒你一下：下午三点记得提交周报。" {
+		t.Fatalf("CJK earlier match: %q", got)
+	}
+	// English query finds the TestFlight message.
+	got = EarlierMatches(rows, "Did TestFlight finish?")
+	if got != "assistant: Deploy to TestFlight finished cleanly." {
+		t.Fatalf("ASCII earlier match: %q", got)
+	}
+	// Matches inside the last 8 are already shown by RecentConversation.
+	if got = EarlierMatches(rows, "闲聊消息"); got != "" {
+		t.Fatalf("expected empty for recent-window-only term, got %q", got)
+	}
+	// No matches returns empty string.
+	if got = EarlierMatches(rows, "完全无关的话题"); got != "" {
+		t.Fatalf("expected empty for unmatched query, got %q", got)
+	}
+}

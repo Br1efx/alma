@@ -22,4 +22,18 @@ func TestParseSideReplySame(t *testing.T) {
 	if sys, _ := SideReplyPrompt("停一下", ""); !strings.Contains(sys, "stops what you are doing right now") || !strings.Contains(sys, "third and fourth") {
 		t.Fatal("prompt sends corrections and stops to the turn in progress")
 	}
+	// yetone/alma#424 — small model only sees a recent snippet and has no tools;
+	// unverifiable history/status questions must return WORK instead of guessing under CHAT.
+	sys, _ := SideReplyPrompt("为啥你没提醒我？", "")
+	for _, want := range []string{
+		"not the full history",
+		"no tools to check records",
+		"earlier history, records or status",
+		"admit fault without evidence",
+		"first line MUST be WORK, never CHAT",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("prompt missing %q", want)
+		}
+	}
 }

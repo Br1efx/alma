@@ -87,6 +87,9 @@ func (s *Server) personalBusyFork(ths *threadshttp.Service, agentOf func() busyA
 				ths.OverlayLive(threadID, th)
 			}
 			context_ = cronops.RecentConversation(rows)
+			if earlier := cronops.EarlierMatches(rows, askText); earlier != "" {
+				context_ = "Earlier matching messages (before the latest 8):\n" + earlier + "\n\nRecent messages (latest last):\n" + context_
+			}
 		}
 		out, msg, _, why := ths.SavePersonalBusyUser(ctx, threadID, userMessage, metadata, push, committed)
 		if why != "" {
