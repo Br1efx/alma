@@ -7758,7 +7758,7 @@ Environment:
                                      run the objectives; all green: won, ranks updated
                                      --end: stopped by hand (neither won nor lost); add --lost to record a defeat
 The commander, during an operation (this conversation's; --op ID for another):
-  spawn <callsign> "<its piece>" [--title T] [--file F|-]
+  spawn <callsign> "<its piece>" [--title T] [--effort E] [--file F|-]
                                      start a member with its agent, model and computer, linked to the operation
   scout --files N [--dir DIR]…       what the scout read
   plan (--file F|- | --plan-json JSON | --plan-b64 B64)
@@ -7776,8 +7776,8 @@ The commander, during an operation (this conversation's; --op ID for another):
   pause | resume                     hold the squad after the step it is in, or let it go on
   stop                               stop everybody at once; nobody works until resume
   ops [--squad S]                    operations, newest first
-  recruit [--role cmd|eng|rev|sco] [--agent alma|claude|codex|pi|omp|agy|opencode|acp:ID] [--model M] [--base local|ID|LABEL] [--callsign C] [--squad S] [--area DIR]
-  unit <callsign> [--agent alma|claude|codex|pi|omp|agy|opencode|acp:ID] [--model M] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…
+  recruit [--role cmd|eng|rev|sco] [--agent alma|claude|codex|pi|omp|agy|opencode|acp:ID] [--model M] [--effort E] [--base local|ID|LABEL] [--callsign C] [--squad S] [--area DIR]
+  unit <callsign> [--agent alma|claude|codex|pi|omp|agy|opencode|acp:ID] [--model M] [--effort E|default] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…
   dismiss <callsign>
   objectives [--squad S] "<cmd>" [--dir DIR] …   replace the objectives (each "<cmd>" or "DIR:<cmd>")
   orders [--squad S] [--base auto|local|ID|LABEL] [--budget USD] [--time MIN] [--worktrees on|off] [--push-main on|off] [--ask-only on|off]
@@ -7845,6 +7845,14 @@ Without --squad: the squad of the project this folder is in.`;
         const unitAgent = async (unit, role) => {
             const agent = flag('--agent');
             const model = flag('--model');
+            const effortRaw = flag('--effort') ?? flag('--reasoning-effort');
+            const effort =
+                effortRaw === undefined
+                    ? undefined
+                    : ['', 'default', 'auto'].includes(effortRaw.trim().toLowerCase())
+                      ? ''
+                      : effortRaw.trim().toLowerCase();
+            const extra = effort !== undefined ? { effort } : {};
             if (agent && !Object.hasOwn(AG, agent)) {
                 const id = agent.replace(/^acp:/, '');
                 const choices = (await acpModels()).filter(m => m.providerId === id);
@@ -7857,21 +7865,21 @@ Without --squad: the squad of the project this folder is in.`;
                     console.error(`Unknown model ${model} for ${agent}. Enabled models: ${choices.map(m => m.id).join(', ')}`);
                     process.exit(1);
                 }
-                return { agent: 'alma', model: `${id}:${choice.id}` };
+                return { agent: 'alma', model: `${id}:${choice.id}`, ...extra };
             }
-            if (!model) return { agent, model };
+            if (!model) return { agent, model, ...extra };
             let current;
             if (unit && !agent) {
                 const { units } = await call('GET', '/api/legion/roster');
                 current = units.find(u => u.id === unit.toLowerCase() || u.callsign === unit.toLowerCase());
             }
-            if ((agent || current?.agent || (role === 'cmd' ? 'alma' : 'claude')) !== 'alma') return { agent, model };
+            if ((agent || current?.agent || (role === 'cmd' ? 'alma' : 'claude')) !== 'alma') return { agent, model, ...extra };
             const list = await enabledModels();
-            if (list.some(m => `${m.providerId}:${m.id}` === model)) return { agent, model };
+            if (list.some(m => `${m.providerId}:${m.id}` === model)) return { agent, model, ...extra };
             // A model-only edit of an ACP unit can use the short id too.
             const provider = current?.model?.split(':')[0];
             if (provider && list.some(m => m.providerType === 'acp' && m.providerId === provider && m.id === model)) {
-                return { model: `${provider}:${model}` };
+                return { model: `${provider}:${model}`, ...extra };
             }
             console.error(`Unknown model ${model}. Use an enabled provider:model from 'alma models'.`);
             process.exit(1);
@@ -7879,7 +7887,7 @@ Without --squad: the squad of the project this folder is in.`;
         const unitLine = u => {
             const acp = u.agent === 'alma' && models?.find(m => m.providerType === 'acp' && u.model === `${m.providerId}:${m.id}`);
             const name = acp ? `${acp.providerName || acp.providerId} (ACP)` : AG[u.agent] || u.agent;
-            return `${cap(u.callsign).padEnd(10)} ${(ROLE[u.role] || u.role).padEnd(10)} ${name}${u.model ? ` · ${u.model}` : ''}${u.computer ? ` on ${u.computer.label}` : ''} — ${u.rankName}, ${u.stats.wins}/${u.stats.ops} won`;
+            return `${cap(u.callsign).padEnd(10)} ${(ROLE[u.role] || u.role).padEnd(10)} ${name}${u.model ? ` · ${u.model}` : ''}${u.effort ? ` · ${u.effort} effort` : ''}${u.computer ? ` on ${u.computer.label}` : ''} — ${u.rankName}, ${u.stats.wins}/${u.stats.ops} won`;
         };
         const squadOut = s => {
             const lines = [`${s.name}  (${s.id})  ${s.cwd}`, `formation: ${s.formation}${s.scaffold ? ` · fresh scaffold (${s.scaffold.template}; \`alma legion undo\` takes it back)` : ''}`];
@@ -8012,7 +8020,7 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'unit') {
             const unit = rest.shift();
             if (!unit) {
-                console.error('Usage: alma legion unit <callsign> [--agent A] [--model M] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…');
+                console.error('Usage: alma legion unit <callsign> [--agent A] [--model M] [--effort E|default] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…');
                 process.exit(1);
             }
             const notes = flags('--note');
@@ -8120,13 +8128,15 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'spawn') {
             const callsign = rest.shift();
             const title = flag('--title');
+            const effortRaw = flag('--effort') ?? flag('--reasoning-effort');
+            const effort = effortRaw === undefined ? undefined : effortRaw.trim().toLowerCase();
             const r = opRef();
             const text = textArg().trim();
             if (!callsign || !text) {
-                console.error('Usage: alma legion spawn <callsign> "<its piece>" [--title T] [--file F|-]');
+                console.error('Usage: alma legion spawn <callsign> "<its piece>" [--title T] [--effort E] [--file F|-]');
                 process.exit(1);
             }
-            const o = await call('POST', '/api/legion/spawn', { ...r, callsign, text, title });
+            const o = await call('POST', '/api/legion/spawn', { ...r, callsign, text, title, ...(effort ? { effort } : {}) });
             console.log(json ? JSON.stringify(o, null, 2) : `${cap(o.callsign)} started as #${o.n} (${o.ref}). Send it more with \`alma lead send ${o.n} "<text>"\`.`);
             return;
         }

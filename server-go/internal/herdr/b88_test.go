@@ -824,3 +824,63 @@ func TestCodexOpensItsSessionOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestB88TaskNormalizesAgyModelAndEffort(t *testing.T) {
+	run := func(bodyTmpl string) string {
+		t.Helper()
+		proj := t.TempDir()
+		body := strings.ReplaceAll(bodyTmpl, "$CWD", js(proj))
+		f := newHub()
+		f.snap = map[string]any{
+			"workspaces": []any{map[string]any{"workspace_id": "hc:sp1", "label": "proj", "folder": proj}},
+			"tabs":       []any{},
+			"panes":      []any{},
+		}
+		var startArgs string
+		f.calls["tab.create"] = func(*jsonx.Object) (any, *jsonx.Object) {
+			f.snap = map[string]any{
+				"workspaces": []any{map[string]any{"workspace_id": "hc:sp1", "label": "proj", "folder": proj}},
+				"tabs":       []any{map[string]any{"tab_id": "hc:tb1", "workspace_id": "hc:sp1"}},
+				"panes":      []any{map[string]any{"pane_id": "hc:t1", "tab_id": "hc:tb1", "workspace_id": "hc:sp1", "cwd": proj}},
+			}
+			return map[string]any{"tab": map[string]any{"tab_id": "hc:tb1"}, "root_pane": map[string]any{"pane_id": "hc:t1"}}, nil
+		}
+		f.calls["agent.start"] = func(p *jsonx.Object) (any, *jsonx.Object) {
+			startArgs = js(p.Val("args"))
+			return map[string]any{"agent": map[string]any{"name": p.Val("name"), "pane_id": "hc:t1"}}, nil
+		}
+		f.calls["agent.prompt"] = func(*jsonx.Object) (any, *jsonx.Object) {
+			return map[string]any{"started": true}, nil
+		}
+		f.calls["pane.read"] = func(*jsonx.Object) (any, *jsonx.Object) {
+			return map[string]any{"read": map[string]any{"text": ""}}, nil
+		}
+		reg, s := hubReg(f)
+		none := ""
+		s.models.roots = func(cwd string) AgentConfigRoots {
+			return AgentConfigRoots{Env: map[string]string{}, Home: t.TempDir(), Cwd: cwd, Managed: &none}
+		}
+		s.models.list = func(name string, args ...string) (string, error) {
+			if name == "agy" {
+				return "gemini-4-carbon-low\tGemini 4 Carbon (Low)\ngemini-4-carbon-medium\tGemini 4 Carbon (Medium)\ngemini-4-carbon-high\tGemini 4 Carbon (High)\n", nil
+			}
+			return "", nil
+		}
+		_ = s.AgentModels("agy")
+		got := routetest.Obj(t, reg, "POST", "/api/herdr/task", body, 200)
+		if got.Val("error") != nil {
+			t.Fatalf("unexpected error: %s", js(got))
+		}
+		return startArgs
+	}
+
+	if got := run(`{"cwd":$CWD,"agent":"agy","args":["--model","gemini-4-carbon"],"text":"hi"}`); got != `["--model","gemini-4-carbon-high","--effort","high"]` {
+		t.Fatalf("bare model args = %s", got)
+	}
+	if got := run(`{"cwd":$CWD,"agent":"agy","args":["--model","gemini-4-carbon-medium"],"reasoningEffort":"high","text":"hi"}`); got != `["--model","gemini-4-carbon-high","--effort","high"]` {
+		t.Fatalf("explicit effort override args = %s", got)
+	}
+	if got := run(`{"cwd":$CWD,"agent":"agy","args":["--model=gemini-4-carbon","--effort=medium"],"text":"hi"}`); got != `["--model=gemini-4-carbon-medium","--effort=medium"]` {
+		t.Fatalf("equals flag syntax args = %s", got)
+	}
+}

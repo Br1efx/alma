@@ -57,7 +57,7 @@ func TestAgentModels(t *testing.T) {
 	}
 	// agy's id<TAB>name lines.
 	if got := AgyListedModels("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nbad line\nx\tx\r\n"); !reflect.DeepEqual(got, []AgentModel{
-		{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)"}, {ID: "x"},
+		{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)", Efforts: []string{"high"}, HasEfforts: true, DefaultEffort: "high"}, {ID: "x"},
 	}) {
 		t.Fatal(got)
 	}
@@ -124,7 +124,7 @@ func TestAgentModels(t *testing.T) {
 		"?agent=codex":    `{"models":[{"id":"gpt-6.2-sol","label":"GPT-6.2-Sol","description":"Fast.","efforts":["low","high"],"defaultEffort":"low"},{"id":"gpt-6-luna"},{"id":"gpt-old"}],"efforts":["low","medium","high","xhigh"],"launch":{"model":["-m","{model}"],"effort":["-c","model_reasoning_effort={effort}"]}}`,
 		"?agent=grok":     `{"models":[],"efforts":["low","medium","high","xhigh"],"launch":{"model":["-m","{model}"],"effort":["--reasoning-effort","{effort}"]}}`,
 		"?agent=pi":       `{"models":[],"efforts":["off","minimal","low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--thinking","{effort}"]},"problem":{"code":"failed","command":"pi --list-models","detail":"spawn pi ENOENT"}}`,
-		"?agent=agy":      `{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"}],"efforts":["low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--effort","{effort}"]}}`,
+		"?agent=agy":      `{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)","efforts":["high"],"defaultEffort":"high"}],"efforts":["low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--effort","{effort}"]}}`,
 		"?agent=omp":      `{"models":[],"efforts":["off","minimal","low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--thinking","{effort}"]},"problem":{"code":"failed","command":"omp models --json","detail":"spawn omp ENOENT"}}`,
 		"?agent=opencode": `{"models":[],"efforts":[],"problem":{"code":"failed","command":"opencode models","detail":"spawn opencode ENOENT"}}`,
 	} {
@@ -522,5 +522,82 @@ func TestAgentModelsCodexAccount(t *testing.T) {
 		if got := get(id); !strings.Contains(got, `"models":[]`) {
 			t.Fatalf("unexpected catalog for %q: %s", id, got)
 		}
+	}
+}
+
+func TestAgyListedModelsAggregatesFamilyEfforts(t *testing.T) {
+	raw := strings.Join([]string{
+		"Fetching available models...",
+		"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+		"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+		"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+		"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+	}, "\n") + "\n"
+	got := AgyListedModels(raw)
+	want := []AgentModel{
+		{ID: "gemini-4-carbon-high", Label: "Gemini 4 Carbon (High)", Efforts: []string{"low", "medium", "high"}, HasEfforts: true, DefaultEffort: "high"},
+		{ID: "gemini-4-carbon-low", Label: "Gemini 4 Carbon (Low)", Efforts: []string{"low", "medium", "high"}, HasEfforts: true, DefaultEffort: "low"},
+		{ID: "gemini-4-carbon-medium", Label: "Gemini 4 Carbon (Medium)", Efforts: []string{"low", "medium", "high"}, HasEfforts: true, DefaultEffort: "medium"},
+		{ID: "gemini-4-neon-xhigh", Label: "Gemini 4 Neon (XHigh)", Efforts: []string{"high", "xhigh"}, HasEfforts: true, DefaultEffort: "xhigh"},
+		{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)", Efforts: []string{"high", "xhigh"}, HasEfforts: true, DefaultEffort: "high"},
+		{ID: "gemini-pro-orchestrator-neon", Label: "Orchestrator (Neon)"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AgyListedModels:\ngot  %+v\nwant %+v", got, want)
+	}
+}
+
+func TestResolveAgyModelAndEffort(t *testing.T) {
+	models := AgyListedModels(strings.Join([]string{
+		"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+		"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+		"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+		"gemini-4-neon-low\tGemini 4 Neon (Low)",
+		"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+		"gemini-4-lite-low\tGemini 4 Lite (Low)",
+		"gemini-4-lite-medium\tGemini 4 Lite (Medium)",
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+	}, "\n"))
+
+	curCarbonMed := AgentCurrent{Model: "gemini-4-carbon-medium", Effort: "medium"}
+	curNeonXHigh := AgentCurrent{Model: "gemini-4-neon-xhigh", Effort: "xhigh"}
+
+	cases := []struct {
+		name      string
+		models    []AgentModel
+		current   AgentCurrent
+		model     string
+		effort    string
+		wantModel string
+		wantEff   string
+	}{
+		{"base + explicit effort", models, AgentCurrent{}, "gemini-4-carbon", "high", "gemini-4-carbon-high", "high"},
+		{"base + display label + explicit effort", models, AgentCurrent{}, "Gemini 4 Carbon", "medium", "gemini-4-carbon-medium", "medium"},
+		{"base + no effort uses same-family current", models, curCarbonMed, "gemini-4-carbon", "", "gemini-4-carbon-medium", "medium"},
+		{"base + no effort ignores other-family current and prefers high", models, curNeonXHigh, "gemini-4-carbon", "", "gemini-4-carbon-high", "high"},
+		{"base + no effort falls back to medium when high absent", models, AgentCurrent{}, "gemini-4-lite", "", "gemini-4-lite-medium", "medium"},
+		{"suffixed + explicit effort rewrites compound id", models, AgentCurrent{}, "gemini-4-carbon-medium", "high", "gemini-4-carbon-high", "high"},
+		{"suffixed + no effort keeps compound id and extracts effort", models, AgentCurrent{}, "gemini-4-carbon-medium", "", "gemini-4-carbon-medium", "medium"},
+		{"suffixed + unsupported effort keeps direct id and drops effort", models, AgentCurrent{}, "gemini-4-carbon-medium", "xhigh", "gemini-4-carbon-medium", ""},
+		{"base + unsupported effort avoids bare base and drops effort", models, AgentCurrent{}, "gemini-4-carbon", "xhigh", "gemini-4-carbon-high", ""},
+		{"orchestrator drops explicit effort", models, AgentCurrent{}, "gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon", ""},
+		{"effort only resolves same-family current model", models, curCarbonMed, "", "high", "gemini-4-carbon-high", "high"},
+		{"effort only with unsupported effort on current drops effort", models, curCarbonMed, "", "xhigh", "", ""},
+		{"cold cache rewrites suffixed model with explicit effort", nil, AgentCurrent{}, "gemini-4-carbon-medium", "high", "gemini-4-carbon-high", "high"},
+		{"cold cache preserves bare model and effort", nil, AgentCurrent{}, "gemini-4-carbon", "high", "gemini-4-carbon", "high"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotModel, gotEff := ResolveAgyModelAndEffort(tc.models, tc.current, tc.model, tc.effort)
+			if gotModel != tc.wantModel || gotEff != tc.wantEff {
+				t.Fatalf("ResolveAgyModelAndEffort(%q, %q) = (%q, %q), want (%q, %q)",
+					tc.model, tc.effort, gotModel, gotEff, tc.wantModel, tc.wantEff)
+			}
+		})
 	}
 }

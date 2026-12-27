@@ -32,7 +32,15 @@ async function fakeLegion(): Promise<{ url: string; bodies: Record<string, unkno
         if (raw) bodies.push(JSON.parse(raw));
         res.setHeader('Content-Type', 'application/json');
         if (p === '/api/legion/roster') return res.end(JSON.stringify({ units: [opencodeUnit] }));
-        if (p === '/api/legion/unit/recruit') return res.end(JSON.stringify(opencodeUnit));
+        if (p === '/api/legion/unit/recruit') {
+            const last = bodies[bodies.length - 1] ?? {};
+            return res.end(JSON.stringify({ ...opencodeUnit, ...(last.effort !== undefined ? { effort: last.effort } : {}) }));
+        }
+        if (p === '/api/legion/unit/update') {
+            const last = bodies[bodies.length - 1] ?? {};
+            return res.end(JSON.stringify({ ...opencodeUnit, ...(last.effort !== undefined ? { effort: last.effort } : {}) }));
+        }
+        if (p === '/api/legion/spawn') return res.end(JSON.stringify({ ref: 'herdr:p2', n: 2, title: 'Omega: work', callsign: 'omega' }));
         if (p === '/api/legion/stop') return res.end(JSON.stringify({ paused: true, pausedWhy: 'stop' }));
         if (p === '/api/legion/pause') return res.end(JSON.stringify({ paused: false, say: 'Stopped in the middle of their step: Bravo.' }));
         res.statusCode = 404;
@@ -76,5 +84,24 @@ describe('alma legion stop', () => {
         const resume = await runLegion(alma.url, 'resume');
         expect(resume.stdout.trim()).toBe('Stopped in the middle of their step: Bravo.');
         expect(alma.bodies[1]).toEqual({ lead: 'alma:th_lead', self: 'alma:th_lead', paused: false });
+    });
+});
+
+describe('alma legion --effort', () => {
+    it('forwards --effort on recruit, unit, and spawn and prints effort on unit lines', async () => {
+        const alma = await fakeLegion();
+        const recruited = await runLegion(alma.url, 'recruit', '--role', 'eng', '--agent', 'agy', '--callsign', 'omega', '--model', 'gemini-4-carbon', '--effort', 'high');
+        expect(alma.bodies[0]).toMatchObject({ role: 'eng', agent: 'agy', callsign: 'omega', model: 'gemini-4-carbon', effort: 'high' });
+        expect(recruited.stdout).toContain('high effort');
+
+        const updated = await runLegion(alma.url, 'unit', 'omega', '--reasoning-effort', 'xhigh');
+        expect(alma.bodies[1]).toMatchObject({ unit: 'omega', effort: 'xhigh' });
+        expect(updated.stdout).toContain('xhigh effort');
+
+        await runLegion(alma.url, 'unit', 'omega', '--effort', 'default');
+        expect(alma.bodies[2]).toMatchObject({ unit: 'omega', effort: '' });
+
+        await runLegion(alma.url, 'spawn', 'omega', 'fix the parser', '--effort', 'high');
+        expect(alma.bodies[3]).toMatchObject({ lead: 'alma:th_lead', callsign: 'omega', text: 'fix the parser', effort: 'high' });
     });
 });

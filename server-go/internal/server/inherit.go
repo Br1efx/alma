@@ -13,6 +13,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -78,55 +79,69 @@ func (s *Server) inheritSettings(ctx context.Context, db *sql.DB, threadID strin
 		fb = saved
 	}
 	// inheritTurnSettings: only what the turn left undefined.
-	if e.ToolKeys == nil {
+	if e.ToolKeys == nil && fb.toolKeys != nil {
 		e.ToolKeys = jsonx.DeepClone(fb.toolKeys)
 	}
-	if e.EnabledMCP == nil {
+	if e.EnabledMCP == nil && fb.mcp != nil {
 		e.EnabledMCP = jsonx.DeepClone(fb.mcp)
 	}
-	if e.Effort == nil {
+	if e.Effort == nil && fb.effort != nil {
 		e.Effort = fb.effort
 	}
-	if turnprep.FastChoice(e.FastMode) == nil {
+	if turnprep.FastChoice(e.FastMode) == nil && fb.fast != nil {
 		e.FastMode = fb.fast
 	}
 	return true, ""
 }
 
 // savedTurnSettings is interactiveTurnSettingsFor's after-restart half: the
-// thread's saved tool selection (AUTO or an array) as toolKeys; found =
-// false: null. why != "": the row cannot be read as Node reads it.
+// thread's saved tool selection (AUTO or an array), reasoning_effort, and
+// fast_mode; found = false when none are saved. why != "": the row cannot be
+// read as Node reads it.
 func savedTurnSettings(ctx context.Context, db *sql.DB, threadID string) (t turnSettings, found bool, why string) {
-	var raw sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT "tools" FROM "chat_threads" WHERE "id" = ?`, threadID).Scan(&raw); err != nil && err != sql.ErrNoRows {
+	if db == nil {
+		return t, false, ""
+	}
+	var raw, effort sql.NullString
+	var fast sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT "tools", "reasoning_effort", "fast_mode" FROM "chat_threads" WHERE "id" = ?`, threadID).Scan(&raw, &effort, &fast); err != nil && err != sql.ErrNoRows {
 		return t, false, "thread tools: " + err.Error()
 	}
-	if !raw.Valid || raw.String == "" {
-		return t, false, ""
-	}
-	v, err := jsonx.Parse([]byte(raw.String))
-	if err != nil {
-		return t, false, "thread tools: bad JSON"
-	}
-	switch k := v.(type) {
-	case string:
-		if k != turnprep.AutoTools {
-			return t, false, ""
+	if raw.Valid && raw.String != "" {
+		v, err := jsonx.Parse([]byte(raw.String))
+		if err != nil {
+			return t, false, "thread tools: bad JSON"
 		}
-		t.toolKeys = []any{turnprep.AutoTools}
-	case []any:
-		t.toolKeys = k
-	default:
-		return t, false, ""
+		switch k := v.(type) {
+		case string:
+			if k == turnprep.AutoTools {
+				t.toolKeys = []any{turnprep.AutoTools}
+			}
+		case []any:
+			t.toolKeys = k
+		}
 	}
-	return t, true, ""
+	if effort.Valid {
+		if e := strings.TrimSpace(effort.String); e != "" {
+			t.effort = e
+		}
+	}
+	if fast.Valid {
+		t.fast = fast.Int64 != 0
+	}
+	return t, t.toolKeys != nil || t.effort != nil || t.fast != nil, ""
 }
 
 // interactiveTurnSettingsFor is Node's: the remembered settings, else the
-// saved selection.
+// saved selection (only when a tool selection was saved, since callers emit
+// tools directly from it).
 func (s *Server) interactiveTurnSettingsFor(ctx context.Context, db *sql.DB, threadID string) (turnSettings, bool, string) {
 	if t, ok := s.interactive.get(threadID); ok {
 		return t, true, ""
 	}
-	return savedTurnSettings(ctx, db, threadID)
+	t, found, why := savedTurnSettings(ctx, db, threadID)
+	if why != "" || !found || t.toolKeys == nil {
+		return turnSettings{}, false, why
+	}
+	return t, true, ""
 }

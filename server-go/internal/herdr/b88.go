@@ -672,10 +672,8 @@ func (s *Service) startTask(h *hubSession, b *jsonx.Object, followTask *string) 
 	if effort == "" {
 		effort = trimmedStr(b.Val("reasoning_effort"))
 	}
-	if pane == "" && effort != "" {
-		if extra := s.effortLaunchArgs(agent, cwd, effort, args); len(extra) > 0 {
-			args = append(slices.Clone(args), extra...)
-		}
+	if pane == "" {
+		args = s.normalizeLaunchArgs(agent, cwd, effort, args)
 	}
 	callerWorkspace := trimmedStr(b.Val("caller_workspace"))
 	if callerWorkspace == "" {

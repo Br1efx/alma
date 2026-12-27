@@ -286,3 +286,64 @@ func TestLaunchAgyHeldByTrustQuestion(t *testing.T) {
 		t.Errorf("%d reads\n%s", reads, f.log())
 	}
 }
+
+func TestLaunchAppliesReasoningEffortAndNormalizesAgyModel(t *testing.T) {
+	run := func(body string, setup func(*Service)) string {
+		t.Helper()
+		var gotArgs string
+		f := &launchFake{reply: func(method string, p *jsonx.Object, n int) (any, *RPCError) {
+			switch method {
+			case "tab.create":
+				return tabMade("p9"), nil
+			case "agent.start":
+				gotArgs = js(p.Val("args"))
+			}
+			return jsonx.NewObject(), nil
+		}}
+		reg, s := launchSetup(t, f)
+		if setup != nil {
+			setup(s)
+		}
+		wantJSON(t, routetest.Obj(t, reg, "POST", "/api/herdr/launch", body, 200), `{"state":"done","pane_id":"p9"}`)
+		return gotArgs
+	}
+
+	if got := run(`{"id":"E1","workspace_id":"w1","agent":"claude","args":["--model","opus"],"reasoningEffort":"high"}`, nil); got != `["--model","opus","--effort","high"]` {
+		t.Fatalf("claude launch args = %s", got)
+	}
+	if got := run(`{"id":"E2","workspace_id":"w1","agent":"codex","args":["-m","gpt-5"],"reasoning_effort":"xhigh"}`, nil); got != `["-m","gpt-5","-c","model_reasoning_effort=xhigh"]` {
+		t.Fatalf("codex launch args = %s", got)
+	}
+
+	withAgyModels := func(s *Service) {
+		none := ""
+		s.models.roots = func(cwd string) AgentConfigRoots {
+			return AgentConfigRoots{Env: map[string]string{}, Home: t.TempDir(), Cwd: cwd, Managed: &none}
+		}
+		s.models.list = func(name string, args ...string) (string, error) {
+			if name == "agy" {
+				return strings.Join([]string{
+					"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+					"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+					"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+					"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+				}, "\n") + "\n", nil
+			}
+			return "", nil
+		}
+		_ = s.AgentModels("agy")
+	}
+
+	if got := run(`{"id":"E3","workspace_id":"w1","agent":"agy","args":["--model","gemini-4-carbon"],"reasoningEffort":"high"}`, withAgyModels); got != `["--model","gemini-4-carbon-high","--effort","high"]` {
+		t.Fatalf("agy base + effort args = %s", got)
+	}
+	if got := run(`{"id":"E4","workspace_id":"w1","agent":"agy","args":["--model","gemini-4-carbon-medium"],"reasoningEffort":"high"}`, withAgyModels); got != `["--model","gemini-4-carbon-high","--effort","high"]` {
+		t.Fatalf("agy suffixed + explicit effort args = %s", got)
+	}
+	if got := run(`{"id":"E5","workspace_id":"w1","agent":"agy","args":["--model","gemini-4-carbon"]}`, withAgyModels); got != `["--model","gemini-4-carbon-high","--effort","high"]` {
+		t.Fatalf("agy base default args = %s", got)
+	}
+	if got := run(`{"id":"E6","workspace_id":"w1","agent":"agy","args":["--model","gemini-pro-orchestrator-neon"],"reasoningEffort":"high"}`, withAgyModels); got != `["--model","gemini-pro-orchestrator-neon"]` {
+		t.Fatalf("agy orchestrator args = %s", got)
+	}
+}

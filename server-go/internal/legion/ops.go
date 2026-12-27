@@ -1267,8 +1267,16 @@ func (s *Service) Spawn(ctx context.Context, b *jsonx.Object) (any, error) {
 	if m.Model != "" {
 		sb.Set("model", m.Model)
 	}
-	if m.Effort != "" {
-		sb.Set("effort", m.Effort)
+	effort := m.Effort
+	if ov := str(b.Val("effort")); ov != "" {
+		effort = ov
+	} else if ov := str(b.Val("reasoningEffort")); ov != "" {
+		effort = ov
+	} else if ov := str(b.Val("reasoning_effort")); ov != "" {
+		effort = ov
+	}
+	if effort != "" {
+		sb.Set("effort", effort)
 	}
 	if m.Base != "" && !isLocalBase(m.Base) && m.Agent != "alma" {
 		sb.Set("computer", m.Base)
@@ -1296,6 +1304,9 @@ func (s *Service) Spawn(ctx context.Context, b *jsonx.Object) (any, error) {
 		return nil, err
 	}
 	m.Ref, m.N = child.Ref, child.N
+	if effort != "" {
+		m.Effort = effort
+	}
 	if op.Round > 0 {
 		m.Round = op.Round
 	}

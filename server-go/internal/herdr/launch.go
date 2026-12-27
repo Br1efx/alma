@@ -65,10 +65,11 @@ type launchState struct {
 
 type launchReq struct {
 	id, workspace, cwd, agent, agentName, account, prompt string
-	worktree                                     bool
-	args                                         []string
-	permissionMode                               string
-	group                                        *ThreadGroup
+	worktree                                              bool
+	args                                                  []string
+	reasoningEffort                                       string
+	permissionMode                                        string
+	group                                                 *ThreadGroup
 }
 // launchCall is one call as POST /api/herdr/rpc makes it: its result, or
 // herdr's error (code, message), or the bridge's.
@@ -120,15 +121,20 @@ func (s *Service) launchRoute(w http.ResponseWriter, r *http.Request, body []byt
 		rpcError(w, r, 400, "bad_request", "expected a JSON object")
 		return nil
 	}
+	effort := trimmedStr(b.Val("reasoningEffort"))
+	if effort == "" {
+		effort = trimmedStr(b.Val("reasoning_effort"))
+	}
 	req := launchReq{
-		id:        trimmedStr(b.Val("id")),
-		workspace: trimmedStr(b.Val("workspace_id")),
-		cwd:       trimmedStr(b.Val("cwd")),
-		agent:     trimmedStr(b.Val("agent")),
-		agentName: trimmedStr(b.Val("agent_name")),
-		account:   trimmedStr(b.Val("account")),
-		worktree:  b.Val("worktree") == true,
-		args:      taskArgs(b.Val("args")),
+		id:              trimmedStr(b.Val("id")),
+		workspace:       trimmedStr(b.Val("workspace_id")),
+		cwd:             trimmedStr(b.Val("cwd")),
+		agent:           trimmedStr(b.Val("agent")),
+		agentName:       trimmedStr(b.Val("agent_name")),
+		account:         trimmedStr(b.Val("account")),
+		worktree:        b.Val("worktree") == true,
+		args:            taskArgs(b.Val("args")),
+		reasoningEffort: effort,
 	}
 	if rawPerm, has := b.Get("permission_mode"); has && rawPerm != nil {
 		rawStr, _ := rawPerm.(string)
@@ -246,7 +252,7 @@ func (s *Service) launchSteps(req launchReq) (pane, promptError string, typed bo
 	target := pane
 	if req.agent != "" {
 		say("agent", req.agentName)
-		args := req.args
+		args := s.normalizeLaunchArgs(req.agent, req.cwd, req.reasoningEffort, req.args)
 		if req.permissionMode != "" {
 			args = ApplyPermissionMode(req.agent, args, req.permissionMode)
 		} else if s.skipPermissions(context.Background()) {

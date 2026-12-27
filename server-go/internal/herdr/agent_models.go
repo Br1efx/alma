@@ -399,7 +399,9 @@ func OmpListedModels(text string) []AgentModel {
 }
 
 // AgyListedModels is agyListedModels: `agy models`, "Fetching…" then an
-// `id<TAB>name` line each.
+// `id<TAB>name` line each. Effort-suffixed variants of the same model family
+// (e.g. gemini-4-carbon-low / -medium / -high) share the family's aggregated
+// effort list and carry their own DefaultEffort.
 func AgyListedModels(text string) []AgentModel {
 	out := []AgentModel{}
 	seen := map[string]bool{}
@@ -421,7 +423,153 @@ func AgyListedModels(text string) []AgentModel {
 		}
 		out = append(out, m)
 	}
+	familyEfforts := map[string][]string{}
+	for _, m := range out {
+		if key, eff := agyFamilyKey(m); key != "" && eff != "" {
+			if !slices.Contains(familyEfforts[key], eff) {
+				familyEfforts[key] = append(familyEfforts[key], eff)
+			}
+		}
+	}
+	for k, levels := range familyEfforts {
+		familyEfforts[k] = OrderEfforts(levels)
+	}
+	for i := range out {
+		if key, eff := agyFamilyKey(out[i]); key != "" {
+			if levels := familyEfforts[key]; len(levels) > 0 {
+				out[i].HasEfforts = true
+				out[i].Efforts = slices.Clone(levels)
+				out[i].DefaultEffort = eff
+			}
+		}
+	}
 	return out
+}
+
+func agyFamilyKey(m AgentModel) (base, effort string) {
+	if b, e := agySplit(m.ID); e != "" {
+		return strings.ToLower(b), e
+	}
+	if m.Label != "" {
+		if b, e := agySplit(m.Label); e != "" {
+			return strings.ToLower(b), e
+		}
+	}
+	return "", ""
+}
+
+func findAgyFamily(models []AgentModel, query string) (direct *AgentModel, family []AgentModel, byEffort map[string]AgentModel, reqBase, reqSuffix string) {
+	reqBase, reqSuffix = agySplit(query)
+	byEffort = map[string]AgentModel{}
+	for i := range models {
+		m := models[i]
+		if direct == nil && (strings.EqualFold(m.ID, query) || (m.Label != "" && strings.EqualFold(m.Label, query))) {
+			direct = &models[i]
+		}
+		idBase, _ := agySplit(m.ID)
+		lblBase := ""
+		if m.Label != "" {
+			lblBase, _ = agySplit(m.Label)
+		}
+		if strings.EqualFold(idBase, reqBase) || (lblBase != "" && strings.EqualFold(lblBase, reqBase)) {
+			family = append(family, m)
+			if e := agyEntryEffort(m); e != "" {
+				if _, exists := byEffort[e]; !exists {
+					byEffort[e] = m
+				}
+			}
+		}
+	}
+	return direct, family, byEffort, reqBase, reqSuffix
+}
+
+func pickAgyFamilyDefault(family []AgentModel, byEffort map[string]AgentModel, reqBase string, current AgentCurrent) (string, string) {
+	if current.Model != "" {
+		curBase, curSuffix := agySplit(current.Model)
+		if strings.EqualFold(curBase, reqBase) {
+			curEff := strings.ToLower(strings.TrimSpace(current.Effort))
+			if curEff == "" {
+				curEff = curSuffix
+			}
+			if curEff != "" {
+				if entry, ok := byEffort[curEff]; ok {
+					return entry.ID, curEff
+				}
+			}
+		}
+	}
+	if entry, ok := byEffort["high"]; ok {
+		return entry.ID, "high"
+	}
+	if entry, ok := byEffort["medium"]; ok {
+		return entry.ID, "medium"
+	}
+	return family[0].ID, agyEntryEffort(family[0])
+}
+
+// ResolveAgyModelAndEffort bidirectionally aligns an agy model selector and
+// thinking effort against `agy models` (and AgyCurrent as fallback):
+//   - a bare family name ("gemini-4-carbon") resolves to a real compound ID
+//     ("gemini-4-carbon-high") so agy does not drop to Model Selection: None;
+//   - an explicit effort overrides a suffixed model's level
+//     ("gemini-4-carbon-medium" + "high" -> "gemini-4-carbon-high", "high");
+//   - non-thinking listed models (e.g. Orchestrator) drop --effort.
+func ResolveAgyModelAndEffort(models []AgentModel, current AgentCurrent, model, effort string) (resolvedModel, resolvedEffort string) {
+	model = strings.TrimSpace(model)
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if model == "" {
+		if effort == "" {
+			return "", ""
+		}
+		if current.Model != "" && len(models) > 0 {
+			_, family, byEffort, _, _ := findAgyFamily(models, current.Model)
+			if len(byEffort) > 0 {
+				if entry, ok := byEffort[effort]; ok {
+					return entry.ID, effort
+				}
+				return "", ""
+			}
+			if len(family) > 0 {
+				return "", ""
+			}
+		}
+		return "", effort
+	}
+
+	direct, family, byEffort, reqBase, reqSuffix := findAgyFamily(models, model)
+	if len(byEffort) > 0 {
+		if effort != "" {
+			if entry, ok := byEffort[effort]; ok {
+				return entry.ID, effort
+			}
+			if direct != nil {
+				return direct.ID, ""
+			}
+			id, _ := pickAgyFamilyDefault(family, byEffort, reqBase, current)
+			return id, ""
+		}
+		if direct != nil {
+			return direct.ID, agyEntryEffort(*direct)
+		}
+		return pickAgyFamilyDefault(family, byEffort, reqBase, current)
+	}
+	if len(family) > 0 {
+		if direct != nil {
+			return direct.ID, ""
+		}
+		return family[0].ID, ""
+	}
+	// Catalog unavailable or model unlisted: rewrite compound suffix when known.
+	if reqSuffix != "" {
+		if effort != "" {
+			if agyEffortsSet[effort] {
+				return reqBase + "-" + effort, effort
+			}
+			return model, ""
+		}
+		return model, reqSuffix
+	}
+	return model, effort
 }
 
 // codeBuddyModelsRe is where CodeBuddy Code's help names the models this
@@ -1189,6 +1337,112 @@ func hasEffortArg(args []string) bool {
 	return false
 }
 
+func effortFromArgs(args []string) string {
+	for i, a := range args {
+		if a == "--effort" && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+		if v, ok := strings.CutPrefix(a, "--effort="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func replaceModelArg(args []string, model string) []string {
+	out := slices.Clone(args)
+	for i, a := range out {
+		if (a == "--model" || a == "-m") && i+1 < len(out) {
+			out[i+1] = model
+			return out
+		}
+		if strings.HasPrefix(a, "--model=") {
+			out[i] = "--model=" + model
+			return out
+		}
+		if strings.HasPrefix(a, "-m=") {
+			out[i] = "-m=" + model
+			return out
+		}
+	}
+	return append(out, "--model", model)
+}
+
+func replaceOrAppendEffortArg(args []string, effort string) []string {
+	out := slices.Clone(args)
+	for i, a := range out {
+		if a == "--effort" && i+1 < len(out) {
+			out[i+1] = effort
+			return out
+		}
+		if strings.HasPrefix(a, "--effort=") {
+			out[i] = "--effort=" + effort
+			return out
+		}
+	}
+	return append(out, "--effort", effort)
+}
+
+func stripEffortArg(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--effort" {
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(args[i], "--effort=") {
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
+}
+
+// normalizeLaunchArgs applies reasoningEffort and (for agy) bidirectional
+// compound model/effort resolution to CLI launch args.
+func (s *Service) normalizeLaunchArgs(agent, cwd, effort string, args []string) []string {
+	effAgent := agent
+	if effAgent == "" {
+		effAgent = "claude"
+	}
+	if effAgent == "agy" {
+		argModel := modelFromArgs(args)
+		argEffort := effortFromArgs(args)
+		explicitEffort := strings.ToLower(strings.TrimSpace(effort))
+		if explicitEffort == "" {
+			explicitEffort = strings.ToLower(strings.TrimSpace(argEffort))
+		}
+		if argModel == "" && explicitEffort == "" {
+			return args
+		}
+		roots := s.modelRoots(cwd)
+		list := s.effortModels("agy", roots)
+		current := AgyCurrent(roots, list)
+		resolvedModel, resolvedEffort := ResolveAgyModelAndEffort(list, current, argModel, explicitEffort)
+		if resolvedEffort != "" && len(list) == 0 && !agyEffortsSet[resolvedEffort] {
+			resolvedEffort = ""
+		}
+		out := slices.Clone(args)
+		if resolvedModel != "" && resolvedModel != argModel {
+			out = replaceModelArg(out, resolvedModel)
+		}
+		if resolvedEffort != "" {
+			out = replaceOrAppendEffortArg(out, resolvedEffort)
+		} else if argEffort != "" {
+			out = stripEffortArg(out)
+		}
+		return out
+	}
+	if effort != "" {
+		if extra := s.effortLaunchArgs(effAgent, cwd, effort, args); len(extra) > 0 {
+			return append(slices.Clone(args), extra...)
+		}
+	}
+	return args
+}
+
 // effortLaunchArgs resolves CLI flags for reasoningEffort on agent (with
 // optional model from args and cwd), validating against the resolved agent's
 // and known model's supported effort levels so an unsupported level is omitted.
@@ -1219,6 +1473,11 @@ func (s *Service) effortLaunchArgs(agent, cwd, effort string, args []string) []s
 	if targetModel != "" {
 		if m := findAgentModel(list, targetModel); m != nil && m.HasEfforts {
 			allowed = m.Efforts
+		} else if agent == "agy" && len(list) > 0 {
+			_, family, _, _, _ := findAgyFamily(list, targetModel)
+			if len(family) > 0 && family[0].HasEfforts {
+				allowed = family[0].Efforts
+			}
 		} else if agent == "pi" {
 			enriched := EnrichPiModelEfforts([]AgentModel{{ID: targetModel}}, roots)
 			if len(enriched) == 1 && enriched[0].HasEfforts {
