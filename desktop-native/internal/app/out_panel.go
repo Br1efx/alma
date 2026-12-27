@@ -1150,7 +1150,7 @@ func (a *App) artSubagentState(m *api.Message, pt *api.Part) (running, failed bo
 			}
 		}
 	}
-	if messageStreaming && m != nil && pt.ToolCallID != "" && len(msgAcpChildren(m, pt.ToolCallID)) > 0 {
+	if messageStreaming && !tkPartTerminal(pt.State) && m != nil && pt.ToolCallID != "" && len(msgAcpChildren(m, pt.ToolCallID)) > 0 {
 		return true, false
 	}
 	if pt.State == "output-error" || pt.State == "output-denied" {

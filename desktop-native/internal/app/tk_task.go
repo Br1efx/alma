@@ -51,6 +51,10 @@ func tkTerminalTaskStatus(s string) bool {
 	return false
 }
 
+func tkPartTerminal(state string) bool {
+	return state == "output-available" || state == "output-error" || state == "output-denied"
+}
+
 func tkHasAsyncLaunchText(s string) bool {
 	return strings.HasPrefix(strings.TrimSpace(s), "Async agent launched")
 }
@@ -311,9 +315,10 @@ func (a *App) tkTaskBlock(c *ui.Context, p *theme.Palette, m *api.Message, pt *a
 			}
 		}
 		if !isOutput && len(runs) == 0 && len(kids) > 0 {
+			kidsStreaming := messageStreaming && (asyncLaunched || !tkPartTerminal(pt.State))
 			runs = append(runs, run{api.Message{ID: "acp:" + pt.ToolCallID, ThreadID: m.ThreadID,
-				Message: api.UIMessage{ID: "acp:" + pt.ToolCallID, Role: "assistant", Parts: msgSubParts(kids, messageStreaming)}}, messageStreaming})
-			isStreaming = isStreaming || messageStreaming
+				Message: api.UIMessage{ID: "acp:" + pt.ToolCallID, Role: "assistant", Parts: msgSubParts(kids, kidsStreaming)}}, kidsStreaming})
+			isStreaming = isStreaming || kidsStreaming
 		}
 		hasContent = len(runs) > 0
 	}

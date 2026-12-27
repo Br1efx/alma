@@ -129,3 +129,46 @@ func TestG187SubagentRunRoute(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestG187SubagentRunFinishesOnParentTaskNotification(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	s := &Service{Host: acpsession.Host{Home: home, Getenv: func(string) string { return "" }}, Now: func() time.Time { return now }}
+	r := router.New("")
+	s.Register(r)
+	get := func(target string) string {
+		t.Helper()
+		return jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, target, "", 200))
+	}
+
+	sessFile := filepath.Join(home, ".claude", "projects", "-p", "sess3.jsonl")
+	dir := filepath.Join(home, ".claude", "projects", "-p", "sess3", "subagents")
+	meta := filepath.Join(dir, "agent-n1.meta.json")
+	logFile := filepath.Join(dir, "agent-n1.jsonl")
+	writeFile(t, meta, `{"toolUseId":"toolu_notif"}`)
+	writeFile(t, logFile, `{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}`+"\n")
+	writeFile(t, sessFile, `{"type":"user","message":{"role":"user","content":"<task-notification>\n<tool-use-id>toolu_other</tool-use-id>\n<status>completed</status>\n</task-notification>"}}`+"\n")
+
+	// Unrelated notification must NOT finish toolu_notif.
+	if got := get("/api/acp/subagents/toolu_notif"); got != `{"found":true,"finished":false,"parts":[{"type":"text","text":"working"}]}` {
+		t.Fatalf("unrelated notification finished subagent: %s", got)
+	}
+
+	// Matching <tool-use-id> notification finishes it immediately even without meta.finished=true,
+	// and includes lines appended to the subagent transcript before the read.
+	appendFile(t, logFile, `{"type":"assistant","message":{"content":[{"type":"text","text":"final"}]}}`+"\n")
+	appendFile(t, sessFile, `{"type":"user","message":{"role":"user","content":"<task-notification>\n<tool-use-id>toolu_notif</tool-use-id>\n<status>completed</status>\n</task-notification>"}}`+"\n")
+	if got := get("/api/acp/subagents/toolu_notif"); got != `{"found":true,"finished":true,"parts":[{"type":"text","text":"working"},{"type":"text","text":"final"}]}` {
+		t.Fatalf("matching tool-use-id notification did not finish subagent: %s", got)
+	}
+
+	// Matching <task-id> (agent id from agent-<id>.meta.json) also finishes it.
+	meta2 := filepath.Join(dir, "agent-ag42.meta.json")
+	logFile2 := filepath.Join(dir, "agent-ag42.jsonl")
+	writeFile(t, meta2, `{"toolUseId":"toolu_by_taskid"}`)
+	writeFile(t, logFile2, `{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`+"\n")
+	appendFile(t, sessFile, `{"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>ag42</task-id>\n<status>completed</status>\n</task-notification>"}}`+"\n")
+	if got := get("/api/acp/subagents/toolu_by_taskid"); got != `{"found":true,"finished":true,"parts":[{"type":"text","text":"ok"}]}` {
+		t.Fatalf("matching task-id notification did not finish subagent: %s", got)
+	}
+}

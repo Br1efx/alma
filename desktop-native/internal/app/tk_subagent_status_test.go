@@ -249,3 +249,79 @@ func TestArtOutputsTracksBackgroundAndAsyncSubagents(t *testing.T) {
 		t.Fatalf("finished ACP subagent should flip to done, got %+v", got["bg-acp"])
 	}
 }
+
+func TestCompletedForegroundAcpSubagentStopsSpinningWhileParentStreams(t *testing.T) {
+	i18n.SetLanguage("en")
+	t.Cleanup(func() { i18n.SetLanguage("en") })
+
+	mkPart := func(raw string) api.Part {
+		var p api.Part
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	renderBadge := func(a *App, m *api.Message, pt *api.Part) []string {
+		tt := ui.NewTester(func(c *ui.Context) {
+			a.tkTaskBlock(c, theme.Light(), m, pt, "")
+		}, 600, 320)
+		tt.Frame()
+		return tt.Texts()
+	}
+	hasText := func(texts []string, want string) bool {
+		for _, s := range texts {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	a, ts := liveApp()
+	testDockAgentsCleanup(t, a)
+	a.current = "t1"
+	a.generating["t1"] = true
+
+	// Foreground ACP Task already returned its result, with nested child parts,
+	// while the parent assistant turn continues streaming its follow-up answer.
+	doneTask := mkPart(`{"type":"tool-Task","toolCallId":"fg-acp-done","state":"output-available","input":{"description":"Check code","subagent_type":"Explore","prompt":"check"},"output":"Done checking."}`)
+	doneChild := mkPart(`{"type":"tool-Read","toolCallId":"child-1","parentToolCallId":"fg-acp-done","state":"input-available","input":{"file_path":"a.go"}}`)
+	// A still-running foreground ACP Task with nested child parts must keep spinning.
+	liveTask := mkPart(`{"type":"tool-Task","toolCallId":"fg-acp-live","state":"input-available","input":{"description":"Still working","subagent_type":"Explore","prompt":"work"}}`)
+	liveChild := mkPart(`{"type":"tool-Read","toolCallId":"child-2","parentToolCallId":"fg-acp-live","state":"input-available","input":{"file_path":"b.go"}}`)
+
+	m := api.Message{
+		ID:        "t1--m1",
+		ThreadID:  "t1",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Message: api.UIMessage{
+			ID:    "m1",
+			Role:  "assistant",
+			Parts: []api.Part{doneTask, doneChild, liveTask, liveChild},
+		},
+	}
+	ts.data.Messages = []api.Message{m}
+
+	texts := renderBadge(a, &ts.data.Messages[0], &ts.data.Messages[0].Message.Parts[0])
+	if !hasText(texts, "Completed") || hasText(texts, "Streaming") || hasText(texts, "Running") {
+		t.Fatalf("completed foreground ACP Task kept spinning while parent streams: %v", texts)
+	}
+
+	textsLive := renderBadge(a, &ts.data.Messages[0], &ts.data.Messages[0].Message.Parts[2])
+	if hasText(textsLive, "Completed") || !hasText(textsLive, "Streaming") {
+		t.Fatalf("active foreground ACP Task should stay Streaming: %v", textsLive)
+	}
+
+	s := a.artSFor(false)
+	_, tasks := a.artOutputs(s, "t1", ts.data.Messages)
+	byID := map[string]outTask{}
+	for _, tk := range tasks {
+		byID[tk.id] = tk
+	}
+	if byID["fg-acp-done"].running {
+		t.Fatalf("completed foreground ACP Task should not be running in Subagents dock: %+v", byID["fg-acp-done"])
+	}
+	if !byID["fg-acp-live"].running {
+		t.Fatalf("active foreground ACP Task should stay running in Subagents dock: %+v", byID["fg-acp-live"])
+	}
+}

@@ -33,7 +33,12 @@ const (
 	maxMisses  = 500
 )
 
-var toolUseIDRe = lazyre.New(`^[\w-]+$`)
+var (
+	toolUseIDRe       = lazyre.New(`^[\w-]+$`)
+	notifToolUseIDRe  = lazyre.New(`<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>`)
+	notifTaskIDRe     = lazyre.New(`<task-id>\s*([^<\s]+)\s*</task-id>`)
+	taskNotificationB = []byte("<task-notification>")
+)
 
 func claudeConfigDirs(home string, getenv func(string) string) []string {
 	var out []string
@@ -261,11 +266,66 @@ func textPart(typ, text string) *jsonx.Object {
 }
 
 type runState struct {
-	meta     string
-	offset   int64
-	parts    []*jsonx.Object
-	tools    map[string]int
-	finished bool
+	meta         string
+	agentID      string
+	parent       string
+	parentOffset int64
+	parentDone   bool
+	offset       int64
+	parts        []*jsonx.Object
+	tools        map[string]int
+	finished     bool
+}
+
+// parentNotified incrementally scans the parent Claude session transcript for a
+// <task-notification> matching this subagent's toolUseID or agentID. Some
+// Claude Code runs emit the notification before (or without) setting
+// "finished": true in agent-<id>.meta.json.
+func (st *runState) parentNotified(toolUseID string) bool {
+	if st.parentDone {
+		return true
+	}
+	if st.parent == "" {
+		return false
+	}
+	info, err := os.Stat(st.parent)
+	if err != nil || info.Size() <= st.parentOffset {
+		return false
+	}
+	f, err := os.Open(st.parent)
+	if err != nil {
+		return false
+	}
+	buf := make([]byte, info.Size()-st.parentOffset)
+	n, _ := f.ReadAt(buf, st.parentOffset)
+	f.Close()
+	buf = buf[:n]
+	end := bytes.LastIndexByte(buf, '\n')
+	if end < 0 {
+		return false
+	}
+	st.parentOffset += int64(end + 1)
+	if !bytes.Contains(buf[:end], taskNotificationB) {
+		return false
+	}
+	for _, line := range bytes.Split(buf[:end], []byte{'\n'}) {
+		if !bytes.Contains(line, taskNotificationB) {
+			continue
+		}
+		if toolUseID != "" {
+			if m := notifToolUseIDRe.FindSubmatch(line); m != nil && string(m[1]) == toolUseID {
+				st.parentDone = true
+				return true
+			}
+		}
+		if st.agentID != "" {
+			if m := notifTaskIDRe.FindSubmatch(line); m != nil && string(m[1]) == st.agentID {
+				st.parentDone = true
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // orderedKeys is a JS Map's key order: a key keeps its place when set again.
@@ -336,7 +396,9 @@ func (s *SubagentRuns) Read(toolUseID string, sinceMs float64, home string, gete
 			delete(s.misses, toolUseID)
 			s.missOrder.remove(toolUseID)
 		}
-		state = &runState{meta: meta, tools: map[string]int{}}
+		agentID := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(meta), ".meta.json"), "agent-")
+		parent := filepath.Dir(filepath.Dir(meta)) + ".jsonl"
+		state = &runState{meta: meta, agentID: agentID, parent: parent, tools: map[string]int{}}
 		s.runs[toolUseID] = state
 		s.runOrder = append(s.runOrder, toolUseID)
 		if len(s.runOrder) > maxRuns {
@@ -353,8 +415,16 @@ func (s *SubagentRuns) Read(toolUseID string, sinceMs float64, home string, gete
 			if v, err := jsonx.Parse(b); err == nil {
 				if o, ok := jsonx.AsObject(v); ok {
 					done = o.Val("finished") == true
+					if state.agentID == "" {
+						if aid, ok := o.Val("agentId").(string); ok {
+							state.agentID = strings.TrimSpace(aid)
+						}
+					}
 				}
 			}
+		}
+		if !done {
+			done = state.parentNotified(toolUseID)
 		}
 		mtime := 0.0
 		if st, err := os.Stat(file); err == nil {
