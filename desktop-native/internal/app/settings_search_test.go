@@ -356,3 +356,72 @@ func TestSettingsSidebarMoreOpensForItsSection(t *testing.T) {
 		t.Fatalf("tab %q, More open %v", sh.a.sw.tab, sh.a.sw.foldOpen)
 	}
 }
+
+// Activity Recorder, Plugins, People and Team resolve through i18n in the
+// Settings sidebar and search instead of showing hardcoded English.
+func TestSettingsSidebarLocalizedTabNames(t *testing.T) {
+	prev := i18n.Tag()
+	t.Cleanup(func() { i18n.SetLanguage(prev) })
+
+	sh := newSettingsHarness(t, "general", 2400)
+	sh.frames(5)
+	i18n.SetLanguage("zh-CN")
+	sh.frames(5)
+	sh.clickNav(t, "更多")
+	sh.frames(3)
+
+	wantZh := map[string]string{
+		"activity": "活动记录器",
+		"plugins":  "插件",
+		"people":   "联系人",
+		"team":     "团队",
+	}
+	for id, label := range wantZh {
+		if !sh.navHas(label) {
+			t.Errorf("zh-CN sidebar missing %q (%s): %q", label, id, sh.tt.Texts())
+		}
+		hits := sh.a.settingsSearch(label)
+		found := false
+		for _, h := range hits {
+			if h.tab == id && h.page {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("zh-CN settingsSearch(%q) missing page hit for %s: %+v", label, id, hits)
+		}
+	}
+	for _, raw := range []string{"Activity recorder", "Activity Recorder", "Plugins", "People", "Team"} {
+		if sh.navHas(raw) {
+			t.Errorf("zh-CN sidebar leaked untranslated %q", raw)
+		}
+	}
+
+	i18n.SetLanguage("zh-TW")
+	for id, want := range map[string]string{
+		"activity": "活動記錄器",
+		"plugins":  "外掛",
+		"people":   "聯絡人",
+		"team":     "團隊",
+	} {
+		tab, ok := settingsTabByID(id)
+		if !ok || tab.name() != want {
+			t.Errorf("zh-TW tab %s = %q, want %q", id, tab.name(), want)
+		}
+	}
+
+	i18n.SetLanguage("en")
+	for id, want := range map[string]string{
+		"activity":     "Activity recorder",
+		"computer-use": "Computer use",
+		"plugins":      "Plugins",
+		"people":       "People",
+		"team":         "Team",
+	} {
+		tab, ok := settingsTabByID(id)
+		if !ok || tab.name() != want {
+			t.Errorf("en tab %s = %q, want %q", id, tab.name(), want)
+		}
+	}
+}

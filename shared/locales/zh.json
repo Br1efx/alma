@@ -1110,6 +1110,7 @@
             "retry": "重试",
             "searchPlugins": "搜索插件",
             "uninstallConfirmTitle": "卸载插件",
+            "uninstallConfirmDesc": "确定要卸载 \"{{name}}\" 吗？此操作无法撤销。",
             "update": "更新",
             "viewDetails": "查看详情",
             "enterValue": "输入内容",

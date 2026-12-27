@@ -1112,6 +1112,7 @@
             "retry": "Retry",
             "searchPlugins": "Search plugins",
             "uninstallConfirmTitle": "Uninstall plugin",
+            "uninstallConfirmDesc": "Are you sure you want to uninstall \"{{name}}\"? This action cannot be undone.",
             "update": "Update",
             "viewDetails": "View details",
             "enterValue": "Enter a value",

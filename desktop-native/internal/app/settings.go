@@ -248,6 +248,7 @@ var settingsSearchKeywords = map[string]string{
 	"web-search":        "web search engine 搜索 网络搜索",
 	"chrome-relay":      "chrome relay edge browser use extension tab 浏览器 插件 扩展 中继 标签页",
 	"remote-access":     "remote access mobile relay phone 远程 手机 移动",
+	"team":              "team collaboration host invite channel member 团队 协作 邀请 频道 成员",
 	"user-interface":    "ui font size density interface appearance 界面 字体 密度 外观",
 	"color-scheme":      "theme color dark light scheme win98 主题 颜色 深色 浅色 配色",
 	"network":           "network proxy http socks 网络 代理",
