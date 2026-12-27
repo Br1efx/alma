@@ -1243,10 +1243,11 @@ async function getEnabledGoogleProvider() {
     return (providers || []).find(p => p.type === 'google' && p.apiKey && p.enabled !== false);
 }
 
-async function fetchGeminiImageModelIds(provider) {
+async function fetchGeminiImageModelIds(provider, settings) {
     const baseUrl = (provider.baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
     const apiPath = baseUrl.endsWith('/v1beta') ? '' : '/v1beta';
-    const resp = await fetch(`${baseUrl}${apiPath}/models?key=${provider.apiKey}`);
+    const url = `${baseUrl}${apiPath}/models?key=${provider.apiKey}`;
+    const resp = await fetchWithNetworkProxy(url, undefined, settings);
     if (!resp.ok) {
         throw new Error(`Failed to fetch Gemini models: HTTP ${resp.status}`);
     }
@@ -1423,7 +1424,190 @@ function withThreadSession(headers) {
     return { ...headers, 'x-session-id': threadId };
 }
 
-async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath, referencePaths, size, aspect }) {
+function isLoopbackProxyHost(hostname) {
+    const h = String(hostname || '')
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
+}
+
+function shouldBypassProxyHost(hostname, bypass) {
+    if (!bypass || typeof bypass !== 'string') return false;
+    const host = String(hostname || '')
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '');
+    if (!host) return false;
+    const entries = bypass
+        .split(/[\s,;]+/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+    for (const raw of entries) {
+        if (raw === '*') return true;
+        const entry = raw.startsWith('*.') ? raw.slice(1) : raw;
+        if (entry.startsWith('.')) {
+            if (host.endsWith(entry) || host === entry.slice(1)) return true;
+        } else if (host === entry || host.endsWith('.' + entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function resolveNetworkProxyUrl(settings, targetUrl) {
+    const p = settings && settings.network && settings.network.proxy;
+    if (!p || !p.enabled || p.type === 'system' || !p.host || !p.port) return '';
+    let target;
+    try {
+        target = new URL(targetUrl);
+    } catch {
+        return '';
+    }
+    if (isLoopbackProxyHost(target.hostname)) return '';
+    if (shouldBypassProxyHost(target.hostname, p.bypass || p.noProxy)) return '';
+    const scheme = p.type === 'https' || p.type === 'socks5' ? p.type : 'http';
+    const rawHost = String(p.host).trim().replace(/^\[|\]$/g, '');
+    if (!rawHost) return '';
+    const host = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
+    const port = Number(p.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+    const auth = p.username ? `${encodeURIComponent(p.username)}:${encodeURIComponent(p.password || '')}@` : '';
+    return `${scheme}://${auth}${host}:${port}`;
+}
+
+async function fetchWithNetworkProxy(url, init, settings) {
+    const proxyUrl = resolveNetworkProxyUrl(settings, url);
+    if (!proxyUrl) return fetch(url, init);
+    if (typeof Bun !== 'undefined') {
+        return fetch(url, { ...(init || {}), proxy: proxyUrl });
+    }
+    const proxy = new URL(proxyUrl);
+    const target = new URL(url);
+    if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
+        throw new Error(`Unsupported proxy scheme for CLI image request: ${proxy.protocol}`);
+    }
+    const http = await import('http');
+    const https = await import('https');
+    const tls = await import('tls');
+    const proxyMod = proxy.protocol === 'https:' ? https : http;
+    const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
+    const proxyAuth =
+        proxy.username || proxy.password
+            ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`
+            : '';
+
+    const headers = new Headers((init && init.headers) || undefined);
+    let bodyBuf;
+    if (init && init.body !== undefined && init.body !== null) {
+        if (typeof init.body === 'string') {
+            bodyBuf = Buffer.from(init.body, 'utf8');
+        } else if (Buffer.isBuffer(init.body) || init.body instanceof Uint8Array) {
+            bodyBuf = Buffer.from(init.body);
+        } else {
+            const tmp = new Response(init.body);
+            const ct = tmp.headers.get('content-type');
+            if (ct && !headers.has('content-type')) headers.set('content-type', ct);
+            bodyBuf = Buffer.from(await tmp.arrayBuffer());
+        }
+        headers.set('content-length', String(bodyBuf.length));
+    }
+    const headerObj = Object.fromEntries(headers.entries());
+    const method = (init && init.method) || 'GET';
+
+    const readNodeResponse = res =>
+        new Promise((resolve, reject) => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => {
+                const respHeaders = new Headers();
+                for (const [k, v] of Object.entries(res.headers)) {
+                    if (v === undefined) continue;
+                    if (Array.isArray(v)) {
+                        for (const item of v) respHeaders.append(k, item);
+                    } else {
+                        respHeaders.set(k, String(v));
+                    }
+                }
+                const status = res.statusCode || 200;
+                const noBody = status === 204 || status === 304 || method.toUpperCase() === 'HEAD';
+                resolve(
+                    new Response(noBody ? null : Buffer.concat(chunks), {
+                        status,
+                        statusText: res.statusMessage || '',
+                        headers: respHeaders,
+                    })
+                );
+            });
+            res.on('error', reject);
+        });
+
+    if (target.protocol === 'http:') {
+        return new Promise((resolve, reject) => {
+            const reqHeaders = { ...headerObj, host: target.host };
+            if (proxyAuth) reqHeaders['proxy-authorization'] = proxyAuth;
+            const req = proxyMod.request(
+                {
+                    hostname: proxy.hostname.replace(/^\[|\]$/g, ''),
+                    port: proxyPort,
+                    method,
+                    path: target.href,
+                    headers: reqHeaders,
+                    agent: false,
+                },
+                res => {
+                    readNodeResponse(res).then(resolve, reject);
+                }
+            );
+            req.on('error', reject);
+            if (bodyBuf) req.write(bodyBuf);
+            req.end();
+        });
+    }
+
+    const connectHost = target.hostname.replace(/^\[|\]$/g, '');
+    const connectPort = Number(target.port) || 443;
+    const connectAuthority = `${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${connectPort}`;
+    return new Promise((resolve, reject) => {
+        const connectHeaders = { host: connectAuthority };
+        if (proxyAuth) connectHeaders['proxy-authorization'] = proxyAuth;
+        const connectReq = proxyMod.request({
+            hostname: proxy.hostname.replace(/^\[|\]$/g, ''),
+            port: proxyPort,
+            method: 'CONNECT',
+            path: connectAuthority,
+            headers: connectHeaders,
+            agent: false,
+        });
+        connectReq.on('connect', (res, socket) => {
+            if (res.statusCode !== 200) {
+                socket.destroy();
+                reject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode}`));
+                return;
+            }
+            const tlsSocket = tls.connect({ socket, servername: connectHost });
+            const req = https.request(
+                {
+                    hostname: connectHost,
+                    port: connectPort,
+                    method,
+                    path: `${target.pathname}${target.search}`,
+                    headers: { ...headerObj, host: target.host },
+                    createConnection: () => tlsSocket,
+                    agent: false,
+                },
+                resp => {
+                    readNodeResponse(resp).then(resolve, reject);
+                }
+            );
+            req.on('error', reject);
+            if (bodyBuf) req.write(bodyBuf);
+            req.end();
+        });
+        connectReq.on('error', reject);
+        connectReq.end();
+    });
+}
+
+async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath, referencePaths, size, aspect, settings }) {
     const defaultBaseURL = provider.type === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'https://api.openai.com/v1';
     const baseURL = (provider.baseURL || defaultBaseURL).replace(/\/+$/, '');
     // Edit mode: the source image is the input. Generate mode: any --reference images.
@@ -1452,7 +1636,7 @@ async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath
                 };
             });
             console.error(`Generating via ${baseURL}/images${inputReferences.length ? ` with ${inputReferences.length} input image(s)` : ''}...`);
-            resp = await fetch(`${baseURL}/images`, {
+            resp = await fetchWithNetworkProxy(`${baseURL}/images`, {
                 method: 'POST',
                 headers: { ...headers, 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1461,7 +1645,7 @@ async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath
                     ...(inputReferences.length ? { input_references: inputReferences } : {}),
                     ...(aspect && aspect !== 'auto' ? { aspect_ratio: aspect } : {}),
                 }),
-            });
+            }, settings);
         } else if (inputPaths.length > 0) {
             const formData = new FormData();
             formData.append('model', modelId);
@@ -1478,14 +1662,14 @@ async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath
                 formData.append(imageField, blob, `input-${i}.${ext}`);
             }
             console.error(`Generating (edit) via ${baseURL}/images/edits with ${inputPaths.length} input image(s)...`);
-            resp = await fetch(`${baseURL}/images/edits`, { method: 'POST', headers, body: formData });
+            resp = await fetchWithNetworkProxy(`${baseURL}/images/edits`, { method: 'POST', headers, body: formData }, settings);
         } else {
             console.error(`Generating via ${baseURL}/images/generations...`);
-            resp = await fetch(`${baseURL}/images/generations`, {
+            resp = await fetchWithNetworkProxy(`${baseURL}/images/generations`, {
                 method: 'POST',
                 headers: { ...headers, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model: modelId, prompt, ...(size && size !== 'auto' ? { size } : {}) }),
-            });
+            }, settings);
         }
     } catch (err) {
         console.error(`❌ Image request failed: ${err.message || err}`);
@@ -1510,7 +1694,7 @@ async function generateImageViaOpenAI(provider, modelId, { sub, prompt, editPath
     if (item.b64_json) {
         buffer = Buffer.from(item.b64_json, 'base64');
     } else if (item.url) {
-        const imgResp = await fetch(item.url);
+        const imgResp = await fetchWithNetworkProxy(item.url, undefined, settings);
         if (!imgResp.ok) {
             console.error(`❌ Failed to download generated image: HTTP ${imgResp.status}`);
             process.exit(1);
@@ -5018,8 +5202,9 @@ Environment:
             // Effective aspect ratio: --aspect/--size flag wins, else the configured default
             // (settings.imageGen.aspectRatio). "auto"/empty → no constraint.
             let aspect = aspectOverride;
+            let settings = null;
             try {
-                const settings = await api('GET', '/api/settings');
+                settings = await api('GET', '/api/settings');
                 configuredModel = ((settings && settings.imageGen && settings.imageGen.model) || '').replace(/^models\//, '');
                 if (!modelOverride && configuredModel) {
                     modelOverride = configuredModel;
@@ -5104,7 +5289,7 @@ Environment:
                 if (ovProvider && ovProvider.type === 'google') {
                     modelOverride = ovModelId; // strip prefix, let the Gemini path handle it
                 } else if (ovProvider) {
-                    await generateImageViaOpenAI(ovProvider, ovModelId, { sub, prompt, editPath, referencePaths, size: openaiSize, aspect });
+                    await generateImageViaOpenAI(ovProvider, ovModelId, { sub, prompt, editPath, referencePaths, size: openaiSize, aspect, settings });
                     // generateImageViaOpenAI always exits; the line below is unreachable.
                 } else if (modelFromConfig) {
                     console.error(
@@ -5126,7 +5311,7 @@ Environment:
 
             let modelIds = [];
             try {
-                modelIds = await fetchGeminiImageModelIds(googleProvider);
+                modelIds = await fetchGeminiImageModelIds(googleProvider, settings);
             } catch (err) {
                 console.error(`❌ Failed to fetch image models: ${err.message || err}`);
                 process.exit(1);
@@ -5232,14 +5417,14 @@ Environment:
             console.error(`Generating with ${model}...`);
             const baseUrl = (googleProvider.baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
             const apiPath = baseUrl.endsWith('/v1beta') ? '' : '/v1beta';
-            const resp = await fetch(`${baseUrl}${apiPath}/models/${model}:generateContent?key=${googleProvider.apiKey}`, {
+            const resp = await fetchWithNetworkProxy(`${baseUrl}${apiPath}/models/${model}:generateContent?key=${googleProvider.apiKey}`, {
                 method: 'POST',
                 headers: withThreadSession({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({
                     contents: [{ parts }],
                     generationConfig: { responseModalities: ['TEXT', 'IMAGE'], ...(aspect ? { imageConfig: { aspectRatio: aspect } } : {}) },
                 }),
-            });
+            }, settings);
             const data = await resp.json();
             if (data.error) {
                 console.error(`❌ API error: ${data.error.message}`);

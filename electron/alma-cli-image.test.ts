@@ -262,4 +262,151 @@ describe('alma image CLI', () => {
             await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
         }
     });
+
+    it('routes OpenAI-compatible image generation and image download through settings.network.proxy', async () => {
+        const proxiedRequests: string[] = [];
+        const proxy = createServer(async (req, res) => {
+            proxiedRequests.push(`${req.method} ${req.url}`);
+            if (req.url === 'http://image-api.test.invalid/v1/images/generations') {
+                const body = (await readJson(req)) as { model?: string; prompt?: string };
+                expect(body.model).toBe('agnes-image-2.1-flash');
+                expect(body.prompt).toBe('a red apple');
+                sendJson(res, { data: [{ url: 'http://cdn.test.invalid/apple.png' }] });
+                return;
+            }
+            if (req.url === 'http://cdn.test.invalid/apple.png') {
+                res.writeHead(200, { 'Content-Type': 'image/png' });
+                res.end(Buffer.from('proxied-png'));
+                return;
+            }
+            res.writeHead(502);
+            res.end('unexpected proxy target');
+        });
+        await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+
+        const proxyAddress = proxy.address();
+        if (!proxyAddress || typeof proxyAddress === 'string') throw new Error('Proxy server did not bind to TCP');
+
+        const server = createServer((req, res) => {
+            if (req.url === '/api/settings') {
+                sendJson(res, {
+                    network: {
+                        proxy: {
+                            enabled: true,
+                            type: 'http',
+                            host: '127.0.0.1',
+                            port: proxyAddress.port,
+                        },
+                    },
+                });
+                return;
+            }
+            if (req.url === '/api/providers') {
+                sendJson(res, [
+                    {
+                        id: 'agnes',
+                        name: 'Agnes',
+                        type: 'openai',
+                        apiKey: 'test-key',
+                        baseURL: 'http://image-api.test.invalid/v1',
+                        enabled: true,
+                    },
+                ]);
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+
+        try {
+            const address = server.address();
+            if (!address || typeof address === 'string') throw new Error('Test server did not bind to TCP');
+            const { stdout } = await execFileAsync(
+                process.execPath,
+                [cliPath, 'image', 'generate', '--model', 'agnes:agnes-image-2.1-flash', 'a red apple'],
+                { env: { ...process.env, ALMA_API_URL: `http://127.0.0.1:${address.port}` } }
+            );
+            const outputPath = stdout.trim();
+            generatedPaths.push(outputPath);
+
+            expect(proxiedRequests).toEqual([
+                'POST http://image-api.test.invalid/v1/images/generations',
+                'GET http://cdn.test.invalid/apple.png',
+            ]);
+            expect(outputPath).toMatch(/\.png$/);
+            expect(await readFile(outputPath, 'utf8')).toBe('proxied-png');
+        } finally {
+            await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+            await new Promise<void>((resolve, reject) => proxy.close(error => (error ? reject(error) : resolve())));
+        }
+    });
+
+    it('does not use settings.network.proxy when proxy is disabled', async () => {
+        let proxyHits = 0;
+        const proxy = createServer((_req, res) => {
+            proxyHits++;
+            res.writeHead(502);
+            res.end('should not be called');
+        });
+        await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+
+        const proxyAddress = proxy.address();
+        if (!proxyAddress || typeof proxyAddress === 'string') throw new Error('Proxy server did not bind to TCP');
+
+        let directHits = 0;
+        const server = createServer(async (req, res) => {
+            if (req.url === '/api/settings') {
+                sendJson(res, {
+                    network: {
+                        proxy: {
+                            enabled: false,
+                            type: 'http',
+                            host: '127.0.0.1',
+                            port: proxyAddress.port,
+                        },
+                    },
+                });
+                return;
+            }
+            if (req.url === '/api/providers') {
+                const address = server.address();
+                if (!address || typeof address === 'string') throw new Error('Test server did not bind to TCP');
+                sendJson(res, [
+                    {
+                        id: 'agnes',
+                        name: 'Agnes',
+                        type: 'openai',
+                        apiKey: 'test-key',
+                        baseURL: `http://127.0.0.1:${address.port}/v1`,
+                        enabled: true,
+                    },
+                ]);
+                return;
+            }
+            directHits++;
+            await readJson(req);
+            sendJson(res, { data: [{ b64_json: Buffer.from('direct-image').toString('base64') }] });
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+
+        try {
+            const address = server.address();
+            if (!address || typeof address === 'string') throw new Error('Test server did not bind to TCP');
+            const { stdout } = await execFileAsync(
+                process.execPath,
+                [cliPath, 'image', 'generate', '--model', 'agnes:agnes-image-2.1-flash', 'a red apple'],
+                { env: { ...process.env, ALMA_API_URL: `http://127.0.0.1:${address.port}` } }
+            );
+            const outputPath = stdout.trim();
+            generatedPaths.push(outputPath);
+
+            expect(proxyHits).toBe(0);
+            expect(directHits).toBe(1);
+            expect(await readFile(outputPath, 'utf8')).toBe('direct-image');
+        } finally {
+            await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+            await new Promise<void>((resolve, reject) => proxy.close(error => (error ? reject(error) : resolve())));
+        }
+    });
 });
