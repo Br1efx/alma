@@ -28,6 +28,7 @@ import { withModelExtraBody, withModelHeaders } from './model-overrides';
 import { wrapFetchWithCacheControlFallback } from './cacheControlFallback';
 import { wrapFetchWithRefusedParams } from './refusedParamsFallback';
 import { titleLanguageHint } from './title-language';
+import { decideAcpSessionTitleUpdate } from './acp-session-title';
 import { unquoteTitle } from './title-quotes';
 import { wellFormedJsonStringify } from './well-formed-json';
 import { stripAlmaNotificationFromParts } from './alma-notification-channel';
@@ -5256,6 +5257,9 @@ export class APIServer {
         acpSessionManager.onContextUsage = (threadId, totalTokens, contextWindow) => {
             const usagePercent = Math.round((totalTokens / contextWindow) * 1000) / 10;
             this.broadcastThreadSync('context_usage_update', { threadId, totalTokens, contextWindow, usagePercent });
+        };
+        acpSessionManager.onSessionTitle = (threadId, title) => {
+            void this.handleACPSessionTitle(threadId, title);
         };
         acpSessionManager.setToolExecutionResultCallback((result: ACPToolExecutionResult) => {
             this.handleACPToolExecutionResult(result);
@@ -27003,6 +27007,43 @@ Do NOT include any explanation, just output the title directly.${
             // Broadcast that title generation has finished due to error
             if (!follow) this.broadcastThreadSync('title_generating', { id: threadId, isGeneratingTitle: false });
             return null;
+        }
+    }
+
+    /**
+     * Apply a title pushed by an ACP agent via `session_info_update` when no
+     * direct/auto-detected Tool Model is available. Respects manual renames
+     * (`metadata.titleByUser === true`) and `chat.titleFollowsConversation`.
+     */
+    private async handleACPSessionTitle(threadId: string, title: string): Promise<void> {
+        try {
+            const effective = await getEffectiveToolModel();
+            const hasEffectiveToolModel = !!effective.model;
+            let titleFollowsConversation = false;
+            try {
+                titleFollowsConversation = parseStoredSettings(databaseService.getSettings())?.chat?.titleFollowsConversation === true;
+            } catch {
+                titleFollowsConversation = false;
+            }
+            const thread = databaseService.getThreadById(threadId);
+            if (!thread) return;
+            const decision = decideAcpSessionTitleUpdate({
+                currentTitle: thread.title,
+                metadata: thread.metadata as Record<string, unknown> | null | undefined,
+                nextTitle: title,
+                titleFollowsConversation,
+                hasEffectiveToolModel,
+            });
+            if (!decision.apply) return;
+            databaseService.updateThread(
+                threadId,
+                { title, metadata: decision.metadata },
+                decision.follow ? { skipUpdatedAt: true } : undefined
+            );
+            this.broadcastThreadSync('title_generated', { id: threadId, title, isGeneratingTitle: false });
+            console.log(`[TitleGen] Applied ACP session_info_update title for ${threadId}: "${title}"`);
+        } catch (error) {
+            console.error(`[TitleGen] Failed to apply ACP session title for ${threadId}:`, error);
         }
     }
 

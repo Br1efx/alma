@@ -70,6 +70,7 @@ type QuestionResult struct {
 type UpdateHooks struct {
 	OnCompaction         func(threadID string, s CompactionStatus)
 	OnContextUsage       func(threadID string, totalTokens, contextWindow int)
+	OnSessionTitle       func(threadID, title string)
 	OnToolResult         func(ToolExecutionResult)
 	RequestApproval      func(ctx context.Context, r ApprovalRequest) (Approval, error)
 	RequestUserQuestion  func(ctx context.Context, r QuestionRequest) (QuestionResult, error)
@@ -276,6 +277,11 @@ func (m *Manager) observeUpdate(s *Session, h UpdateHooks, n *jsjson.Object) *js
 				}
 				h.OnContextUsage(s.ThreadID, liveUsed, window)
 			}
+		}
+	}
+	if title, ok := ExtractSessionTitle(update); ok && s.ThreadID == s.AlmaThreadID && m.isCurrentSession(s) {
+		if h.OnSessionTitle != nil {
+			h.OnSessionTitle(s.ThreadID, title)
 		}
 	}
 	if s.Guard != nil && IsReplyUsageUpdate(update) {

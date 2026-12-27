@@ -13,6 +13,7 @@ import type { createACPProvider } from '@mcpc-tech/acp-ai-provider';
 import { loadAcpSdk } from './acp-sdk';
 import { type AcpCompactionStatus, acpCompactionStatus, isAcpCompactionStatusOnly } from './acp-compaction-status';
 import { isAcpProgressTick } from './acp-progress-tick';
+import { extractAcpSessionTitle } from './acp-session-title';
 import { acpContextWindowKey, claudeCodeSessionMeta, isClaudeCodeAcp, reportedWindowFromSessionUpdate } from './acp-context-window';
 import { recordReportedContextWindow } from './contextLimits';
 import { acpAgentPid, disposeAcpProvider } from './acp-dispose';
@@ -478,6 +479,8 @@ class ACPSessionManager {
     private toolExecutionResultCallback: ACPToolExecutionResultCallback | null = null;
     // Callback for the agent's own compaction status (shown with Alma's indicator)
     onContextUsage?: (threadId: string, totalTokens: number, contextWindow: number) => void;
+    // Callback for agent-generated session titles (ACP session_info_update)
+    onSessionTitle?: (threadId: string, title: string) => void;
     private compactionStatusCallback: ACPCompactionStatusCallback | null = null;
     private reapTimer: ReturnType<typeof setInterval> | null = null;
     private settingsSource: (() => unknown) | null = null;
@@ -659,6 +662,14 @@ class ACPSessionManager {
                             if (reportedWindow !== null) {
                                 this.onContextUsage?.(session.threadId, liveUsed, acpCompactWindowFor(session.config) ?? reportedWindow);
                             }
+                        }
+                        const sessionTitle = extractAcpSessionTitle(params?.update);
+                        if (
+                            sessionTitle !== null &&
+                            session.threadId === session.almaThreadId &&
+                            this.sessions.get(sessionKey) === session
+                        ) {
+                            this.onSessionTitle?.(session.threadId, sessionTitle);
                         }
                     } catch {
                         /* capture must never break the notification flow */

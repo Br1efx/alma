@@ -373,6 +373,7 @@ func (h *Host) session(threadID, providerID string, c nodebridge.TurnACPConfig, 
 	m := h.mgr.Wire(s, acpsession.UpdateHooks{
 		OnCompaction:         h.onCompaction,
 		OnContextUsage:       h.onContextUsage,
+		OnSessionTitle:       h.onSessionTitle,
 		OnToolResult:         h.onToolResult,
 		RequestApproval:      h.requestApproval,
 		RequestUserQuestion:  h.requestQuestion,
