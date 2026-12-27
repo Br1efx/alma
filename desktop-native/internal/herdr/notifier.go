@@ -68,13 +68,17 @@ func ArchiveRoute(host, id string) string {
 func ScreenRoute(host string) string { return "/agents/" + encodeURIComponent(host) + "/screen" }
 
 // NeedsYouBetween is the panes whose agent went to asking, or from working
-// to done, between two snapshots. Snoozed panes do not alert while snoozed.
+// to done, between two snapshots. Snoozed and disconnected panes do not alert
+// as needing input.
 func NeedsYouBetween(before map[string]AgentStatus, s Snapshot) []Pane {
 	nowMs := time.Now().UnixMilli()
 	var out []Pane
 	for _, p := range s.Panes {
 		was, ok := before[p.ID]
 		if p.Agent == "" || !ok || was == p.AgentStatus || p.IsSnoozed(nowMs) {
+			continue
+		}
+		if p.AgentStatus == StatusBlocked && p.BlockedKind == "disconnected" {
 			continue
 		}
 		if p.AgentStatus == StatusBlocked || (p.AgentStatus == StatusDone && was == StatusWorking) {
@@ -121,7 +125,14 @@ func AlertWordsFor(s Snapshot, p Pane, hostLabel string) AlertWords {
 	}
 	status := i18n.T("herdr.notify.finished", "Finished")
 	if p.AgentStatus == StatusBlocked {
-		status = i18n.T("herdr.notify.needsYou", "Needs your input")
+		switch p.BlockedKind {
+		case "disconnected":
+			status = i18n.T("herdr.status.disconnected", "Disconnected")
+		case "usage_limit":
+			status = i18n.T("herdr.status.usageLimit", "Usage limit")
+		default:
+			status = i18n.T("herdr.notify.needsYou", "Needs your input")
+		}
 	}
 	// A pane someone named in herdr goes by that name, as in the list (X: @Orz_C).
 	if name := strings.TrimSpace(p.Label); name != "" {

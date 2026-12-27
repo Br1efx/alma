@@ -67,7 +67,7 @@ func lzyleoRig(t *testing.T, screen *string) (*PaneExtras, *HerdrSleep, *float64
 			return obj("read", obj("text", *screen)), nil
 		},
 	}
-	x := &PaneExtras{Asleep: sl, PaneHealth: readers.PaneHealth, StaleBlocked: readers.StaleBlocked, AsleepScreen: readers.AsleepScreen}
+	x := &PaneExtras{Asleep: sl, PaneHealth: readers.PaneHealth, StaleBlocked: readers.StaleBlocked, AsleepScreen: readers.AsleepScreen, ShellScreen: readers.ShellScreen}
 	return x, sl, &now
 }
 
@@ -152,5 +152,38 @@ func TestJustWokenChatIsNotAdopted(t *testing.T) {
 	}
 	if sl.Has("hc:w1-4") {
 		t.Fatal("a just-woken chat was filed asleep again")
+	}
+}
+
+// On Windows, sleepNotice is skipped (no POSIX `true`), so a sleeping agy chat
+// sits at PowerShell with its exit resume hint. A stale agent report from
+// herdr-core must keep it asleep instead of dropping the sleep entry and
+// flipping it to blocked/disconnected (GitHub: #246, #406).
+func TestSleepingWindowsAgyStaysAsleepOnStaleAgent(t *testing.T) {
+	screen := "Resume with -c (or command below):\nagy --conversation=conv-win-1\nPS C:\\Users\\me\\repo> "
+	x, sl, now := lzyleoRig(t, &screen)
+	sl.Add(obj("pane_id", "hc:win-1", "agent", "agy",
+		"agent_session", obj("agent", "agy", "kind", "id", "value", "conv-win-1"),
+		"args", []any{}, "cwd", `C:\Users\me\repo`, "terminal_title", "Push branch",
+		"slept_at", 1.0, "asleep", true))
+	raw := obj("pane_id", "hc:win-1", "agent", "agy", "agent_status", "idle", "cwd", `C:\Users\me\repo`)
+	for i := 0; i < 4; i++ {
+		*now += 5_000
+		out := x.Extras("hc:win-1", raw)
+		if out == nil || out.Val("sleeping") != true || out.Val("blocked_kind") != nil || out.Val("agent_status") != "idle" {
+			t.Fatalf("pass %d: want sleeping idle, got %s", i, js(out))
+		}
+		if !sl.Has("hc:win-1") {
+			t.Fatalf("pass %d: sleeping entry was dropped on stale Windows agent report", i)
+		}
+	}
+	// Once agy actually runs again (screen leaves PowerShell), it wakes normally.
+	screen = "Antigravity CLI\nAsk anything...\n"
+	for i := 0; i < 4 && sl.Has("hc:win-1"); i++ {
+		*now += 5_000
+		x.Extras("hc:win-1", raw)
+	}
+	if sl.Has("hc:win-1") {
+		t.Fatal("expected Windows agy chat to wake once screen left PowerShell")
 	}
 }

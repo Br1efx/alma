@@ -34,8 +34,9 @@ type followRig struct {
 	mu       sync.Mutex
 	now      float64
 	timers   []*followFakeTimer
-	statuses map[string]string
-	items    map[string][]any
+	statuses     map[string]string
+	blockedKinds map[string]string
+	items        map[string][]any
 	screen   string
 	reads    int
 	sendErr  error
@@ -46,7 +47,7 @@ type followRig struct {
 }
 
 func newFollowRig(t *testing.T) *followRig {
-	r := &followRig{t: t, dir: t.TempDir(), now: 1_800_000_000_000, statuses: map[string]string{}, items: map[string][]any{}, online: true}
+	r := &followRig{t: t, dir: t.TempDir(), now: 1_800_000_000_000, statuses: map[string]string{}, blockedKinds: map[string]string{}, items: map[string][]any{}, online: true}
 	r.cwd = filepath.Join(r.dir, "work")
 	if err := os.Mkdir(r.cwd, 0o755); err != nil {
 		t.Fatal(err)
@@ -65,6 +66,9 @@ func newFollowRig(t *testing.T) *followRig {
 				if st != "" {
 					p.Set("agent_status", st)
 				}
+				if bk := r.blockedKinds[id]; bk != "" {
+					p.Set("blocked_kind", bk)
+				}
 				panes = append(panes, p)
 			}
 			return obj("panes", panes)
@@ -76,7 +80,11 @@ func newFollowRig(t *testing.T) *followRig {
 			if _, ok := r.statuses[id]; !ok {
 				return nil
 			}
-			return obj("pane_id", id, "cwd", r.cwd)
+			p := obj("pane_id", id, "cwd", r.cwd)
+			if bk := r.blockedKinds[id]; bk != "" {
+				p.Set("blocked_kind", bk)
+			}
+			return p
 		},
 		Items: func(id string) ([]any, bool) {
 			r.mu.Lock()
@@ -512,24 +520,72 @@ func TestTaskFollowCheckIdle(t *testing.T) {
 	}
 }
 
+func TestTaskFollowDisconnected(t *testing.T) {
+	r := newFollowRig(t)
+	r.watch("p1")
+	r.set("p1", "blocked", assistantSaid("git push succeeded."))
+	r.mu.Lock()
+	r.blockedKinds["p1"] = "disconnected"
+	r.mu.Unlock()
+
+	// An already-finished chat exiting back to PowerShell (idle/done -> blocked
+	// with blocked_kind=disconnected) must not re-trigger follow-ups (GitHub: #406).
+	r.change("p1", "idle", "blocked")
+	r.change("p1", "done", "blocked")
+	if p := r.pending(); len(p) != 0 {
+		t.Fatalf("idle/done -> disconnected scheduled timers: %v", p)
+	}
+
+	// A working chat exiting straight back to PowerShell still reports ONE stop,
+	// with status "idle" (not "blocked" waiting on an answer) and no screen read.
+	r.change("p1", "working", "blocked")
+	r.fire(SettleMS)
+	stops := r.takeStops()
+	if len(stops) != 1 || stops[0].Status != "idle" || stops[0].LastReply != "git push succeeded." || stops[0].Prompt != nil {
+		t.Fatalf("working -> disconnected stops = %+v", stops)
+	}
+	if r.reads != 0 {
+		t.Fatalf("disconnected stop should not read screen for prompt, reads = %d", r.reads)
+	}
+
+	// Transport retries must never send "继续" into a disconnected bare shell.
+	r.set("p1", "blocked", assistantSaid(transportReply))
+	r.change("p1", "working", "blocked")
+	r.fire(SettleMS)
+	if p := r.pending(); len(p) != 0 {
+		t.Fatalf("disconnected pane scheduled transport retry: %v", p)
+	}
+	if stops := r.takeStops(); len(stops) != 1 || stops[0].Status != "idle" {
+		t.Fatalf("expected immediate idle stop without transport retry, got %+v", stops)
+	}
+
+	// CheckIdle also reports "idle", never "blocked (waiting on an answer)".
+	r.now += StallMS + 60_000
+	r.f.CheckIdle()
+	if stops := r.takeStops(); len(stops) != 1 || stops[0].Status != "idle" {
+		t.Fatalf("CheckIdle on disconnected pane = %+v, want status=idle", stops)
+	}
+}
+
 func TestTaskFollowMirrorsNode(t *testing.T) {
 	src := readNodeSource(t, "index.ts")
 	for _, line := range []string{
 		"if (!onStop || !this.watches.get(change.pane_id)) return;",
 		"this.logTransportRetry(change.pane_id, { attempt: this.transportRetries.attempts(change.pane_id), outcome: 'cancelled: working again' });",
-		"if (!isStop(change.from, change.to)) return;",
-		"void this.taskStopped(change.pane_id, change.to).then(stop => stop && onStop(stop));",
+		"const effectiveTo = change.to === 'blocked' && this.isPaneDisconnected(change.pane_id) ? 'idle' : change.to;",
+		"if (!isStop(change.from, effectiveTo)) return;",
+		"void this.taskStopped(change.pane_id, effectiveTo).then(stop => stop && onStop(stop));",
 		"}, SETTLE_MS)",
 		"if (this.paneStatus(paneId) !== status) return null;",
 		"if (this.workspaceGone(paneId)) return null;",
-		"if (status !== 'blocked') {",
+		"if (status !== 'blocked' && !this.isPaneDisconnected(paneId)) {",
 		"const step = this.transportRetries.onStop(paneId, await this.lastReplyOf(paneId));",
 		"this.logTransportRetry(paneId, { attempt: step.giveUp.retries, error: step.giveUp.error, outcome: 'gave up: the user is told' });",
 		"this.logTransportRetry(paneId, { attempt, delayMs, error, outcome: 'scheduled' });",
 		"if (!this.watches.get(paneId)) return this.logTransportRetry(paneId, { attempt, outcome: 'skipped: no longer followed' });",
-		"if (status === null || status === 'working' || status === 'blocked') {",
+		"if (status === null || status === 'working' || status === 'blocked' || disconnected) {",
 		"if (status !== 'working') this.transportRetries.reset(paneId);",
-		"return this.logTransportRetry(paneId, { attempt, outcome: `skipped: ${status ?? 'closed'}` });",
+		"return this.logTransportRetry(paneId, { attempt, outcome: `skipped: ${disconnected ? 'disconnected' : (status ?? 'closed')}` });",
 		"{ text: '继续', pane: paneId }",
 		"this.logTransportRetry(paneId, { attempt, outcome: 'sent' });",
 		"void this.taskStopped(paneId, status).then(stop => stop && onStop?.(stop));",
@@ -545,7 +601,7 @@ func TestTaskFollowMirrorsNode(t *testing.T) {
 		"const cwd = p?.foreground_cwd || p?.cwd;",
 		"if (!cwd || machineOf(fromCoreId(paneId)) || !path.isAbsolute(cwd) || /^[\\\\/]{2}wsl(\\.localhost|\\$)[\\\\/]/i.test(cwd)) return false;",
 		"if (fs.existsSync(cwd)) return false;",
-		"return pane ? pane.agent_status || 'unknown' : null;",
+		"if (pane.agent_status === 'blocked' && (pane.blocked_kind === 'disconnected' || pane.disconnected)) return 'idle';",
 		"if (status === 'blocked' || question) {",
 		"const screen = await this.call('pane.read', { pane_id: paneId, source: 'visible', format: 'text' }, 3_000)",
 		"return { watch, status, lastReply: lastReply(items), question, prompt };",

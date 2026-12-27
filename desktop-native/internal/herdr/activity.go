@@ -480,12 +480,13 @@ func IsUnread(a *ActivityState, p Pane) bool {
 // AttentionCount is the conversations that ask something of the user:
 // one per tab. A finished run is news, not a request, and is not counted
 // (T3 badges approvals and questions, not completions). Snoozed panes
-// (e.g. auto-snoozed on a usage limit) are excluded. a is unused.
+// (e.g. auto-snoozed on a usage limit) and disconnected panes (agent exited
+// back to a shell) are excluded. a is unused.
 func AttentionCount(s Snapshot, a *ActivityState) int {
 	nowMs := time.Now().UnixMilli()
 	n := 0
 	for _, p := range Leads(s) {
-		if p != nil && p.Agent != "" && p.AgentStatus == StatusBlocked && !p.IsSnoozed(nowMs) {
+		if p != nil && p.Agent != "" && p.AgentStatus == StatusBlocked && !p.IsSnoozed(nowMs) && p.BlockedKind != "disconnected" {
 			n++
 		}
 	}

@@ -249,6 +249,10 @@ func (a *AgentStatus) FollowedChanged() {
 	})
 }
 
+func isDisconnectedPane(p *jsonx.Object) bool {
+	return p != nil && (p.Val("blocked_kind") == "disconnected" || jsonx.Truthy(p.Val("disconnected")))
+}
+
 // Changed is statusChanged, for each status change the hub reports.
 func (a *AgentStatus) Changed(change *jsonx.Object) {
 	id, from, to := strVal(change, "pane_id"), strVal(change, "from"), strVal(change, "to")
@@ -289,6 +293,9 @@ func (a *AgentStatus) Changed(change *jsonx.Object) {
 		return
 	}
 	if a.o.IsSnoozed != nil && a.o.IsSnoozed(id) {
+		return
+	}
+	if to == "blocked" && a.o.PaneSession != nil && isDisconnectedPane(a.o.PaneSession(id)) {
 		return
 	}
 	send := a.o.OnAgentNeedsYou
@@ -386,6 +393,9 @@ func (a *AgentStatus) Alert(change *jsonx.Object, send func(AgentAlert)) {
 	if a.o.PaneSession != nil {
 		pane = a.o.PaneSession(id)
 	}
+	if to == "blocked" && isDisconnectedPane(pane) {
+		return
+	}
 	if pane != nil && pane.Val("agent") == "agy" && a.o.AgyTurn != nil {
 		t := a.o.AgyTurn(id, pane)
 		if !t.Asks && t.Busy {
@@ -412,6 +422,9 @@ func (a *AgentStatus) Alert(change *jsonx.Object, send func(AgentAlert)) {
 	what := ""
 	if text, err := a.readScreen(id); err == nil {
 		if a.o.ObserveUsageLimitScreen != nil && a.o.ObserveUsageLimitScreen(id, text) {
+			return
+		}
+		if to == "blocked" && (ParseScreenDisconnected(text) != nil || IsBareShellScreen(text)) {
 			return
 		}
 		prompt = ParsePermissionPrompt(text)

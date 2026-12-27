@@ -179,11 +179,20 @@ func (f *TaskFollow) Follow(change *jsonx.Object) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	take(f.stopTimers, pane)
-	if !IsStop(from, to) {
+	// A disconnected pane (agent exited back to its shell) carries
+	// agent_status="blocked" + blocked_kind="disconnected" for the UI Resume
+	// bar, not because it waits on an answer. Treat it as "idle" so an
+	// already-finished chat exiting to PowerShell does not re-trigger
+	// follow-ups, while a working chat exiting still reports one stop as idle.
+	effectiveTo := to
+	if to == "blocked" && f.paneDisconnected(pane) {
+		effectiveTo = "idle"
+	}
+	if !IsStop(from, effectiveTo) {
 		return
 	}
 	f.set(f.stopTimers, pane, SettleMS, func() {
-		if stop, ok := f.taskStopped(pane, to); ok {
+		if stop, ok := f.taskStopped(pane, effectiveTo); ok {
 			onStop(stop)
 		}
 	})
@@ -228,8 +237,30 @@ func folderGone(pane, cwd string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+func isDisconnectedObj(p any) bool {
+	return ccGet(p, "blocked_kind") == "disconnected" || jsonx.Truthy(ccGet(p, "disconnected"))
+}
+
+// paneDisconnected reports whether pane is currently in the disconnected
+// health state (agent exited back to a shell prompt).
+func (f *TaskFollow) paneDisconnected(pane string) bool {
+	if f.o.Snapshot != nil {
+		for _, p := range asAnyList(ccGet(f.o.Snapshot(), "panes")) {
+			if ccGet(p, "pane_id") == pane {
+				return isDisconnectedObj(p)
+			}
+		}
+	}
+	if f.o.PaneSession != nil {
+		return isDisconnectedObj(f.o.PaneSession(pane))
+	}
+	return false
+}
+
 // paneStatus is the pane's agent_status in the current snapshot ("unknown"
-// when it has none); ok=false when the pane is not in it.
+// when it has none); ok=false when the pane is not in it. A disconnected pane
+// reads as "idle" so follow-ups never mistake an exited agent for one waiting
+// on user input.
 func (f *TaskFollow) paneStatus(pane string) (string, bool) {
 	var snap any
 	if f.o.Snapshot != nil {
@@ -240,7 +271,11 @@ func (f *TaskFollow) paneStatus(pane string) (string, bool) {
 			continue
 		}
 		if v := ccGet(p, "agent_status"); jsonx.Truthy(v) {
-			return jsonx.ToString(v), true
+			st := jsonx.ToString(v)
+			if st == "blocked" && isDisconnectedObj(p) {
+				return "idle", true
+			}
+			return st, true
 		}
 		return "unknown", true
 	}
@@ -396,9 +431,10 @@ func (f *TaskFollow) taskStopped(pane, status string) (TaskStop, bool) {
 	}
 	// A turn cut off by a dropped connection is sent "继续" again, a little
 	// later each time, before anyone is told: the personal agent hears of
-	// it only once the retries are used up.
+	// it only once the retries are used up. Never send "继续" into a
+	// disconnected pane whose agent already exited back to a bare shell.
 	var transportError *TransportFailure
-	if status != "blocked" {
+	if status != "blocked" && !f.paneDisconnected(pane) {
 		step := f.o.Retries.OnStop(pane, prelim.LastReply)
 		if step != nil && step.Retry {
 			f.scheduleRetry(pane, step.Error, step.Attempt, step.DelayMS)
@@ -438,12 +474,14 @@ func (f *TaskFollow) sendRetry(pane string, attempt int) {
 		return
 	}
 	status, ok := f.paneStatus(pane)
-	if !ok || status == "working" || status == "blocked" {
+	if !ok || status == "working" || status == "blocked" || f.paneDisconnected(pane) {
 		if status != "working" {
 			f.o.Retries.Reset(pane)
 		}
 		if !ok {
 			status = "closed"
+		} else if f.paneDisconnected(pane) {
+			status = "disconnected"
 		}
 		f.logRetry(pane, retryEntry{attempt: attempt, outcome: "skipped: " + status})
 		return

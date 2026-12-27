@@ -271,6 +271,31 @@ func TestAgentStatusAlert(t *testing.T) {
 	if got := js(alertOf(&statusRig{pane: agy, screen: string(raw)}, "blocked")); got != `{"paneId":"p1","title":"api · Fix the bug","body":"Allow: Bash(touch s5.txt) · alma"}` {
 		t.Errorf("agy approval panel: %s", got)
 	}
+	// A disconnected pane (e.g. agy exited back to PowerShell after finishing)
+	// must never send a "Needs your input" phone push, whether seen from the
+	// pane metadata or directly from the terminal screen (GitHub: #406).
+	discPane := obj("pane_id", "p1", "agent", "agy", "agent_status", "blocked", "blocked_kind", "disconnected", "disconnected", obj("agent", "agy", "session_id", "conv-1"))
+	if got := alertOf(&statusRig{pane: discPane, screen: "Resume with -c (or command below):\nagy --conversation=conv-1\nPS C:\\Users\\me\\repo> "}, "blocked"); len(got) != 0 {
+		t.Errorf("disconnected agy pane alerted: %s", js(got))
+	}
+	if got := alertOf(&statusRig{pane: agy, screen: "Resume with -c (or command below):\nagy --conversation=conv-1\nPS C:\\Users\\me\\repo> "}, "blocked"); len(got) != 0 {
+		t.Errorf("disconnected agy screen alerted: %s", js(got))
+	}
+	if got := alertOf(&statusRig{pane: agy, screen: "PS C:\\Users\\me\\repo> "}, "blocked"); len(got) != 0 {
+		t.Errorf("bare PowerShell screen alerted: %s", js(got))
+	}
+	rDisc := &statusRig{seen: true, now: PhoneAlertStartupMS + 1, pane: discPane}
+	sDisc := NewAgentStatus(rDisc.options())
+	rDisc.Changed(sDisc, "p1", "idle", "working")
+	rDisc.now += PhoneAlertStartupMS + 1
+	rDisc.Changed(sDisc, "p1", "working", "blocked")
+	time.Sleep(50 * time.Millisecond)
+	rDisc.mu.Lock()
+	discAlerts := len(rDisc.alerts)
+	rDisc.mu.Unlock()
+	if discAlerts != 0 {
+		t.Errorf("Changed pushed %d alerts for disconnected pane, want 0", discAlerts)
+	}
 	r := &statusRig{}
 	o := r.options()
 	o.TurnTitle = func(string) string { return "Fix login" }

@@ -51,6 +51,18 @@ describe('pane-health (Discord: Taichi94)', () => {
             command: 'codex resume 019a5e2c-1111-7222-8333-944455556666',
             reason: 'Disconnected from this task. Any running work continues.',
         });
+
+        const agyScreen = [
+            'Resume with -c (or command below):',
+            'agy --conversation=conv-win-406',
+            'PS C:\\Users\\tester\\repo> ',
+        ].join('\n');
+        expect(parseScreenDisconnected(agyScreen)).toEqual({
+            agent: 'agy',
+            session_id: 'conv-win-406',
+            command: 'agy --conversation=conv-win-406',
+            reason: 'Session exited',
+        });
     });
 
     it('detects Claude synthetic usage limit in transcript and clears after next user message', () => {
@@ -131,12 +143,13 @@ describe('pane-health (Discord: Taichi94)', () => {
         expect(usageLimitIncidentKey({ message: 'Limit hit', reset_at: now + 60_000 })).toMatch(/^at:/);
     });
 
-    it('excludes snoozed panes from Live Activity blocked count', () => {
+    it('excludes snoozed and disconnected panes from Live Activity blocked count', () => {
         const st = activityState({
             workspaces: [{ workspace_id: 'w1', label: 'alma' }],
             tabs: [
                 { tab_id: 't1', workspace_id: 'w1', label: 'Snoozed' },
                 { tab_id: 't2', workspace_id: 'w1', label: 'Working' },
+                { tab_id: 't3', workspace_id: 'w1', label: 'Disconnected' },
             ],
             panes: [
                 {
@@ -153,6 +166,15 @@ describe('pane-health (Discord: Taichi94)', () => {
                     tab_id: 't2',
                     agent: 'claude',
                     agent_status: 'working',
+                },
+                {
+                    pane_id: 'p3',
+                    workspace_id: 'w1',
+                    tab_id: 't3',
+                    agent: 'agy',
+                    agent_status: 'blocked',
+                    blocked_kind: 'disconnected',
+                    disconnected: { agent: 'agy', session_id: 'conv-win-406' },
                 },
             ],
         });

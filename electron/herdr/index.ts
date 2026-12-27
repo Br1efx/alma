@@ -1925,6 +1925,7 @@ export class HerdrService {
         if (!pushable) return;
         if (this.mutes.has(change.workspace_id, change.tab_id)) return;
         if (this.isPaneSnoozed(change.pane_id)) return;
+        if (change.to === 'blocked' && this.isPaneDisconnected(change.pane_id)) return;
         const send = this.options.onAgentNeedsYou;
         // Every computer of an hc mesh sees this terminal: the phone takes
         // it from the one it lives on, as one notification (X: @Orz_C).
@@ -1954,12 +1955,13 @@ export class HerdrService {
         const pending = this.stopTimers.get(change.pane_id);
         if (pending) clearTimeout(pending);
         this.stopTimers.delete(change.pane_id);
-        if (!isStop(change.from, change.to)) return;
+        const effectiveTo = change.to === 'blocked' && this.isPaneDisconnected(change.pane_id) ? 'idle' : change.to;
+        if (!isStop(change.from, effectiveTo)) return;
         this.stopTimers.set(
             change.pane_id,
             setTimeout(() => {
                 this.stopTimers.delete(change.pane_id);
-                void this.taskStopped(change.pane_id, change.to).then(stop => stop && onStop(stop));
+                void this.taskStopped(change.pane_id, effectiveTo).then(stop => stop && onStop(stop));
             }, SETTLE_MS)
         );
     }
@@ -1981,11 +1983,20 @@ export class HerdrService {
         return true;
     }
 
+    private isPaneDisconnected(paneId: string): boolean {
+        const pane = (
+            this.hub.currentSnapshot() as { panes?: { pane_id: string; blocked_kind?: string | null; disconnected?: unknown }[] } | null
+        )?.panes?.find(p => p.pane_id === paneId);
+        return Boolean(pane && (pane.blocked_kind === 'disconnected' || pane.disconnected));
+    }
+
     private paneStatus(paneId: string): string | null {
-        const pane = (this.hub.currentSnapshot() as { panes?: { pane_id: string; agent_status?: string | null }[] } | null)?.panes?.find(
-            p => p.pane_id === paneId
-        );
-        return pane ? pane.agent_status || 'unknown' : null;
+        const pane = (
+            this.hub.currentSnapshot() as { panes?: { pane_id: string; agent_status?: string | null; blocked_kind?: string | null; disconnected?: unknown }[] } | null
+        )?.panes?.find(p => p.pane_id === paneId);
+        if (!pane) return null;
+        if (pane.agent_status === 'blocked' && (pane.blocked_kind === 'disconnected' || pane.disconnected)) return 'idle';
+        return pane.agent_status || 'unknown';
     }
 
     private async taskStopped(paneId: string, status: string): Promise<HerdrTaskStop | null> {
@@ -1996,7 +2007,7 @@ export class HerdrService {
         // later each time, before anyone is told: the personal agent hears of
         // it only once the retries are used up.
         let transportError: HerdrTaskStop['transportError'];
-        if (status !== 'blocked') {
+        if (status !== 'blocked' && !this.isPaneDisconnected(paneId)) {
             const step = this.transportRetries.onStop(paneId, await this.lastReplyOf(paneId));
             if (step && 'retry' in step) {
                 this.scheduleTransportRetry(paneId, step.retry.error, step.retry.attempt, step.retry.delayMs);
@@ -2030,9 +2041,10 @@ export class HerdrService {
     private async sendTransportRetry(paneId: string, attempt: number): Promise<void> {
         if (!this.watches.get(paneId)) return this.logTransportRetry(paneId, { attempt, outcome: 'skipped: no longer followed' });
         const status = this.paneStatus(paneId);
-        if (status === null || status === 'working' || status === 'blocked') {
+        const disconnected = this.isPaneDisconnected(paneId);
+        if (status === null || status === 'working' || status === 'blocked' || disconnected) {
             if (status !== 'working') this.transportRetries.reset(paneId);
-            return this.logTransportRetry(paneId, { attempt, outcome: `skipped: ${status ?? 'closed'}` });
+            return this.logTransportRetry(paneId, { attempt, outcome: `skipped: ${disconnected ? 'disconnected' : (status ?? 'closed')}` });
         }
         try {
             await sendTask(
@@ -2305,7 +2317,8 @@ export class HerdrService {
             return;
         }
         // An agy its transcript has at work asks nothing (agyTurnOf).
-        const pane = this.paneSession(change.pane_id);
+        const pane = this.paneSession(change.pane_id) as (PaneSession & { blocked_kind?: string | null; disconnected?: unknown }) | null;
+        if (change.to === 'blocked' && (pane?.blocked_kind === 'disconnected' || pane?.disconnected)) return;
         if (pane?.agent === 'agy') {
             const t = this.agyTurnOf(change.pane_id, pane, this.agy.get(change.pane_id)?.id ?? pane.agent_session?.value);
             if (!t.asks && t.busy) return;
@@ -2335,6 +2348,9 @@ export class HerdrService {
             const lim = parseScreenUsageLimit(screenText, Date.now());
             if (lim && this.observeUsageLimit(change.pane_id, lim)) {
                 this.hub.redecorate();
+                return;
+            }
+            if (change.to === 'blocked' && (parseScreenDisconnected(screenText) || isBareShellScreen(screenText))) {
                 return;
             }
         }

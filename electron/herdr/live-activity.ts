@@ -52,6 +52,8 @@ interface Snap {
         workspace_id: string;
         agent?: string | null;
         agent_status?: string | null;
+        blocked_kind?: string | null;
+        disconnected?: unknown;
         turn_title?: string | null;
         scheduled_resume?: { send_at?: number } | null;
     }[];
@@ -65,7 +67,13 @@ interface Snap {
 export function activityState(snapshot: unknown, turns?: ReadonlyMap<string, string>): HerdrActivityState {
     const snap = (snapshot ?? {}) as Snap;
     const agents = (snap.panes ?? []).filter(p => p.agent);
-    const blocked = agents.filter(p => p.agent_status === 'blocked' && !(p.scheduled_resume && (p.scheduled_resume.send_at ?? 0) > 0));
+    const blocked = agents.filter(
+        p =>
+            p.agent_status === 'blocked' &&
+            p.blocked_kind !== 'disconnected' &&
+            !p.disconnected &&
+            !(p.scheduled_resume && (p.scheduled_resume.send_at ?? 0) > 0)
+    );
     const working = agents.filter(p => p.agent_status === 'working');
     const row = (p: NonNullable<Snap['panes']>[number]): HerdrActivityAgent => {
         const tab = snap.tabs?.find(t => t.tab_id === p.tab_id);

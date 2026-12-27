@@ -340,6 +340,46 @@ func TestSnoozedExcludedFromAttentionAndAlerts(t *testing.T) {
 	}
 }
 
+// A disconnected pane (e.g. Windows agy exited back to PowerShell after a task)
+// must not fire "Needs your input" desktop alerts or increment the attention
+// badge, and AlertWordsFor names it "Disconnected" rather than "Needs your
+// input" (GitHub: #406).
+func TestDisconnectedExcludedFromDesktopAlertsAndAttention(t *testing.T) {
+	s := Snapshot{
+		Workspaces: []Workspace{{ID: "w1", Label: "alma"}},
+		Tabs: []Tab{
+			{ID: "t1", WorkspaceID: "w1", Number: 1, Label: "git push"},
+			{ID: "t2", WorkspaceID: "w1", Number: 2, Label: "approve"},
+		},
+		Panes: []Pane{
+			{
+				ID: "p1", WorkspaceID: "w1", TabID: "t1", Agent: "agy",
+				AgentStatus: StatusBlocked, BlockedKind: "disconnected",
+				Disconnected: &PaneDisconnected{Agent: "agy", SessionID: "conv-1", Command: "agy --conversation=conv-1"},
+			},
+			{
+				ID: "p2", WorkspaceID: "w1", TabID: "t2", Agent: "claude",
+				AgentStatus: StatusBlocked, BlockedKind: "approve",
+			},
+		},
+	}
+	before := map[string]AgentStatus{"p1": StatusIdle, "p2": StatusWorking}
+	got := NeedsYouBetween(before, s)
+	if len(got) != 1 || got[0].ID != "p2" {
+		t.Fatalf("NeedsYouBetween should exclude disconnected p1, got %+v", got)
+	}
+	beforeWorking := map[string]AgentStatus{"p1": StatusWorking, "p2": StatusIdle}
+	if got := NeedsYouBetween(beforeWorking, s); len(got) != 1 || got[0].ID != "p2" {
+		t.Fatalf("NeedsYouBetween(working->disconnected) should exclude p1, got %+v", got)
+	}
+	if got := AttentionCount(s, nil); got != 1 {
+		t.Fatalf("AttentionCount = %d, want 1 (excluding disconnected p1)", got)
+	}
+	if w := AlertWordsFor(s, s.Panes[0], ""); w.Status != "Disconnected" {
+		t.Fatalf("AlertWordsFor(disconnected).Status = %q, want Disconnected", w.Status)
+	}
+}
+
 // A turn named after a paste placeholder (`alma herdr new` wraps a long task
 // in `<pasted_content id="…">`) is no title: the conversation is named by the
 // next thing down, and a snapshot drops it as it comes in.

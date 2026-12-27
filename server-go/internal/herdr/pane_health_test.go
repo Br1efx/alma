@@ -449,18 +449,20 @@ func TestHerdrScheduleCancelAndResumeNowRoutes(t *testing.T) {
 }
 
 func TestAlertAndLiveActivitySuppressSnoozedPanes(t *testing.T) {
-	// Live Activity excludes blocked panes with an active scheduled_resume.
+	// Live Activity excludes blocked panes with an active scheduled_resume or
+	// blocked_kind=disconnected (exited back to a shell).
 	snap := mustParseObj(t, `{
 		"workspaces": [{"workspace_id":"w1","label":"alma"}],
-		"tabs": [{"tab_id":"t1","workspace_id":"w1","label":"A"},{"tab_id":"t2","workspace_id":"w1","label":"B"}],
+		"tabs": [{"tab_id":"t1","workspace_id":"w1","label":"A"},{"tab_id":"t2","workspace_id":"w1","label":"B"},{"tab_id":"t3","workspace_id":"w1","label":"C"}],
 		"panes": [
 			{"pane_id":"p1","workspace_id":"w1","tab_id":"t1","agent":"codex","agent_status":"blocked","scheduled_resume":{"send_at":1800000000000,"text":"Continue"}},
-			{"pane_id":"p2","workspace_id":"w1","tab_id":"t2","agent":"claude","agent_status":"working"}
+			{"pane_id":"p2","workspace_id":"w1","tab_id":"t2","agent":"claude","agent_status":"working"},
+			{"pane_id":"p3","workspace_id":"w1","tab_id":"t3","agent":"agy","agent_status":"blocked","blocked_kind":"disconnected","disconnected":{"agent":"agy","session_id":"conv-1"}}
 		]
 	}`)
 	st := ActivityState(snap, nil)
 	if st.Val("blocked") != float64(0) || st.Val("working") != float64(1) {
-		t.Fatalf("expected snoozed pane excluded from Live Activity blocked count, got %v", st)
+		t.Fatalf("expected snoozed and disconnected panes excluded from Live Activity blocked count, got %v", st)
 	}
 
 	// Phone alert is suppressed when IsSnoozed returns true.

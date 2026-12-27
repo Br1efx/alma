@@ -1140,6 +1140,23 @@ func (r *PaneReaders) AsleepScreen(id string) (info *DisconnectedInfo, asleep, k
 	return h.asleepInfo, h.asleep, true
 }
 
+// ShellScreen reports whether the pane's last screen read still ends at a
+// shell prompt (Alma's sleep notice, an exited/disconnected resume prompt, or
+// a bare shell). Used on Windows — where sleepNotice is skipped — so a stale
+// agent report does not wake a sleeping chat and turn it into "disconnected".
+func (r *PaneReaders) ShellScreen(id string) (atShell, known bool) {
+	if r == nil || !r.EnableHealth || r.Call == nil || id == "" {
+		return false, true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.health[id]
+	if h == nil || !h.hasScreen {
+		return false, false
+	}
+	return h.asleep || h.disc != nil || h.bareShell, true
+}
+
 // StaleBlocked reports whether a pane herdr/hc still marks "blocked" is
 // actually sitting at a bare shell prompt with no reconnect banner or usage
 // limit, so its stale "Needs input" badge should be cleared (Discord: jym).

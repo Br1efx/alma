@@ -70,6 +70,7 @@ const CODEX_DISCONNECTED = /disconnected from this task\b[^\n]*/i;
 const CODEX_RESUME_CMD = /\b(?:to reconnect,\s*run:|to continue this session,\s*run:?)\s*(codex(?:\.exe)?\s+resume\s+([A-Za-z0-9._-]+))/i;
 const CLAUDE_RESUME_CMD = /\b(?:resume this session with:?|to continue,\s*run:?)\s*(claude(?:\.exe)?\s+(?:--resume|-r)\s+([A-Za-z0-9._-]+))/i;
 const PI_RESUME_CMD = /\b((?:pi|omp)(?:\.exe)?\s+(?:--session|--resume)\s+([A-Za-z0-9._:/\\-]+))/i;
+const AGY_RESUME_CMD = /\bresume with\b[^\n]*:\s*\n\s*((?:\S*[/\\])?(?:agy|antigravity)(?:\.exe)?\s+(?:--conversation|--resume|-r)[=\s]\s*([A-Za-z0-9._-]+))/i;
 const DISCONNECTED_HINT = /(?:disconnected from this task|connection (?:closed|lost)|session disconnected|exited unexpectedly|to reconnect,\s*run:)/i;
 
 const LIVE_PROMPT_ROW = /^[>❯›]\s*$/;
@@ -607,6 +608,10 @@ export function parseScreenDisconnected(screen: string): DisconnectedInfo | null
     if (claudeM) {
         const reason = DISCONNECTED_HINT.exec(block)?.[0].trim() || 'Session exited';
         return { agent: 'claude', session_id: claudeM[2], command: claudeM[1].trim(), reason };
+    }
+    const agyM = AGY_RESUME_CMD.exec(block);
+    if (agyM) {
+        return { agent: 'agy', session_id: agyM[2], command: agyM[1].trim(), reason: 'Session exited' };
     }
     const hintM = DISCONNECTED_HINT.exec(block);
     if (hintM) {
