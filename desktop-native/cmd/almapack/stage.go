@@ -516,6 +516,9 @@ func (p *packer) stage() error {
 	}
 	optional("electron/skills/bundled", "bundled-skills")
 	optional("bin/alma", "cli/alma")
+	if err := p.cliStage(rs); err != nil { // cli_win.go: native Windows alma.exe launcher
+		return err
+	}
 	optional("bin/tui.mjs", "cli/tui.mjs")
 	optional("bin/alma-computer-use-mcp.mjs", "cli/alma-computer-use-mcp.mjs")
 	optional("electron/tts", "tts")

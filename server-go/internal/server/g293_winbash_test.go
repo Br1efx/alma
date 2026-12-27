@@ -184,4 +184,31 @@ func TestG293WinBashBlock(t *testing.T) {
 	if b, why := s.goBashBlock(ctx, db, "t1"); b != nil || !strings.Contains(why, "ALMA_NODE_WIN_BASH") {
 		t.Fatalf("kill switch: %+v %q", b, why)
 	}
+
+	// Native alma.exe launcher in resources/cli is copied next to alma.cmd.
+	t.Setenv("ALMA_NODE_WIN_BASH", "")
+	if _, err := os.Stat(filepath.Join(cli, "alma.exe")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected alma.exe when bundle has none: %v", err)
+	}
+	exeSrc := filepath.Join(res, "cli", "alma.exe")
+	if err := os.WriteFile(exeSrc, []byte("fake-alma-exe-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cliDir := s.bashCliDir(res, filepath.Join(app, "server"), scratch)
+	if cliDir != cli {
+		t.Fatalf("bashCliDir = %q, want %q", cliDir, cli)
+	}
+	gotExe, err := os.ReadFile(filepath.Join(cli, "alma.exe"))
+	if err != nil || string(gotExe) != "fake-alma-exe-v1" {
+		t.Fatalf("copied alma.exe = %q (%v), want %q", gotExe, err, "fake-alma-exe-v1")
+	}
+	// Removing the copied exe invalidates the cache check and restores it.
+	if err := os.Remove(filepath.Join(cli, "alma.exe")); err != nil {
+		t.Fatal(err)
+	}
+	s.bashCliDir(res, filepath.Join(app, "server"), scratch)
+	gotExe, err = os.ReadFile(filepath.Join(cli, "alma.exe"))
+	if err != nil || string(gotExe) != "fake-alma-exe-v1" {
+		t.Fatalf("restored alma.exe = %q (%v), want %q", gotExe, err, "fake-alma-exe-v1")
+	}
 }

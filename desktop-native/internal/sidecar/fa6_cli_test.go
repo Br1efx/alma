@@ -150,3 +150,63 @@ func TestFa6InstallCLIRegularFile(t *testing.T) {
 	Fa6InstallCLI()
 	fa6CheckWrapper(t, path, content)
 }
+
+func TestFa6InstallWinExe(t *testing.T) {
+	bundle := t.TempDir()
+	binDir := t.TempDir()
+	dst := filepath.Join(binDir, "alma.exe")
+
+	checkExe := func(want string) {
+		t.Helper()
+		st, err := os.Lstat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Mode().IsRegular() || (runtime.GOOS != "windows" && st.Mode().Perm()&0o100 == 0) {
+			t.Errorf("alma.exe mode = %v, want a regular file", st.Mode())
+		}
+		if b, err := os.ReadFile(dst); err != nil || string(b) != want {
+			t.Errorf("alma.exe = %q (%v), want %q", b, err, want)
+		}
+	}
+
+	// Missing bundled exe: nothing written.
+	fa6InstallWinExe(bundle, binDir)
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("unexpected alma.exe without bundled binary: %v", err)
+	}
+
+	src := filepath.Join(bundle, "resources", "cli", "alma.exe")
+	fa6WriteTestFile(t, src, "exe-v1")
+	fa6InstallWinExe(bundle, binDir)
+	checkExe("exe-v1")
+
+	// Same bytes: not rewritten.
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(dst, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fa6InstallWinExe(bundle, binDir)
+	if st, err := os.Stat(dst); err != nil || !st.ModTime().Equal(old) {
+		t.Errorf("an up-to-date alma.exe was written again (%v)", err)
+	}
+
+	// Updated binary: replaced.
+	fa6WriteTestFile(t, src, "exe-v2")
+	fa6InstallWinExe(bundle, binDir)
+	checkExe("exe-v2")
+}
+
+func TestFa6InstallWinExeReplacesLink(t *testing.T) {
+	bundle := t.TempDir()
+	binDir := t.TempDir()
+	src := filepath.Join(bundle, "resources", "cli", "alma.exe")
+	dst := filepath.Join(binDir, "alma.exe")
+	fa6WriteTestFile(t, src, "exe-v2")
+	fa6TestSymlink(t, src, dst)
+	fa6InstallWinExe(bundle, binDir)
+	if b, err := os.ReadFile(src); err != nil || string(b) != "exe-v2" {
+		t.Fatalf("bundled alma.exe = %q (%v), want untouched", b, err)
+	}
+	fa6CheckWrapper(t, dst, "exe-v2")
+}

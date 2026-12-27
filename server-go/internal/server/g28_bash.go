@@ -13,6 +13,7 @@ package server
 // turn's Bash runs on Node's tool shell).
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -181,14 +182,22 @@ func (s *Server) bashCliDir(resources, dirname, scratch string) string {
 	}
 	dir := filepath.Join(scratch, "cli-"+strconv.Itoa(os.Getpid()))
 	file := filepath.Join(dir, "alma")
-	key := rt + "\x00" + source + "\x00" + dir
-	bashCliMu.Lock()
-	defer bashCliMu.Unlock()
 	cmdFile := ""
+	exeSrc := ""
+	exeFile := ""
 	if runtime.GOOS == "windows" {
 		cmdFile = filepath.Join(dir, "alma.cmd")
+		if resources != "" {
+			if cand := filepath.Join(resources, "cli", "alma.exe"); regularFileExists(cand) {
+				exeSrc = cand
+				exeFile = filepath.Join(dir, "alma.exe")
+			}
+		}
 	}
-	if bashCliKey == key && fileExists(file) && (cmdFile == "" || fileExists(cmdFile)) {
+	key := rt + "\x00" + source + "\x00" + dir + "\x00" + exeSrc
+	bashCliMu.Lock()
+	defer bashCliMu.Unlock()
+	if bashCliKey == key && fileExists(file) && (cmdFile == "" || fileExists(cmdFile)) && (exeFile == "" || fileExists(exeFile)) {
 		return dir
 	}
 	if err := os.MkdirAll(dir, 0o777); err != nil {
@@ -200,11 +209,17 @@ func (s *Server) bashCliDir(resources, dirname, scratch string) string {
 		return ""
 	}
 	_ = os.Chmod(file, 0o700) // writeFileSync's mode applies to a new file only; ours is ours
-	// G293: on win32 also the wrapper cmd.exe and PowerShell find.
+	// G293: on win32 also the wrapper cmd.exe and PowerShell find; write
+	// alma.cmd before alma.exe because alma.exe reads its target from alma.cmd.
 	if cmdFile != "" {
 		if err := os.WriteFile(cmdFile, []byte(runningCliWrapperCmd(rt, source, !packaged)), 0o666); err != nil {
 			log.Printf("[Shell] Could not bind running Alma CLI: %v", err)
 			return ""
+		}
+	}
+	if exeFile != "" {
+		if err := copyFileIfChanged(exeSrc, exeFile, 0o755); err != nil {
+			log.Printf("[Shell] Could not copy native alma.exe launcher: %v", err)
 		}
 	}
 	bashCliKey = key
@@ -246,6 +261,22 @@ func shellQuoteSingle(v string) string {
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+func regularFileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func copyFileIfChanged(src, dst string, mode os.FileMode) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, data) {
+		return nil
+	}
+	return os.WriteFile(dst, data, mode)
 }
 
 var sweptScratch sync.Once

@@ -95,4 +95,28 @@ func TestFa6CLIWrapperRuns(t *testing.T) {
 	if got := strings.TrimSpace(string(out)); got != `args:["capture","--json","two words"]` {
 		t.Fatalf("output %q", got)
 	}
+
+	// Build and install the native alma.exe launcher alongside alma.cmd:
+	// PATHEXT picks alma.exe and multiline/special-char args survive intact.
+	bundledExe := filepath.Join(res, "cli", "alma.exe")
+	build := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", bundledExe, "../../cmd/almacli")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build almacli: %v\n%s", err, out)
+	}
+	binDir := filepath.Dir(path)
+	fa6InstallWinExe(bundle, binDir)
+	t.Setenv("PATH", binDir+";"+os.Getenv("PATH"))
+	found, err := exec.LookPath("alma")
+	if err != nil || !strings.EqualFold(filepath.Ext(found), ".exe") {
+		t.Fatalf("LookPath(alma) = %q (%v), want alma.exe", found, err)
+	}
+	body := "line1\nline2 & echo boom | more %PATH% \"quoted\"\n中文 🚀"
+	out, err = exec.Command(found, "board", "add", "b_1", "title", "--body", body).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	want := `args:["board","add","b_1","title","--body","line1\nline2 & echo boom | more %PATH% \"quoted\"\n中文 🚀"]`
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Fatalf("native alma.exe output %q, want %q", got, want)
+	}
 }

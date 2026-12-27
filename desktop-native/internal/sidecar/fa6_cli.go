@@ -1,6 +1,7 @@
 package sidecar
 
 import (
+	"bytes"
 	"log"
 	"os"
 	"path/filepath"
@@ -11,9 +12,9 @@ import (
 // The `alma` command (origin main.ts installCliWrapper, cli-wrapper.ts):
 // on every start the packaged app writes a wrapper that runs the bundled
 // bun with resources/cli/alma, ~/.local/bin/alma on macOS and Linux,
-// %LOCALAPPDATA%\Alma\bin\alma.cmd (and that folder on the user's PATH) on
-// Windows. After the switch from Electron it is rewritten to point at the
-// native bundle; Electron's pointed into the removed app.
+// %LOCALAPPDATA%\Alma\bin\alma.exe alongside alma.cmd (and that folder on
+// the user's PATH) on Windows. After the switch from Electron it is rewritten
+// to point at the native bundle; Electron's pointed into the removed app.
 
 // Fa6InstallCLI writes the wrapper when it differs; a development build
 // (no bundled CLI) writes none. Errors are logged, as origin's.
@@ -30,38 +31,63 @@ func Fa6InstallCLI() {
 	if local == "" {
 		local = filepath.Join(home, "AppData", "Local")
 	}
-	path, content, ok := fa6CLIWrapper(BundleDir(exe), home, local, runtime.GOOS, os.Getenv("APPIMAGE"))
+	bundle := BundleDir(exe)
+	path, content, ok := fa6CLIWrapper(bundle, home, local, runtime.GOOS, os.Getenv("APPIMAGE"))
 	if !ok {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("cli: %v", err)
 		return
 	}
 	if runtime.GOOS == "windows" {
-		fa6EnsureUserPath(filepath.Dir(path))
+		fa6EnsureUserPath(dir)
 	}
-	if b, err := os.ReadFile(path); err == nil && string(b) == content {
-		return
+	if fa6InstallFile(path, []byte(content)) {
+		log.Printf("cli: installed the alma command at %s", path)
 	}
-	// Writing follows a symlink, which may lead to the CLI inside the signed
-	// bundle or to nothing: replace the link, not what it points to.
+	if runtime.GOOS == "windows" {
+		fa6InstallWinExe(bundle, dir)
+	}
+}
+
+// fa6InstallFile writes data to path only when it differs. Writing follows a
+// symlink, which may lead to the CLI inside the signed bundle or to nothing:
+// replace the link, not what it points to.
+func fa6InstallFile(path string, data []byte) bool {
+	if b, err := os.ReadFile(path); err == nil && bytes.Equal(b, data) {
+		return false
+	}
 	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		if err := os.Remove(path); err != nil {
 			if !os.IsPermission(err) {
 				log.Printf("cli: %v", err)
 			}
-			return
+			return false
 		}
 	}
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := os.WriteFile(path, data, 0o755); err != nil {
 		if !os.IsPermission(err) {
 			log.Printf("cli: %v", err)
 		}
-		return
+		return false
 	}
 	_ = os.Chmod(path, 0o755) // an existing file keeps its mode on write
-	log.Printf("cli: installed the alma command at %s", path)
+	return true
+}
+
+// fa6InstallWinExe copies the bundled native alma.exe launcher next to
+// alma.cmd so PATHEXT picks the native executable over cmd.exe %*.
+func fa6InstallWinExe(bundle, dir string) {
+	data, err := os.ReadFile(filepath.Join(bundle, "resources", "cli", "alma.exe"))
+	if err != nil {
+		return
+	}
+	dst := filepath.Join(dir, "alma.exe")
+	if fa6InstallFile(dst, data) {
+		log.Printf("cli: installed the alma command at %s", dst)
+	}
 }
 
 // fa6CLIWrapper is the wrapper's path and content for the bundle at
