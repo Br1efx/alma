@@ -1,6 +1,7 @@
 package nupdate
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,11 @@ func removeOld(parent string, prefixes []string, age time.Duration, keep string)
 		path := filepath.Join(parent, e.Name())
 		if !named || path == keep {
 			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(path, "failed")); err == nil {
+			if msg := strings.TrimSpace(string(b)); msg != "" {
+				log.Printf("updater: previous update %s failed: %s", e.Name(), msg)
+			}
 		}
 		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > age {
 			os.RemoveAll(path)

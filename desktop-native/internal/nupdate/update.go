@@ -614,30 +614,140 @@ if [ -f "$work/relaunch" ]; then reopen "$@" & fi
 rm -rf "$work"
 `
 
-// The Windows helper: the same in PowerShell, retrying the moves while
-// the exiting app still holds its files.
+// The Windows helper: wait for the app and any remaining processes running
+// from its folder to exit, retry moving the old app aside and the update in
+// (rolling back if that fails), record the move error on failure, and still
+// relaunch the intact app when asked to so an update failure never leaves
+// the user with a closed app.
 const windowsHelper = `param([int]$procId, [string]$target, [string]$new, [string]$work, [string]$exe)
+$parentDir = Split-Path -Parent $target
+if ($parentDir -and (Test-Path -LiteralPath $parentDir)) {
+  try { Set-Location -LiteralPath $parentDir } catch {}
+}
 try { Wait-Process -Id $procId -ErrorAction SilentlyContinue } catch {}
-if ((Test-Path (Join-Path $work 'on-quit-only')) -and -not (Test-Path (Join-Path $work 'quit')) -and -not (Test-Path (Join-Path $work 'relaunch'))) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }
+if ((Test-Path -LiteralPath (Join-Path $work 'on-quit-only')) -and -not (Test-Path -LiteralPath (Join-Path $work 'quit')) -and -not (Test-Path -LiteralPath (Join-Path $work 'relaunch'))) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue; exit 0 }
 function Remove-Retry($dir) {
   for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $dir); $i++) {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $dir) { Start-Sleep -Milliseconds 500 }
   }
 }
-function Move-Retry($from, $to) {
-  for ($i = 0; $i -lt 50; $i++) {
-    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return $true } catch { Start-Sleep -Milliseconds 200 }
+$targetDirs = New-Object System.Collections.Generic.List[string]
+function Add-TargetDir([string]$p) {
+  if (-not $p) { return }
+  $p = ($p -replace '^\\\\\?\\', '').Replace('/', '\').TrimEnd('\') + '\'
+  foreach ($d in $targetDirs) {
+    if ($d.Equals($p, [StringComparison]::OrdinalIgnoreCase)) { return }
+  }
+  [void]$targetDirs.Add($p)
+}
+Add-TargetDir $target
+try { Add-TargetDir ([IO.Path]::GetFullPath($target)) } catch {}
+try {
+  if (Test-Path -LiteralPath $target) {
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    try {
+      $folder = $fso.GetFolder($target)
+      try {
+        Add-TargetDir $folder.Path
+        Add-TargetDir $folder.ShortPath
+      } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($folder)
+      }
+    } finally {
+      [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fso)
+    }
+  }
+} catch {}
+function Test-InTargetDir([string]$path) {
+  if (-not $path) { return $false }
+  $norm = ($path -replace '^\\\\\?\\', '').Replace('/', '\')
+  foreach ($d in $targetDirs) {
+    if ($norm.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) { return $true }
   }
   return $false
 }
-if (-not (Move-Retry $target (Join-Path $work 'old'))) { Set-Content (Join-Path $work 'failed') 'move aside failed'; exit 1 }
-if (-not (Move-Retry $new $target)) {
-  Move-Retry (Join-Path $work 'old') $target | Out-Null
-  Set-Content (Join-Path $work 'failed') 'swap failed'
+function Get-TargetPids {
+  $seen = @{}
+  try {
+    foreach ($c in @(Get-CimInstance Win32_Process -ErrorAction Stop)) {
+      $id = [int]$c.ProcessId
+      if ($id -ne $PID -and (Test-InTargetDir $c.ExecutablePath)) { $seen[$id] = $true }
+    }
+  } catch {}
+  try {
+    foreach ($p in @(Get-Process -ErrorAction Stop)) {
+      $id = [int]$p.Id
+      if ($id -eq $PID) { continue }
+      $path = $null
+      try { $path = $p.Path } catch {}
+      if (-not $path) { try { $path = $p.MainModule.FileName } catch {} }
+      if (Test-InTargetDir $path) { $seen[$id] = $true }
+    }
+  } catch {}
+  return @($seen.Keys)
+}
+$waitDeadline = (Get-Date).AddSeconds(5)
+while ((Get-Date) -lt $waitDeadline) {
+  if (@(Get-TargetPids).Count -eq 0) { break }
+  Start-Sleep -Milliseconds 200
+}
+$killRound = 0
+$killDeadline = (Get-Date).AddSeconds(5)
+while ((Get-Date) -lt $killDeadline) {
+  $rem = @(Get-TargetPids)
+  if ($rem.Count -eq 0) { break }
+  foreach ($id in $rem) {
+    $killed = $false
+    try { Stop-Process -Id $id -Force -ErrorAction Stop; $killed = $true } catch {}
+    if (-not $killed -or $killRound -gt 0) {
+      try { & "$env:SystemRoot\System32\taskkill.exe" /F /PID $id 2>$null | Out-Null } catch {}
+    }
+  }
+  $killRound++
+  Start-Sleep -Milliseconds 200
+}
+$script:lastMoveErr = ''
+function Move-Retry($from, $to) {
+  $script:lastMoveErr = ''
+  $attempts = 50
+  if ($env:ALMA_SWAP_MOVE_RETRIES) {
+    $n = 0
+    if ([int]::TryParse($env:ALMA_SWAP_MOVE_RETRIES, [ref]$n) -and $n -gt 0) { $attempts = $n }
+  }
+  for ($i = 0; $i -lt $attempts; $i++) {
+    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return $true } catch {
+      $script:lastMoveErr = ($_.Exception.Message -replace '[\r\n]+', ' ').Trim()
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  return $false
+}
+function Fail-Swap($reason) {
+  $msg = if ($script:lastMoveErr) { $reason + ': ' + $script:lastMoveErr } else { $reason }
+  $failedFile = Join-Path $work 'failed'
+  try { [IO.File]::WriteAllText($failedFile, $msg) } catch { Set-Content -LiteralPath $failedFile -Value $msg -ErrorAction SilentlyContinue }
+  if ((Test-Path -LiteralPath (Join-Path $work 'relaunch')) -and (Test-Path -LiteralPath $exe)) {
+    Start-Process -FilePath $exe
+  }
   exit 1
 }
-if (Test-Path (Join-Path $work 'relaunch')) { Start-Process -FilePath $exe }
+if (-not (Move-Retry $target (Join-Path $work 'old'))) {
+  Remove-Item -LiteralPath (Join-Path $work 'update.zip') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $work 'new') -Recurse -Force -ErrorAction SilentlyContinue
+  Fail-Swap 'move aside failed'
+}
+if (-not (Move-Retry $new $target)) {
+  $swapErr = $script:lastMoveErr
+  $restored = Move-Retry (Join-Path $work 'old') $target
+  if ($restored) {
+    Remove-Item -LiteralPath (Join-Path $work 'update.zip') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $work 'new') -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  $script:lastMoveErr = $swapErr
+  Fail-Swap 'swap failed'
+}
+if (Test-Path -LiteralPath (Join-Path $work 'relaunch')) { Start-Process -FilePath $exe }
 Remove-Retry $work
 `
 

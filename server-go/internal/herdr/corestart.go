@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -66,12 +67,33 @@ func runCommand(ctx context.Context, file string, args []string, env []string, n
 	return err
 }
 
+// coreWorkDir picks a neutral working directory (home, else temp) so a
+// long-lived herdr-core daemon never inherits Alma's install directory as its
+// CWD. On Windows an open CWD handle inside the install folder prevents the
+// auto-updater from moving the folder aside during an update.
+func coreWorkDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if st, err := os.Stat(home); err == nil && st.IsDir() {
+			return home
+		}
+	}
+	if tmp := os.TempDir(); tmp != "" {
+		if st, err := os.Stat(tmp); err == nil && st.IsDir() {
+			return tmp
+		}
+	}
+	return ""
+}
+
 // runOutput is defaultRun with its stdout.
 func runOutput(ctx context.Context, file string, args []string, env []string, noTerminal bool, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, file, args...)
 	cmd.Env = env
+	if dir := coreWorkDir(); dir != "" {
+		cmd.Dir = dir
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -92,12 +92,29 @@ async function coreDownloadSize(platform: NodeJS.Platform, arch: string): Promis
 
 const CORE_RELEASES = 'https://releases.herdr.dev';
 
+/**
+ * Neutral working directory for spawning herdr-core (home, else tmpdir) so
+ * the long-lived daemon never inherits Alma's install folder as its CWD — on
+ * Windows that holds a directory handle that blocks auto-update swaps.
+ */
+export function neutralWorkDir(): string | undefined {
+    for (const dir of [os.homedir(), os.tmpdir()]) {
+        try {
+            if (dir && fs.statSync(dir).isDirectory()) return dir;
+        } catch {
+            /* try next */
+        }
+    }
+    return undefined;
+}
+
 const defaultRun: Run = (file, args, opts) =>
     new Promise((resolve, reject) => {
         execFile(
             file,
             args,
             {
+                cwd: neutralWorkDir(),
                 timeout: opts.timeout,
                 env: opts.env,
                 maxBuffer: 4 * 1024 * 1024,

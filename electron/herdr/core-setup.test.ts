@@ -1,6 +1,7 @@
+import fs from 'fs';
 import path from 'path';
 import { describe, expect, it, vi } from 'vitest';
-import { coreBinaryCandidates, coreEnv, coreSupported, coreTarget, HerdrCoreSetup, INSTALL_PS1, INSTALL_SH, readableError, type Run } from './core-setup';
+import { coreBinaryCandidates, coreEnv, coreSupported, coreTarget, HerdrCoreSetup, INSTALL_PS1, INSTALL_SH, neutralWorkDir, readableError, type Run } from './core-setup';
 import { InstallError, type Installer } from './installer';
 
 const HOME = '/Users/u';
@@ -346,5 +347,11 @@ describe('coreEnv', () => {
         const started = run.mock.calls.find(c => (c as unknown[])[0] === exe && ((c as unknown[])[1] as string[]).join(' ') === 'server start') as unknown[] | undefined;
         expect(started).toBeTruthy();
         expect((started![2] as { env: NodeJS.ProcessEnv }).env.PATH).toBe('C:\\Windows');
+    });
+
+    it('resolves a neutral existing working directory for spawning herdr-core', () => {
+        const dir = neutralWorkDir();
+        expect(dir).toBeTruthy();
+        expect(fs.statSync(dir!).isDirectory()).toBe(true);
     });
 });

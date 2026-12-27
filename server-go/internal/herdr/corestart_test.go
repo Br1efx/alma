@@ -132,3 +132,40 @@ func TestRunCommand(t *testing.T) {
 		t.Fatalf("timeout: %v after %v", err, time.Since(start))
 	}
 }
+
+func TestRunOutputUsesNeutralWorkDir(t *testing.T) {
+	want := coreWorkDir()
+	if want == "" {
+		t.Fatal("coreWorkDir returned empty")
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	var out string
+	if runtime.GOOS == "windows" {
+		out, err = runOutput(ctx, "cmd.exe", []string{"/c", "cd"}, os.Environ(), false, 10*time.Second)
+	} else {
+		out, err = runOutput(ctx, "/bin/sh", []string{"-c", "pwd"}, os.Environ(), false, 10*time.Second)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(out)
+	gotReal, _ := filepath.EvalSymlinks(got)
+	wantReal, _ := filepath.EvalSymlinks(want)
+	if gotReal != "" && wantReal != "" {
+		got, want = gotReal, wantReal
+	}
+	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(want)) {
+		t.Fatalf("runOutput cwd = %q, want %q (not %q)", got, want, tmp)
+	}
+}

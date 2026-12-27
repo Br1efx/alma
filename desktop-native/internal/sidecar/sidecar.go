@@ -166,7 +166,7 @@ func sidecarEnv(base []string) []string {
 // command is the server's process for l.
 func command(l *Launch, port int, opts Options) *exec.Cmd {
 	cmd := exec.Command(l.Name, l.Args...)
-	cmd.Dir = workDir()
+	cmd.Dir = workDirForLaunch(l)
 	cmd.Env = append(append(sidecarEnv(os.Environ()), l.Env...), "ALMA_PORT="+strconv.Itoa(port))
 	if d := opts.DataDir; d != "" {
 		cmd.Env = append(cmd.Env, "ALMA_DATA_DIR="+d)
@@ -186,6 +186,51 @@ func command(l *Launch, port int, opts Options) *exec.Cmd {
 		cmd.Stdout, cmd.Stderr = opts.Output, opts.Output
 	}
 	return cmd
+}
+
+// workDirForLaunch keeps the app's working directory unless on Windows a
+// bundled server would inherit Alma's own install directory as its CWD, in
+// which case detached helpers it spawns (such as herdr-core) would hold an
+// open handle on the install folder and block auto-update swaps.
+func workDirForLaunch(l *Launch) string {
+	if runtime.GOOS == "windows" && l != nil && l.Bundled && l.BundleDir != "" {
+		if wd, err := os.Getwd(); err == nil && sameOrUnderDir(wd, filepath.Dir(l.BundleDir)) {
+			return neutralWorkDir()
+		}
+	}
+	return workDir()
+}
+
+func sameOrUnderDir(dir, root string) bool {
+	absDir, err1 := filepath.Abs(dir)
+	absRoot, err2 := filepath.Abs(root)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	absDir = filepath.Clean(absDir)
+	absRoot = filepath.Clean(absRoot)
+	if strings.EqualFold(absDir, absRoot) {
+		return true
+	}
+	prefix := absRoot
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return len(absDir) > len(prefix) && strings.EqualFold(absDir[:len(prefix)], prefix)
+}
+
+func neutralWorkDir() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		if st, err := os.Stat(home); err == nil && st.IsDir() {
+			return home
+		}
+	}
+	if tmp := os.TempDir(); tmp != "" {
+		if st, err := os.Stat(tmp); err == nil && st.IsDir() {
+			return tmp
+		}
+	}
+	return string(filepath.Separator)
 }
 
 // workDir is where the server starts: the app's own working directory
