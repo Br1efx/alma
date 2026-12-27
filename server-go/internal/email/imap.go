@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -56,10 +57,11 @@ type imapConn struct {
 
 	// exists gets a token when the server reports a new message count
 	// (imapflow's 'exists' event); it never blocks the reader.
-	exists chan struct{}
-	mu     sync.Mutex
-	count  uint32
-	known  bool
+	exists        chan struct{}
+	mu            sync.Mutex
+	count         uint32
+	known         bool
+	selectUIDNext uint32
 }
 
 // prefixedConn reads r (already-read bytes, then the connection).
@@ -280,6 +282,7 @@ func (ic *imapConn) selectInbox() (string, *mailError) {
 	}
 	ic.mu.Lock()
 	ic.count, ic.known = d.NumMessages, true
+	ic.selectUIDNext = uint32(d.UIDNext)
 	ic.mu.Unlock()
 	if d.UIDValidity == 0 {
 		return "", nil
@@ -297,6 +300,95 @@ func (ic *imapConn) uidNext() (uint32, error) {
 		return 1, nil
 	}
 	return uint32(d.UIDNext), nil
+}
+
+// fetchMaxUID fetches UIDs only (no message bodies) for set and returns the
+// highest UID observed, or 0 if no messages were returned.
+func (ic *imapConn) fetchMaxUID(set imap.NumSet) (uint32, error) {
+	cmd := ic.c.Fetch(set, &imap.FetchOptions{UID: true})
+	var maxUID uint32
+	var ferr error
+	for {
+		msg := cmd.Next()
+		if msg == nil {
+			break
+		}
+		buf, err := msg.Collect()
+		if err != nil {
+			ferr = err
+			break
+		}
+		if uint32(buf.UID) > maxUID {
+			maxUID = uint32(buf.UID)
+		}
+	}
+	if err := cmd.Close(); err != nil && ferr == nil {
+		ferr = err
+	}
+	return maxUID, ferr
+}
+
+// highWaterUID computes the first-sync (or UIDVALIDITY-reset) cursor for the
+// selected INBOX so no existing message is ingested as new mail.
+//
+// Some IMAP servers (notably QQ Mail) report a UIDNEXT in SELECT/STATUS that
+// is smaller than the highest existing UID in INBOX; seeding last_uid from
+// UIDNEXT-1 alone causes the next UID FETCH (last_uid+1):* to pull historical
+// mail. Combine UIDNEXT-1 with the actual highest existing UID in INBOX via
+// FETCH <exists> (UID) plus a UID-only probe of (cursor+1):*.
+func (ic *imapConn) highWaterUID() (uint32, error) {
+	ic.mu.Lock()
+	exists := ic.count
+	selNext := ic.selectUIDNext
+	ic.mu.Unlock()
+
+	var cursor uint32
+	if selNext > 1 {
+		cursor = selNext - 1
+	}
+	if cursor == 0 {
+		next, err := ic.uidNext()
+		if err != nil {
+			var ie *imap.Error
+			if exists == 0 || !errors.As(err, &ie) {
+				return 0, err
+			}
+		} else if next > 1 && next-1 > cursor {
+			cursor = next - 1
+		}
+	}
+	if exists == 0 {
+		return cursor, nil
+	}
+
+	// O(1) fast path: the last message by sequence number carries the highest
+	// UID on RFC-compliant mailboxes (even when UIDNEXT is too small).
+	lastUID, lastErr := ic.fetchMaxUID(imap.SeqSetNum(exists))
+	if lastErr != nil {
+		var ie *imap.Error
+		if !errors.As(lastErr, &ie) {
+			return 0, lastErr
+		}
+	} else if lastUID > cursor {
+		cursor = lastUID
+	}
+
+	// Probe the exact UID range that fetchSince will query next (UIDs only, no
+	// bodies). On normal mailboxes this returns at most the single anchor; if
+	// FETCH <exists> was rejected or UIDs are out of order, this still advances
+	// cursor past every existing UID.
+	if cursor < math.MaxUint32 {
+		probeUID, probeErr := ic.fetchMaxUID(imap.UIDSet{imap.UIDRange{Start: imap.UID(cursor + 1), Stop: 0}})
+		if probeErr != nil {
+			var ie *imap.Error
+			if !errors.As(probeErr, &ie) || lastErr != nil {
+				return 0, probeErr
+			}
+		} else if probeUID > cursor {
+			cursor = probeUID
+		}
+	}
+	return cursor, nil
 }
 
 // fetchSince is fetch(`${since + 1}:*`, {uid, source}, {uid: true}): fn

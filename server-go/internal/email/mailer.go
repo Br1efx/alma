@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
@@ -183,15 +184,14 @@ func (m *Manager) ingest(ctx context.Context, id string, ic *imapConn, uidValidi
 	}
 	if since == 0 {
 		// First sync (or reset): only mail from now on.
-		next, err := ic.uidNext()
+		last, err := ic.highWaterUID()
 		if err != nil {
 			return 0, err
 		}
-		last := int64(next) - 1
-		if last < 0 {
-			last = 0
-		}
-		return 0, m.updateAccount(ctx, id, [][2]any{{"last_uid", last}, {"uid_validity", validity}, {"last_checked_at", dbrow.Now()}})
+		return 0, m.updateAccount(ctx, id, [][2]any{{"last_uid", int64(last)}, {"uid_validity", validity}, {"last_checked_at", dbrow.Now()}})
+	}
+	if since == math.MaxUint32 {
+		return 0, nil
 	}
 	maxSeen := since
 	ingested := 0

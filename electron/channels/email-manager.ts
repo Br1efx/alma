@@ -44,6 +44,79 @@ const MAX_BODY_CHARS = 200_000;
 const SNIPPET_CHARS = 300;
 const DEFAULT_UNREAD = 50;
 const MAX_UNREAD = 500;
+const MAX_IMAP_UID = 0xffff_ffff;
+
+export interface FirstSyncMailbox {
+    exists?: number;
+    uidNext?: number;
+}
+
+export interface FirstSyncClient {
+    mailbox: FirstSyncMailbox | false;
+    status(path: string, query: { uidNext: true }): Promise<{ uidNext?: number }>;
+    fetch(range: string, query: { uid: true }, options?: { uid?: boolean }): AsyncIterable<{ uid?: number }>;
+}
+
+function isImapProtocolError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { responseStatus?: unknown; code?: unknown };
+    return (e.responseStatus === 'NO' || e.responseStatus === 'BAD') && e.code !== 'ETHROTTLE';
+}
+
+/**
+ * Compute the high-water UID cursor on first sync (or after a UIDVALIDITY
+ * reset) so no existing message in the selected INBOX is ingested as new mail.
+ *
+ * Some IMAP servers (notably QQ Mail) report a UIDNEXT in SELECT/STATUS that
+ * is smaller than the highest existing UID in INBOX; seeding lastUid solely
+ * from UIDNEXT - 1 causes the next `UID FETCH (lastUid+1):*` to pull in
+ * historical mail. Combine UIDNEXT - 1 with the actual highest existing UID in
+ * INBOX via an O(1) `FETCH * (UID)` plus a UID-only probe of `(cursor+1):*`.
+ */
+export async function resolveFirstSyncLastUid(client: FirstSyncClient): Promise<number> {
+    const mailbox = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
+    const exists = Number(mailbox?.exists ?? 0);
+    const selectUidNext = Number(mailbox?.uidNext ?? 0);
+
+    let cursor = selectUidNext > 1 ? Math.min(MAX_IMAP_UID, selectUidNext - 1) : 0;
+    if (cursor === 0) {
+        try {
+            const status = await client.status('INBOX', { uidNext: true });
+            const statusNext = Number(status?.uidNext ?? 0);
+            if (statusNext > 1) {
+                cursor = Math.max(cursor, Math.min(MAX_IMAP_UID, statusNext - 1));
+            }
+        } catch (err) {
+            if (!(exists > 0) || !isImapProtocolError(err)) throw err;
+        }
+    }
+
+    if (!(exists > 0)) return cursor;
+
+    let lastFetchErr: unknown = null;
+    try {
+        for await (const msg of client.fetch('*', { uid: true })) {
+            const uid = Number(msg.uid ?? 0);
+            if (uid > cursor) cursor = Math.min(MAX_IMAP_UID, uid);
+        }
+    } catch (err) {
+        if (!isImapProtocolError(err)) throw err;
+        lastFetchErr = err;
+    }
+
+    if (cursor < MAX_IMAP_UID) {
+        try {
+            for await (const msg of client.fetch(`${cursor + 1}:*`, { uid: true }, { uid: true })) {
+                const uid = Number(msg.uid ?? 0);
+                if (uid > cursor) cursor = Math.min(MAX_IMAP_UID, uid);
+            }
+        } catch (err) {
+            if (!isImapProtocolError(err) || lastFetchErr !== null) throw err;
+        }
+    }
+
+    return cursor;
+}
 
 export interface UnreadResult {
     folder: string;
@@ -191,15 +264,15 @@ class EmailAccountRunner {
         if (sinceUid === 0) {
             // First sync (or reset): start from the end — email history is not
             // raw material until the user is connected; only NEW mail flows in.
-            const status = await client.status('INBOX', { uidNext: true });
-            const next = Number(status.uidNext ?? 1);
+            const lastUid = await resolveFirstSyncLastUid(client);
             databaseService.updateEmailAccount(this.accountId, {
-                lastUid: Math.max(0, next - 1),
+                lastUid,
                 uidValidity: uidValidity || null,
                 lastCheckedAt: new Date().toISOString(),
             });
             return 0;
         }
+        if (sinceUid >= MAX_IMAP_UID) return 0;
 
         let maxSeen = sinceUid;
         let ingested = 0;
