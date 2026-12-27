@@ -1821,9 +1821,12 @@ func (a *Agent) OnNotifications(ctx context.Context, b NotificationBatch) {
 
 // ── thread events ──────────────────────────────────────────────────────
 
-// ThreadEvent is onThreadEvent: fed every generation broadcast.
+// ThreadEvent is onThreadEvent: fed every generation/thread broadcast.
 func (a *Agent) ThreadEvent(ctx context.Context, typ string, data *jsonx.Object) {
 	threadID := sv(data, "threadId")
+	if threadID == "" {
+		threadID = sv(data, "id")
+	}
 	if a.host == nil || threadID == "" {
 		return
 	}
@@ -1856,7 +1859,52 @@ func (a *Agent) ThreadEvent(ctx context.Context, typ string, data *jsonx.Object)
 		if run == nil || (run.Val("status") != "running" && run.Val("status") != "waiting") || (run.Val("kind") == "routine" && !jsonx.Truthy(run.Val("resumed"))) {
 			return
 		}
+		run.Set("stopped", true)
 		a.finishRunLocked(ctx, run, "failed", nil, sp("Stopped"), false)
+	case "thread_deleted":
+		a.onThreadDeletedLocked(ctx, threadID)
+	}
+}
+
+// onThreadDeletedLocked removes runs tied to a deleted background thread and
+// expires any pending approvals referencing that thread or its removed runs.
+func (a *Agent) onThreadDeletedLocked(ctx context.Context, threadID string) {
+	if threadID == a.mainThreadIDLocked(ctx) {
+		return
+	}
+	removedIDs := map[string]bool{}
+	kept := a.st.runs[:0]
+	for _, r := range a.st.runs {
+		if sv(r, "threadId") == threadID {
+			if id := sv(r, "id"); id != "" {
+				removedIDs[id] = true
+			}
+			continue
+		}
+		kept = append(kept, r)
+	}
+	changed := len(kept) != len(a.st.runs)
+	a.st.runs = kept
+	for _, ap := range a.st.approvals {
+		if ap.Val("status") != "pending" {
+			continue
+		}
+		apRunID := sv(ap, "runId")
+		if sv(ap, "threadId") != threadID && (apRunID == "" || !removedIDs[apRunID]) {
+			continue
+		}
+		ap.Set("status", "expired")
+		ap.Set("decidedAt", a.iso())
+		changed = true
+		if msg := sv(ap, "messageId"); msg != "" {
+			meta := obj("type", "approval", "approvalId", ap.Val("id"), "runId", ap.Val("runId"), "threadId", ap.Val("threadId"),
+				"category", ap.Val("category"), "status", "expired", "action", ap.Val("action"))
+			a.host.UpdateNoticeMeta(ctx, msg, meta)
+		}
+	}
+	if changed {
+		a.save()
+		a.changedLocked()
 	}
 }
 

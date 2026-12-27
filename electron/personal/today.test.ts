@@ -76,6 +76,25 @@ describe('personal today', () => {
                 error: 'wrangler: 401\nstack',
             }),
             run({ id: 'wait', kind: 'dispatch', title: 'Pay invoice', status: 'waiting', startedAt: '2026-11-25T10:30:00.000Z' }),
+            run({
+                id: 'stopped',
+                kind: 'dispatch',
+                title: 'Stopped job',
+                status: 'failed',
+                stopped: true,
+                error: 'Stopped',
+                startedAt: '2026-11-25T10:35:00.000Z',
+                completedAt: '2026-11-25T10:36:00.000Z',
+            }),
+            run({
+                id: 'legacy-stopped',
+                kind: 'dispatch',
+                title: 'Legacy stopped job',
+                status: 'failed',
+                error: 'Stopped',
+                startedAt: '2026-11-25T10:37:00.000Z',
+                completedAt: '2026-11-25T10:38:00.000Z',
+            }),
             run({ id: 'live', status: 'running', startedAt: '2026-11-25T11:50:00.000Z' }),
         ];
         const aps = [
@@ -98,7 +117,7 @@ describe('personal today', () => {
         expect(res.attention[1]).toMatchObject({ summary: 'wrangler: 401', failure: 'auth' });
         // its heading only repeats the title ('brief'): the line after it is the summary
         expect(res.items.map(r => [r.id, r.summary])).toEqual([['brief', 'Three PRs']]);
-        expect(res.quiet.map(r => r.id)).toEqual(['hb']);
+        expect(res.quiet.map(r => r.id)).toEqual(['legacy-stopped', 'stopped', 'hb']);
         expect(res.running).toBe(1);
         const y = buildToday(runs, aps, parseTodayRange('2026-11-24', 1, 0, now)!);
         expect([y.attention.length, y.items.map(r => r.id), y.running]).toEqual([0, ['old'], 0]);

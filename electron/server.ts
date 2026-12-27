@@ -22362,7 +22362,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         // and routes new mail. Never on the critical path of the broadcast.
         if (
             this.personalAgent &&
-            (type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'inbox_item_new')
+            (type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'thread_deleted' || type === 'inbox_item_new')
         ) {
             try {
                 if (type === 'inbox_item_new') this.routeInboxItemToPersonal(data);

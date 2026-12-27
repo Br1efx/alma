@@ -227,9 +227,10 @@ export interface ThreadMeta {
     [key: string]: unknown;
 }
 
-/** The fields of a generation_completed / generation_error broadcast used here. */
+/** The fields of a generation_completed / generation_error / thread_deleted broadcast used here. */
 export interface ThreadEventData {
-    threadId: string;
+    threadId?: string;
+    id?: string;
     source?: string;
     /** The last step's raw finish reason (generation_completed). */
     turnEndReason?: string;
@@ -1598,31 +1599,75 @@ export class PersonalAgent implements PersonalAgentApi {
 
     // ── turn events ────────────────────────────────────────────────────
 
-    /** Fed every thread broadcast (cheap: only two event types matter). */
+    /** Fed every thread broadcast (cheap: only a few event types matter). */
     onThreadEvent(type: string, data: ThreadEventData | null | undefined): void {
-        if (!this.host || !data?.threadId) return;
+        const threadId = data?.threadId || data?.id;
+        if (!this.host || !threadId) return;
+        const normalized = data.threadId ? data : { ...data, threadId };
         try {
             if (type === 'generation_completed') {
-                this.onCompleted(data);
+                this.onCompleted(normalized);
                 // A reply that only restates the one before it is hidden, and
                 // neither quotes anything nor earns a follow-up of its own.
-                if (this.hideIfRepeat(data)) return;
-                this.tagReply(data);
-                this.voiceReply(data);
-                this.maybeFollowUp(data).catch(err => console.warn('[Personal] follow-up check failed:', err instanceof Error ? err.message : err));
-            } else if (type === 'generation_error') this.onError(data);
-            else if (type === 'generation_stopped') this.onStopped(data);
+                if (this.hideIfRepeat(normalized)) return;
+                this.tagReply(normalized);
+                this.voiceReply(normalized);
+                this.maybeFollowUp(normalized).catch(err => console.warn('[Personal] follow-up check failed:', err instanceof Error ? err.message : err));
+            } else if (type === 'generation_error') this.onError(normalized);
+            else if (type === 'generation_stopped') this.onStopped(normalized);
+            else if (type === 'thread_deleted') this.onThreadDeleted(threadId);
         } finally {
-            if (this.state.queue.length > 0 && data.threadId === this.mainThreadId()) {
+            if (this.state.queue.length > 0 && threadId === this.mainThreadId()) {
                 this.flush();
             }
         }
     }
 
+    /** Deleting a background run's thread drops its orphaned runs and expires any pending approvals. */
+    private onThreadDeleted(threadId: string): void {
+        if (threadId === this.mainThreadId()) return;
+        const removedIds = new Set<string>();
+        const beforeRuns = this.state.runs.length;
+        this.state.runs = this.state.runs.filter(r => {
+            if (r.threadId === threadId) {
+                removedIds.add(r.id);
+                return false;
+            }
+            return true;
+        });
+        let changed = this.state.runs.length !== beforeRuns;
+        const host = this.host;
+        for (const a of this.state.approvals) {
+            if (a.status !== 'pending') continue;
+            if (a.threadId !== threadId && (!a.runId || !removedIds.has(a.runId))) continue;
+            a.status = 'expired';
+            a.decidedAt = new Date().toISOString();
+            changed = true;
+            if (a.messageId && host) {
+                const runTitle = this.state.runs.find(r => r.id === a.runId)?.title;
+                host.updateNoticeMeta(a.messageId, {
+                    type: 'approval',
+                    approvalId: a.id,
+                    runId: a.runId,
+                    threadId: a.threadId,
+                    category: a.category,
+                    status: 'expired',
+                    ...(runTitle ? { title: runTitle } : {}),
+                    action: a.action,
+                });
+            }
+        }
+        if (changed) {
+            this.save();
+            this.changed();
+        }
+    }
+
     /** A user stop sends neither completed nor error; without this the run stays "running" forever. */
     private onStopped(data: ThreadEventData): void {
-        const run = this.runForThread(data.threadId);
+        const run = this.runForThread(data.threadId!);
         if (!run || (run.status !== 'running' && run.status !== 'waiting') || (run.kind === 'routine' && !run.resumed)) return;
+        run.stopped = true;
         this.finishRun(run, 'failed', undefined, 'Stopped', false);
     }
 

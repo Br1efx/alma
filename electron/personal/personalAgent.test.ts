@@ -657,8 +657,18 @@ describe('PersonalAgent', () => {
         const run = await agent.dispatch({ title: 'Draft', task: 'Write it' });
         agent.onThreadEvent('generation_stopped', { threadId: run.threadId! });
         expect(agent.getRun(run.id)?.status).toBe('failed');
+        expect(agent.getRun(run.id)?.stopped).toBe(true);
         expect(agent.getRun(run.id)?.error).toBe('Stopped');
         expect(posted).toHaveLength(0);
+    });
+
+    it('removes orphaned runs and expires pending approvals when their thread is deleted', async () => {
+        const { agent } = setup();
+        const a = await agent.dispatch({ title: 'Delete me', task: 'Do a' });
+        const b = await agent.dispatch({ title: 'Keep me', task: 'Do b' });
+        agent.onThreadEvent('thread_deleted', { id: a.threadId! });
+        expect(agent.getRun(a.id)).toBeNull();
+        expect(agent.getRun(b.id)?.id).toBe(b.id);
     });
 
     it('sends to a running job as a steer, and a finished one picks the job up again on its thread', async () => {

@@ -156,7 +156,11 @@ func BuildToday(runs, approvals []*jsonx.Object, rg TodayRange) TodayResult {
 		}
 		summary, title := str(r, "summary"), str(r, "title")
 		inbound, _ := jsonx.AsObject(r.Val("inbound"))
+		isStopped := r.Val("stopped") == true || (status == "failed" && str(r, "error") == "Stopped")
 		switch {
+		case isStopped:
+			o.Set("summary", Gist(summary, title, 200))
+			res.Quiet = append(res.Quiet, o)
 		case status == "failed":
 			e := str(r, "error")
 			if e == "" {
@@ -181,7 +185,7 @@ func BuildToday(runs, approvals []*jsonx.Object, rg TodayRange) TodayResult {
 			}
 			o.Set("summary", Gist(s, title, 200))
 			res.Attention = append(res.Attention, o)
-		case status == "skipped", r.Val("stopped") == true, IsQuietRunReply(summary),
+		case status == "skipped", IsQuietRunReply(summary),
 			inbound != nil && str(inbound, "action") == "ignore":
 			o.Set("summary", Gist(summary, title, 200))
 			res.Quiet = append(res.Quiet, o)

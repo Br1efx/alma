@@ -76,6 +76,8 @@ func TestBuildToday(t *testing.T) {
 		{"id":"hb2","kind":"routine","title":"Heartbeat","status":"done","startedAt":"2026-11-25T09:30:00.000Z","completedAt":"2026-11-25T09:30:10.000Z","summary":"HEARTBEAT_OK"},
 		{"id":"skip","kind":"routine","title":"Budget","status":"skipped","startedAt":"2026-11-25T10:00:00.000Z","completedAt":"2026-11-25T10:00:00.000Z","summary":"over budget"},
 		{"id":"fail","kind":"dispatch","title":"Deploy","status":"failed","startedAt":"2026-11-25T10:10:00.000Z","completedAt":"2026-11-25T10:20:00.000Z","error":"wrangler: 401\nstack"},
+		{"id":"stopped","kind":"dispatch","title":"Stopped job","status":"failed","stopped":true,"error":"Stopped","startedAt":"2026-11-25T10:25:00.000Z","completedAt":"2026-11-25T10:26:00.000Z"},
+		{"id":"legacy-stopped","kind":"dispatch","title":"Legacy stopped job","status":"failed","error":"Stopped","startedAt":"2026-11-25T10:27:00.000Z","completedAt":"2026-11-25T10:28:00.000Z"},
 		{"id":"wait","kind":"dispatch","title":"Pay invoice","status":"waiting","startedAt":"2026-11-25T10:30:00.000Z"},
 		{"id":"ign","kind":"inbound","title":"Mail: promo","status":"done","startedAt":"2026-11-25T10:40:00.000Z","completedAt":"2026-11-25T10:40:01.000Z","summary":"ignored","inbound":{"source":"email","action":"ignore","interrupt":false,"reason":"promo"}},
 		{"id":"herdr","kind":"dispatch","title":"herdr · hunch","status":"done","startedAt":"2026-11-25T11:00:00.000Z","completedAt":"2026-11-25T11:30:00.000Z","summary":"Clips re-recorded","herdr":{"paneId":"p1","workspaceId":"w1"}},
@@ -92,7 +94,7 @@ func TestBuildToday(t *testing.T) {
 	if got := ids(res.Items); len(got) != 2 || got[0] != "herdr" || got[1] != "brief" {
 		t.Fatalf("items %v", got)
 	}
-	if got := ids(res.Quiet); len(got) != 4 {
+	if got := ids(res.Quiet); len(got) != 6 {
 		t.Fatalf("quiet %v", got)
 	}
 	if res.Running != 1 {

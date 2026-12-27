@@ -682,6 +682,16 @@ func TestStopRunsWithoutReporting(t *testing.T) {
 	if len(h.notices) != 0 {
 		t.Fatal(h.notices)
 	}
+	// Deleting a background run's thread drops the orphaned run.
+	a.ThreadEvent(ctx, "thread_deleted", obj("id", "bg1"))
+	if a.GetRun(id) != nil {
+		t.Fatalf("expected run %s to be deleted after thread_deleted", id)
+	}
+	// The main thread's own run is untouched if main is ever deleted.
+	a.ThreadEvent(ctx, "thread_deleted", obj("id", "main"))
+	if a.GetRun("rmain0001") == nil {
+		t.Fatal("expected main thread run to remain")
+	}
 }
 
 func TestMainThreadTextSendsToRuns(t *testing.T) {
