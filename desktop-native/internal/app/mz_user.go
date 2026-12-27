@@ -489,7 +489,7 @@ func (a *App) mzUserOptions(p *theme.Palette) *markdown.Options {
 	th.ListPadding, th.ListItemPadding, th.NestedListIndent, th.NestedListSpacing = none, none, none, none
 	th.QuoteBar, th.QuoteText, th.QuoteBarWidth, th.QuoteItalic = ui.Transparent, fg, none, false
 	o.Theme = &th
-	o.Math = func(c *ui.Context, tex string) { msgMathBlock(c, tex, textBody, fg, p.MutedForeground, a.uiCodeFont()) }
+	o.Math = func(c *ui.Context, tex string) { msgMathBlock(c, p, tex, textBody, fg, p.MutedForeground, a.uiCodeFont()) }
 	o.InlineMath = msgInlineMath(fg)
 	o.InlineEmoji = msgInlineEmoji // pol_twemoji.go
 	o.LinkIcon, o.LinkLabel = nil, nil

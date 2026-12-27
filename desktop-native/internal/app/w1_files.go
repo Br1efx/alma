@@ -162,7 +162,7 @@ func (a *App) w1ArtMdExtras(p *theme.Palette, s *artState, o *markdown.Options) 
 		return src, err
 	}
 	fg, muted := p.Foreground, p.MutedForeground
-	o.Math = func(c *ui.Context, tex string) { msgMathBlock(c, tex, textBody, fg, muted, theme.FontMono) }
+	o.Math = func(c *ui.Context, tex string) { msgMathBlock(c, p, tex, textBody, fg, muted, theme.FontMono) }
 	o.InlineMath = msgInlineMath(fg)
 	o.Code = map[string]func(c *ui.Context, b *markdown.CodeBlockView){"mermaid": a.msgMermaidBlock(p.Dark)}
 }

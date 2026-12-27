@@ -7968,7 +7968,8 @@
     },
     "streamdown": {
         "copyTable": "Copy table",
-        "downloadTable": "Download table"
+        "downloadTable": "Download table",
+        "copyLatex": "Copy LaTeX"
     },
     "lead": {
         "note": {

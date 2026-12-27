@@ -7968,7 +7968,8 @@
     },
     "streamdown": {
         "copyTable": "표 복사",
-        "downloadTable": "표 다운로드"
+        "downloadTable": "표 다운로드",
+        "copyLatex": "LaTeX 복사"
     },
     "lead": {
         "note": {

@@ -7825,7 +7825,8 @@
     },
     "streamdown": {
         "copyTable": "複製表格",
-        "downloadTable": "下載表格"
+        "downloadTable": "下載表格",
+        "copyLatex": "複製 LaTeX"
     },
     "lead": {
         "title": "統籌",

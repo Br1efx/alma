@@ -7944,7 +7944,8 @@
     },
     "streamdown": {
         "copyTable": "复制表格",
-        "downloadTable": "下载表格"
+        "downloadTable": "下载表格",
+        "copyLatex": "复制 LaTeX"
     },
     "lead": {
         "note": {

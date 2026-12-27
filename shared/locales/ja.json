@@ -7895,7 +7895,8 @@
     },
     "streamdown": {
         "copyTable": "表をコピー",
-        "downloadTable": "表をダウンロード"
+        "downloadTable": "表をダウンロード",
+        "copyLatex": "LaTeX をコピー"
     },
     "lead": {
         "note": {

@@ -10,13 +10,18 @@ package app
 
 import (
 	_ "embed"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/yetone/alma/desktop-native/internal/i18n"
+	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
 var (
@@ -1057,9 +1062,56 @@ func (b *mBox) paint(p *ui.Painter, x, y float32, fg ui.Color) {
 	}
 }
 
+func mathScale(p *ui.Painter) float32 {
+	if s := p.Scale(); s > 0 {
+		return s
+	}
+	return 1
+}
+
+// mathSnapSpan converts a positive 1D span [start, start+length] to device
+// pixel boundaries so Painter.Fill's edge rounding never collapses thin math
+// rules or bracket strokes (< 1 device pixel at 100%-150% DPI) to 0 pixels.
+func mathSnapSpan(start, length, scale float32) (float32, float32) {
+	a := float32(math.Round(float64(start * scale)))
+	b := float32(math.Round(float64((start + length) * scale)))
+	if b <= a {
+		if (start+length/2)*scale < a {
+			a--
+		} else {
+			b++
+		}
+	}
+	x0, x1 := a/scale, b/scale
+	return x0, x1 - x0
+}
+
+func mathFillRule(p *ui.Painter, r ui.Rect, c ui.Color) {
+	if !(r.W > 0) || !(r.H > 0) {
+		return
+	}
+	s := mathScale(p)
+	x, w := mathSnapSpan(r.X, r.W, s)
+	y, h := mathSnapSpan(r.Y, r.H, s)
+	p.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, c, 0)
+}
+
+func mathLine(p *ui.Painter, x0, y0, x1, y1, width float32, c ui.Color) {
+	dx, dy := float32(math.Abs(float64(x1-x0))), float32(math.Abs(float64(y1-y0)))
+	r := ui.Rect{X: min(x0, x1), Y: min(y0, y1), W: dx, H: dy}
+	if r.W < r.H {
+		r.X -= width / 2
+		r.W = width
+	} else {
+		r.Y -= width / 2
+		r.H = width
+	}
+	mathFillRule(p, r, c)
+}
+
 func mRuleItem(x, y, w, h float32) mItem {
 	return mItem{x: x, y: y, draw: func(p *ui.Painter, x, y float32, c ui.Color) {
-		p.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, c, 0)
+		mathFillRule(p, ui.Rect{X: x, Y: y, W: w, H: h}, c)
 	}}
 }
 
@@ -1274,11 +1326,17 @@ func (l *mLayout) node(n *mNode, st int) *mBox {
 		b := &mBox{class: "ord", w: body.w + 2*pad + 2*th, h: body.h + pad + th, d: body.d + pad + th}
 		b.add(body, pad+th, 0)
 		b.items = append(b.items, mItem{draw: func(p *ui.Painter, x, y float32, c ui.Color) {
-			top, bot := y-b.h, y+b.d
-			p.Fill(ui.Rect{X: x, Y: top, W: b.w, H: th}, c, 0)
-			p.Fill(ui.Rect{X: x, Y: bot - th, W: b.w, H: th}, c, 0)
-			p.Fill(ui.Rect{X: x, Y: top, W: th, H: bot - top}, c, 0)
-			p.Fill(ui.Rect{X: x + b.w - th, Y: top, W: th, H: bot - top}, c, 0)
+			s := mathScale(p)
+			snap := func(v float32) float32 { return float32(math.Round(float64(v*s))) / s }
+			thick := max(float32(math.Round(float64(th*s))), 1) / s
+			x0, x1 := snap(x), snap(x+b.w)
+			y0, y1 := snap(y-b.h), snap(y+b.d)
+			w := max(x1-x0, thick)
+			h := max(y1-y0, thick)
+			p.Fill(ui.Rect{X: x0, Y: y0, W: w, H: thick}, c, 0)
+			p.Fill(ui.Rect{X: x0, Y: y0 + h - thick, W: w, H: thick}, c, 0)
+			p.Fill(ui.Rect{X: x0, Y: y0, W: thick, H: h}, c, 0)
+			p.Fill(ui.Rect{X: x0 + w - thick, Y: y0, W: thick, H: h}, c, 0)
 		}})
 		return b
 	case mkPhantom:
@@ -1313,7 +1371,7 @@ func (l *mLayout) node(n *mNode, st int) *mBox {
 			l, r := x-pad*0.5, x+body.w+pad*0.5
 			switch kind {
 			case `\sout`:
-				p.Line(x, y-mAxis*em, x+body.w, y-mAxis*em, th, c)
+				mathLine(p, x, y-mAxis*em, x+body.w, y-mAxis*em, th, c)
 				return
 			case `\cancel`:
 				p.Line(l, bot, r, top, th, c)
@@ -1693,20 +1751,36 @@ func (l *mLayout) drawnDelim(r rune, h, em float32) *mBox {
 			pa.MoveTo(l, top).QuadTo(rr+0.15*w, mid, l, bot).LineTo(l+th*0.3, bot).QuadTo(rr-th+0.15*w, mid, l+th*0.3, top).Close()
 			p.FillPath(&pa, c)
 		case '[', 0x230a, 0x2308:
-			p.Fill(ui.Rect{X: l + 0.1*w, Y: top, W: th * 0.6, H: bot - top}, c, 0)
+			s := mathScale(p)
+			snap := func(v float32) float32 { return float32(math.Round(float64(v*s))) / s }
+			thick := func(v float32) float32 { return max(float32(math.Round(float64(v*s))), 1) / s }
+			x0 := snap(l + 0.1*w)
+			yTop, yBot := snap(top), snap(bot)
+			stemW, tickH := thick(th*0.6), thick(th*0.5)
+			tickW := max(thick(0.45*w), stemW)
+			bh := max(yBot-yTop, tickH)
+			p.Fill(ui.Rect{X: x0, Y: yTop, W: stemW, H: bh}, c, 0)
 			if r != 0x230a {
-				p.Fill(ui.Rect{X: l + 0.1*w, Y: top, W: 0.45 * w, H: th * 0.5}, c, 0)
+				p.Fill(ui.Rect{X: x0, Y: yTop, W: tickW, H: tickH}, c, 0)
 			}
 			if r != 0x2308 {
-				p.Fill(ui.Rect{X: l + 0.1*w, Y: bot - th*0.5, W: 0.45 * w, H: th * 0.5}, c, 0)
+				p.Fill(ui.Rect{X: x0, Y: yTop + bh - tickH, W: tickW, H: tickH}, c, 0)
 			}
 		case ']', 0x230b, 0x2309:
-			p.Fill(ui.Rect{X: rr - 0.1*w - th*0.6, Y: top, W: th * 0.6, H: bot - top}, c, 0)
+			s := mathScale(p)
+			snap := func(v float32) float32 { return float32(math.Round(float64(v*s))) / s }
+			thick := func(v float32) float32 { return max(float32(math.Round(float64(v*s))), 1) / s }
+			x1 := snap(rr - 0.1*w)
+			yTop, yBot := snap(top), snap(bot)
+			stemW, tickH := thick(th*0.6), thick(th*0.5)
+			tickW := max(thick(0.45*w), stemW)
+			bh := max(yBot-yTop, tickH)
+			p.Fill(ui.Rect{X: x1 - stemW, Y: yTop, W: stemW, H: bh}, c, 0)
 			if r != 0x230b {
-				p.Fill(ui.Rect{X: rr - 0.1*w - 0.45*w, Y: top, W: 0.45 * w, H: th * 0.5}, c, 0)
+				p.Fill(ui.Rect{X: x1 - tickW, Y: yTop, W: tickW, H: tickH}, c, 0)
 			}
 			if r != 0x2309 {
-				p.Fill(ui.Rect{X: rr - 0.1*w - 0.45*w, Y: bot - th*0.5, W: 0.45 * w, H: th * 0.5}, c, 0)
+				p.Fill(ui.Rect{X: x1 - tickW, Y: yTop + bh - tickH, W: tickW, H: tickH}, c, 0)
 			}
 		case '{', '}':
 			cx := x + w/2
@@ -1730,7 +1804,7 @@ func (l *mLayout) drawnDelim(r rune, h, em float32) *mBox {
 			pa.MoveTo(l, top).LineTo(rr, mid).LineTo(l, bot)
 			p.StrokePath(&pa, th*0.6, c)
 		default:
-			p.Fill(ui.Rect{X: x + w/2 - th/3, Y: top, W: th * 0.66, H: bot - top}, c, 0)
+			mathFillRule(p, ui.Rect{X: x + w/2 - th/3, Y: top, W: th * 0.66, H: bot - top}, c)
 		}
 	}}}
 	return b
@@ -1824,11 +1898,11 @@ func (l *mLayout) accent(n *mNode, st int) *mBox {
 		case `\overleftrightarrow`:
 			mathDrawArrow(p, x+x0, x+x0+w, ay, hh, th, c, true, true)
 		case `\overleftarrow`:
-			p.Line(x+x0+th, ay, x+x0+w, ay, th, c)
+			mathLine(p, x+x0+th, ay, x+x0+w, ay, th, c)
 			pa.MoveTo(x+x0+hh, ay-hh*0.7).LineTo(x+x0, ay).LineTo(x+x0+hh, ay+hh*0.7)
 			p.StrokePath(&pa, th, c)
 		default: // \vec, \overrightarrow
-			p.Line(x+x0, ay, x+x0+w-th, ay, th, c)
+			mathLine(p, x+x0, ay, x+x0+w-th, ay, th, c)
 			pa.MoveTo(x+x0+w-hh, ay-hh*0.7).LineTo(x+x0+w, ay).LineTo(x+x0+w-hh, ay+hh*0.7)
 			p.StrokePath(&pa, th, c)
 		}
@@ -1876,7 +1950,7 @@ func (l *mLayout) brace(n *mNode, st int) *mBox {
 // mathDrawArrow draws a horizontal arrow from l to r at y, its heads hh
 // tall at the ends asked for.
 func mathDrawArrow(p *ui.Painter, l, r, y, hh, th float32, c ui.Color, left, right bool) {
-	p.Line(l, y, r, y, th, c)
+	mathLine(p, l, y, r, y, th, c)
 	var pa ui.Path
 	if left {
 		pa.MoveTo(l+hh, y-hh*0.7).LineTo(l, y).LineTo(l+hh, y+hh*0.7)
@@ -1929,10 +2003,10 @@ func (l *mLayout) xarrow(n *mNode, st int) *mBox {
 			left, right, double = false, false, true
 		}
 		if double {
-			p.Line(l, ay-1.5*th, r, ay-1.5*th, th, c)
-			p.Line(l, ay+1.5*th, r, ay+1.5*th, th, c)
+			mathLine(p, l, ay-1.5*th, r, ay-1.5*th, th, c)
+			mathLine(p, l, ay+1.5*th, r, ay+1.5*th, th, c)
 		} else {
-			p.Line(l, ay, r, ay, th, c)
+			mathLine(p, l, ay, r, ay, th, c)
 		}
 		var pa ui.Path
 		if right {
@@ -1943,7 +2017,7 @@ func (l *mLayout) xarrow(n *mNode, st int) *mBox {
 		}
 		switch kind {
 		case `\xmapsto`:
-			p.Line(l, ay-hh*0.7, l, ay+hh*0.7, th, c)
+			mathLine(p, l, ay-hh*0.7, l, ay+hh*0.7, th, c)
 		case `\xhookrightarrow`:
 			pa.MoveTo(l, ay).QuadTo(l-hh, ay, l-hh, ay-hh*0.5).QuadTo(l-hh, ay-hh, l, ay-hh)
 		case `\xhookleftarrow`:
@@ -2127,24 +2201,80 @@ func msgInlineMath(fg ui.Color) func(tex string, size float32) (markdown.InlineO
 	}
 }
 
+// mathCopySource returns the raw LaTeX source copied for a single formula,
+// preserving matrix environments, internal line breaks, and scripts.
+func mathCopySource(tex string) string {
+	return strings.TrimSpace(tex)
+}
+
 // msgMathBlock builds display math ($$…$$) as .katex-display does:
 // centered, a margin of 1em above and below, scrolling sideways when wider
-// than the reply. TeX it cannot read shows as TeX.
-func msgMathBlock(c *ui.Context, tex string, size float32, fg, muted ui.Color, mono string) {
+// than the reply. TeX it cannot read shows as TeX. Hovering shows a copy
+// button and right-clicking offers Copy LaTeX.
+func msgMathBlock(c *ui.Context, p *theme.Palette, tex string, size float32, fg, muted ui.Color, mono string) {
+	if p == nil {
+		p = paletteLight
+	}
 	b, ok := mathLayout(tex, size, true)
+	src := mathCopySource(tex)
+	var st *msgMdBlock
+	if src != "" {
+		st = mdBlockState("math", src)
+	}
 	// Centered, the scroller as wide as its math, at most the reply.
-	ui.Column(c).AlignSelf(ui.Stretch).AlignItems(ui.Center).Margin(size, 0).Children(func() {
+	box := ui.Column(c).AlignSelf(ui.Stretch).AlignItems(ui.Center).Margin(size, 0)
+	if st != nil {
+		box.ContextMenu(func(m *ui.Menu) {
+			if m.Item(i18n.T("streamdown.copyLatex", "Copy LaTeX")).Chosen() {
+				mdCopy(c, st, src)
+			}
+		})
+	}
+	box.Children(func() {
 		sc := ui.ScrollHorizontal(c).MaxWidthPercent(100)
 		if !ok {
 			sc.Children(func() {
-				ui.Text(c, tex).Font(mono).FontSize(size * 0.9).TextColor(muted).NoWrap().Shrink(0)
+				el := ui.Text(c, tex).Font(mono).FontSize(size * 0.9).TextColor(muted).NoWrap().Shrink(0)
+				if st != nil {
+					el.ContextMenu(func(m *ui.Menu) {
+						if m.Item(i18n.T("streamdown.copyLatex", "Copy LaTeX")).Chosen() {
+							mdCopy(c, st, src)
+						}
+						m.Separator()
+						m.EditItems()
+					})
+				}
 			})
+		} else {
+			sc.Label(tex).Children(func() {
+				ui.Box(c).Size(b.w+2, b.h+b.d+2).Shrink(0).Draw(func(pt *ui.Painter, r ui.Rect) {
+					b.paint(pt, r.X+1, r.Y+1+b.h, fg)
+				})
+			})
+		}
+		if st == nil {
 			return
 		}
-		sc.Label(tex).Children(func() {
-			ui.Box(c).Size(b.w+2, b.h+b.d+2).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-				b.paint(p, r.X+1, r.Y+1+b.h, fg)
-			})
+		copied := mdCopied(c, st)
+		mcCopySweep(c, box, st.copiedAt, mcSweepFill(p), 4, 28)
+		bar := ui.Row(c.Key("math-copy")).Absolute().Top(0).Right(0).Padding(1).
+			Background(p.Background).Border(1, p.Border).Radius(radiusMd)
+		op := float32(0)
+		if box.Hovered() || bar.FocusWithin() || copied {
+			op = 1
+		}
+		op = bar.AnimateWith("op", op, 150*time.Millisecond, ui.CubicBezier(.25, .1, .25, 1))
+		bar.Opacity(op)
+		bar.Children(func() {
+			btn := ghostIcon{w: 22, radius: radiusSm, icon: 13, fg: p.MutedForeground, hoverFg: p.Foreground}
+			icon, label := luCopy, i18n.T("streamdown.copyLatex", "Copy LaTeX")
+			if copied {
+				okFg := msgGreen(p)
+				btn.fg, btn.hoverFg, icon, label = okFg, okFg, luCheck, i18n.T("codeBlock.copied", "Copied!")
+			}
+			if btn.build(c.Key("copy"), p, icon, label).Clicked() {
+				mdCopy(c, st, src)
+			}
 		})
 	})
 }
