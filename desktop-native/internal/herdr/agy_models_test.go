@@ -116,4 +116,18 @@ func TestAgyLaunchModels(t *testing.T) {
 	if cold.CurrentModel != "Gemini 4 Neon" || cold.CurrentEffort != "xhigh" || cold.ModelName(cold.StartModel("")) != "Gemini 4 Neon" || cold.StartEffort("", "") != "xhigh" {
 		t.Errorf("cold preview: %+v", cold)
 	}
+	// AgyEfforts includes "none" (matching `agy --help`) and AgyRunningModels preserves it.
+	if !slices.Contains(AgyEfforts, "none") {
+		t.Errorf("AgyEfforts missing none: %v", AgyEfforts)
+	}
+	runOut, runChecked, runLevels := AgyRunningModels(AgentLaunch{
+		Efforts: AgyEfforts,
+		Models: []AgentModelOption{
+			{ID: "gemini-4-neon-none", Label: "Gemini 4 Neon (None)"},
+			{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)"},
+		},
+	}, "Gemini 4 Neon", "none")
+	if runChecked != "gemini-4-neon-none" || !slices.Equal(runLevels, []string{"none", "high"}) || !slices.Equal(runOut.Models[0].Efforts, []string{"none", "high"}) {
+		t.Errorf("running none: checked=%q levels=%v opts=%+v", runChecked, runLevels, runOut.Models)
+	}
 }

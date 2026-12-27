@@ -124,7 +124,7 @@ func TestAgentModels(t *testing.T) {
 		"?agent=codex":    `{"models":[{"id":"gpt-6.2-sol","label":"GPT-6.2-Sol","description":"Fast.","efforts":["low","high"],"defaultEffort":"low"},{"id":"gpt-6-luna"},{"id":"gpt-old"}],"efforts":["low","medium","high","xhigh"],"launch":{"model":["-m","{model}"],"effort":["-c","model_reasoning_effort={effort}"]}}`,
 		"?agent=grok":     `{"models":[],"efforts":["low","medium","high","xhigh"],"launch":{"model":["-m","{model}"],"effort":["--reasoning-effort","{effort}"]}}`,
 		"?agent=pi":       `{"models":[],"efforts":["off","minimal","low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--thinking","{effort}"]},"problem":{"code":"failed","command":"pi --list-models","detail":"spawn pi ENOENT"}}`,
-		"?agent=agy":      `{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"}],"efforts":["low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--effort","{effort}"]}}`,
+		"?agent=agy":      `{"models":[{"id":"gemini-4-neon-high","label":"Gemini 4 Neon (High)"}],"efforts":["none","low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--effort","{effort}"]}}`,
 		"?agent=omp":      `{"models":[],"efforts":["off","minimal","low","medium","high","xhigh","max"],"launch":{"model":["--model","{model}"],"effort":["--thinking","{effort}"]},"problem":{"code":"failed","command":"omp models --json","detail":"spawn omp ENOENT"}}`,
 		"?agent=opencode": `{"models":[],"efforts":[],"problem":{"code":"failed","command":"opencode models","detail":"spawn opencode ENOENT"}}`,
 	} {
@@ -522,5 +522,35 @@ func TestAgentModelsCodexAccount(t *testing.T) {
 		if got := get(id); !strings.Contains(got, `"models":[]`) {
 			t.Fatalf("unexpected catalog for %q: %s", id, got)
 		}
+	}
+}
+
+func TestAgyOrchestratorNoEffortArgs(t *testing.T) {
+	out := AgyListedModels("Fetching available models...\n" +
+		"gemini-4-neon-high\tGemini Neon (High)\n" +
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" +
+		"gemini-pro-orchestrator\tOrchestrator (Carbon)\n")
+	if !reflect.DeepEqual(out, []AgentModel{
+		{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"},
+		{ID: "gemini-pro-orchestrator-neon", Label: "Orchestrator (Neon)", Efforts: []string{}, HasEfforts: true},
+		{ID: "gemini-pro-orchestrator", Label: "Orchestrator (Carbon)", Efforts: []string{}, HasEfforts: true},
+	}) {
+		t.Fatalf("AgyListedModels = %+v", out)
+	}
+	dir := t.TempDir()
+	s := &Service{DataDir: dir}
+	s.models.roots = func(cwd string) AgentConfigRoots { return AgentConfigRoots{Home: dir, Cwd: cwd, Env: map[string]string{}} }
+	s.models.list = func(name string, args ...string) (string, error) {
+		return "gemini-4-neon-high\tGemini Neon (High)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\n", nil
+	}
+	if got := s.effortLaunchArgs("agy", dir, "high", []string{"--model", "gemini-pro-orchestrator-neon"}); len(got) != 0 {
+		t.Fatalf("cold-cache orchestrator should not receive --effort, got %v", got)
+	}
+	_, _ = s.listedModels("", AgyListedModels, false, "agy", "models")
+	if got := s.effortLaunchArgs("agy", dir, "high", []string{"--model", "gemini-pro-orchestrator-neon"}); len(got) != 0 {
+		t.Fatalf("warm-cache orchestrator should not receive --effort, got %v", got)
+	}
+	if got := s.effortLaunchArgs("agy", dir, "none", []string{"--model", "gemini-4-neon-high"}); !reflect.DeepEqual(got, []string{"--effort", "none"}) {
+		t.Fatalf("agy none effort args = %v, want [--effort none]", got)
 	}
 }

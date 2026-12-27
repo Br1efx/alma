@@ -286,12 +286,12 @@ func (h *Host) Model(ctx context.Context, p *nodebridge.TurnPrepareResponse, too
 		})
 	}
 	h.mu.Unlock()
-	if p.ACP.AcpCommand == "agy-acp" && !acpsession.UsesModelConfigOption(target) {
+	if acpsession.IsAgyCommand(p.ACP.AcpCommand) && !acpsession.UsesModelConfigOption(target) {
 		if normalized != "default" {
 			if err := acpsession.SetConfigOption(ctx, target, "model", normalized); err != nil {
-				h.d.Log("[ACP] Could not set agy-acp model %q: %v", normalized, err)
+				h.d.Log("[ACP] Could not set agy model %q: %v", normalized, err)
 			} else {
-				h.d.Log("[ACP] Applied agy-acp model config option: %s", normalized)
+				h.d.Log("[ACP] Applied agy model config option: %s", normalized)
 			}
 		}
 	} else {

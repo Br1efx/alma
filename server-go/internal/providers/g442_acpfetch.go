@@ -372,12 +372,14 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 		}
 	}
 
-	buildEffortCaps := func(values []string, fast, ultra bool) *jsonx.Object {
+	buildEffortCaps := func(values []string, fast, ultra, explicitEmpty bool) *jsonx.Object {
 		o := jsonx.NewObject()
 		if levels := acpsession.AlmaEffortLevels(values); len(levels) > 0 {
 			o.Set("reasoning", true)
 			o.Set("reasoningLevels", strs(levels))
 			o.Set("acpEffortLevels", strs(values))
+		} else if explicitEmpty {
+			o.Set("reasoning", false)
 		}
 		if fast {
 			o.Set("acpFastMode", true)
@@ -387,7 +389,7 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 		}
 		return o
 	}
-	effortCaps := buildEffortCaps(acpsession.EffortValues(&typed), acpsession.SupportsFast(&typed), acpsession.SupportsUltrafast(&typed))
+	effortCaps := buildEffortCaps(acpsession.EffortValues(&typed), acpsession.SupportsFast(&typed), acpsession.SupportsUltrafast(&typed), len(typed.ConfigOptions) > 0)
 	probedCaps, _ := jsonx.AsObject(resp.Val("_almaModelCaps"))
 
 	type entry struct {
@@ -456,17 +458,21 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 						}
 					}
 				}
-				modelEffort = buildEffortCaps(vals, jsonx.Truthy(pm.Val("fast")), jsonx.Truthy(pm.Val("ultrafast")))
+				modelEffort = buildEffortCaps(vals, jsonx.Truthy(pm.Val("fast")), jsonx.Truthy(pm.Val("ultrafast")), true)
+			}
+		}
+		applyEffort := func(src *jsonx.Object) {
+			if src.Val("reasoning") == false {
+				caps.Delete("reasoningLevels")
+			}
+			for _, k := range src.Keys() {
+				caps.Set(k, src.Val(k))
 			}
 		}
 		if modelEffort != nil {
-			for _, k := range modelEffort.Keys() {
-				caps.Set(k, modelEffort.Val(k))
-			}
+			applyEffort(modelEffort)
 		} else if current == e.id {
-			for _, k := range effortCaps.Keys() {
-				caps.Set(k, effortCaps.Val(k))
-			}
+			applyEffort(effortCaps)
 		}
 		list[i] = fetched{id: e.id, name: e.name, caps: caps, description: e.description, probedCaps: modelEffort != nil}
 	}
@@ -523,7 +529,7 @@ func keepACPCaps(caps *jsonx.Object, ex *jsonx.Object) *jsonx.Object {
 		return caps
 	}
 	out := caps
-	if jsonx.Truthy(exCaps.Val("acpEffortLevels")) && !jsonx.Truthy(caps.Val("acpEffortLevels")) {
+	if jsonx.Truthy(exCaps.Val("acpEffortLevels")) && !jsonx.Truthy(caps.Val("acpEffortLevels")) && caps.Val("reasoning") != false {
 		out = out.Clone()
 		out.Set("reasoning", true)
 		if v, ok := exCaps.Get("reasoningLevels"); ok {

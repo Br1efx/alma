@@ -501,6 +501,24 @@ func TestModelSyncsAndReportsEffortForAgyAcp(t *testing.T) {
 	}
 }
 
+// agy CLI (`agy acp`, including full binary paths) uses the same IsAgyCommand
+// branch as agy-acp when syncing model config options without model choices.
+func TestModelUsesIsAgyCommandForAgyBinary(t *testing.T) {
+	a := &fakeAgent{}
+	h, _ := newHost(t, a, nil)
+	p := &nodebridge.TurnPrepareResponse{ThreadID: "th-agy", ProviderID: "agy", ModelID: "gemini-pro-orchestrator",
+		ACP: &nodebridge.TurnACP{Config: cfg, AcpCommand: "/opt/homebrew/bin/agy"}}
+	if _, err := h.Model(context.Background(), p, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	gotSets := strings.Join(a.sets, ",")
+	a.mu.Unlock()
+	if gotSets != "model=gemini-pro-orchestrator" {
+		t.Fatalf("agy sets %q, want model=gemini-pro-orchestrator", gotSets)
+	}
+}
+
 // When startSession opens a fresh session later (e.g. a turn attaches client
 // tools after slash-command discovery opened a toolless session), the pinned
 // model and thinking effort are re-applied automatically.

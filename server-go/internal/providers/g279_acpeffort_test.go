@@ -90,3 +90,36 @@ func TestRecordACPUltrafast(t *testing.T) {
 		}
 	}
 }
+
+// When an ACP agent reports empty effort levels for a model whose catalog
+// metadata guessed reasoning:true (and reasoningLevels), RecordACPEffortLevels
+// writes reasoning:false and deletes the stale reasoningLevels (GitHub: alma#576).
+func TestAcpOrchestratorClearsCatalogReasoningOnRecord(t *testing.T) {
+	r := newRig(t)
+	r.insert(t, map[string]any{
+		"id":              "agy",
+		"type":            "acp",
+		"availableModels": `[{"id":"gemini-pro-orchestrator","name":"Orchestrator","capabilities":{"vision":true,"reasoning":true,"reasoningLevels":["low","medium","high"]}}]`,
+	})
+	ctx := context.Background()
+	r.svc.RecordACPEffortLevels(ctx, "agy", "gemini-pro-orchestrator", []string{}, nil, false)
+	var got string
+	if err := r.db.QueryRow(`SELECT available_models FROM providers WHERE id = 'agy'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"id":"gemini-pro-orchestrator","name":"Orchestrator","capabilities":{"vision":true,"reasoning":false}}]`
+	if got != want {
+		t.Fatalf("stored\n%s\nwant\n%s", got, want)
+	}
+	// Repeating the empty report does not rewrite once reasoning:false is saved.
+	if _, err := r.db.Exec(`UPDATE providers SET available_models = replace(available_models, '"name":"Orchestrator"', '"name":"Orch"') WHERE id = 'agy'`); err != nil {
+		t.Fatal(err)
+	}
+	r.svc.RecordACPEffortLevels(ctx, "agy", "gemini-pro-orchestrator", []string{}, nil, false)
+	if err := r.db.QueryRow(`SELECT available_models FROM providers WHERE id = 'agy'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != `[{"id":"gemini-pro-orchestrator","name":"Orch","capabilities":{"vision":true,"reasoning":false}}]` {
+		t.Fatalf("rewritten unexpectedly: %s", got)
+	}
+}

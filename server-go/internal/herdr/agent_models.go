@@ -99,7 +99,7 @@ var agentLaunches = map[string]agentLaunchSpec{
 	"codex":     {[]string{"low", "medium", "high", "xhigh"}, []string{"-m", "{model}"}, []string{"-c", "model_reasoning_effort={effort}"}},
 	"pi":        {[]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, []string{"--model", "{model}"}, []string{"--thinking", "{effort}"}},
 	"omp":       {[]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, []string{"--model", "{model}"}, []string{"--thinking", "{effort}"}},
-	"agy":       {[]string{"low", "medium", "high", "xhigh", "max"}, []string{"--model", "{model}"}, []string{"--effort", "{effort}"}},
+	"agy":       {[]string{"none", "low", "medium", "high", "xhigh", "max"}, []string{"--model", "{model}"}, []string{"--effort", "{effort}"}},
 	"grok":      {[]string{"low", "medium", "high", "xhigh"}, []string{"-m", "{model}"}, []string{"--reasoning-effort", "{effort}"}},
 	"codebuddy": {[]string{"low", "medium", "high", "xhigh", "max"}, []string{"--model", "{model}"}, []string{"--effort", "{effort}"}},
 }
@@ -419,9 +419,17 @@ func AgyListedModels(text string) []AgentModel {
 		if label != id {
 			m.Label = label
 		}
+		if isAgyOrchestrator(id, label) {
+			m.HasEfforts, m.Efforts = true, []string{}
+		}
 		out = append(out, m)
 	}
 	return out
+}
+
+func isAgyOrchestrator(id, label string) bool {
+	return strings.Contains(strings.ToLower(id), "orchestrator") ||
+		strings.Contains(strings.ToLower(label), "orchestrator")
 }
 
 // codeBuddyModelsRe is where CodeBuddy Code's help names the models this
@@ -1219,6 +1227,8 @@ func (s *Service) effortLaunchArgs(agent, cwd, effort string, args []string) []s
 	if targetModel != "" {
 		if m := findAgentModel(list, targetModel); m != nil && m.HasEfforts {
 			allowed = m.Efforts
+		} else if agent == "agy" && isAgyOrchestrator(targetModel, "") {
+			allowed = nil
 		} else if agent == "pi" {
 			enriched := EnrichPiModelEfforts([]AgentModel{{ID: targetModel}}, roots)
 			if len(enriched) == 1 && enriched[0].HasEfforts {

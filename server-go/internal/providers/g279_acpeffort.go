@@ -53,8 +53,12 @@ func (s *Service) RecordACPEffortLevels(ctx context.Context, providerID, modelID
 		next = values
 		alma = levels
 	}
+	clearReasoning := len(values) == 0
+	hasResidualLevels := storedCaps != nil && storedCaps.Has("reasoningLevels")
 	fastSame := fast == nil || (jsonx.Truthy(capVal("acpFastMode")) == *fast && jsonx.Truthy(capVal("acpUltrafast")) == ultra)
-	effortSame := sameEffortLevels(capVal("acpEffortLevels"), next) && (next == nil || sameEffortLevels(capVal("reasoningLevels"), alma))
+	effortSame := sameEffortLevels(capVal("acpEffortLevels"), next) &&
+		(next == nil || sameEffortLevels(capVal("reasoningLevels"), alma)) &&
+		(!clearReasoning || (capVal("reasoning") == false && !hasResidualLevels))
 	if effortSame && fastSame {
 		return true
 	}
@@ -64,13 +68,15 @@ func (s *Service) RecordACPEffortLevels(ctx context.Context, providerID, modelID
 	}
 	if !effortSame {
 		caps.Delete("acpEffortLevels")
-		if jsonx.Truthy(capVal("acpEffortLevels")) {
+		if clearReasoning || jsonx.Truthy(capVal("acpEffortLevels")) {
 			caps.Delete("reasoningLevels")
 		}
 		if next != nil {
 			caps.Set("reasoning", true)
 			caps.Set("reasoningLevels", strs(acpsession.AlmaEffortLevels(next)))
 			caps.Set("acpEffortLevels", strs(next))
+		} else if clearReasoning {
+			caps.Set("reasoning", false)
 		}
 	}
 	if fast != nil {

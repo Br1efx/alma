@@ -340,11 +340,80 @@ func TestG442ACPFetchAppliesProbedPerModelCaps(t *testing.T) {
 	for _, want := range []string{
 		`"id":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen","capabilities":{"cat":"gemini-4-hydrogen|","streaming":true,"functionCalling":true,"reasoning":true,"reasoningLevels":["low","medium","high","xhigh"],"acpEffortLevels":["low","medium","high","xhigh"],"acpFastMode":true}`,
 		`"id":"gemini-4-carbon","name":"Gemini 4 Carbon","capabilities":{"cat":"gemini-4-carbon|","streaming":true,"functionCalling":true,"reasoning":true,"reasoningLevels":["low","medium","high"],"acpEffortLevels":["low","medium","high"]}`,
-		`"id":"gemini-pro-orchestrator","name":"Orchestrator","capabilities":{"cat":"gemini-pro-orchestrator|","streaming":true,"functionCalling":true}`,
+		`"id":"gemini-pro-orchestrator","name":"Orchestrator","capabilities":{"cat":"gemini-pro-orchestrator|","streaming":true,"functionCalling":true,"reasoning":false}`,
 		`"id":"claude-sonnet-5-5","name":"Claude Sonnet 5.5","capabilities":{"cat":"claude-sonnet-5-5|","streaming":true,"functionCalling":true,"reasoning":true,"reasoningLevels":["high"],"acpEffortLevels":["high"]}`,
 	} {
 		if !strings.Contains(stored, want) {
 			t.Errorf("stored lacks %s\ngot: %s", want, stored)
 		}
+	}
+}
+
+// Catalog heuristics (e.g. gemini-pro-*) may pre-seed reasoning:true and
+// reasoningLevels before ACP probing runs. When a model is probed with no
+// thought_level option (like agy's gemini-pro-orchestrator*), fetch must
+// explicitly write reasoning:false and drop residual reasoningLevels instead
+// of keeping the catalog's guess (GitHub: alma#576).
+type g442ReasoningCaps struct{ fakeCaps }
+
+func (g442ReasoningCaps) Run(_ context.Context, _ bool, ops []modelcaps.Op) ([]any, error) {
+	res := make([]any, len(ops))
+	for i, op := range ops {
+		o := jsonx.NewObject()
+		if op.Fn == "acpCatalog" {
+			o.Set("reasoning", true)
+			o.Set("reasoningLevels", strs([]string{"low", "medium", "high"}))
+		}
+		res[i] = o
+	}
+	return res, nil
+}
+
+func TestAcpOrchestratorClearsCatalogReasoningOnFetch(t *testing.T) {
+	r := newRig(t)
+	r.svc.Caps = g442ReasoningCaps{}
+	t.Setenv("ALMA_NODE_ACP_FETCH", "")
+	session := `{"sessionId":"s","configOptions":[
+		{"id":"model","category":"model","type":"select","currentValue":"gemini-pro-orchestrator-neon","options":[
+			{"value":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"},
+			{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},
+		{"id":"mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"code"}]}],
+		"_almaModelCaps":{
+			"gemini-pro-orchestrator-neon":{"effortValues":[]},
+			"gemini-4-neon":{"effortValues":["low","high"]}
+		}}`
+	r.svc.ACPDiscover = func(context.Context, *sql.DB, *jsonx.Object) (func() ([]byte, error), bool) {
+		return func() ([]byte, error) { return []byte(session), nil }, true
+	}
+	r.insert(t, map[string]any{"id": "agy", "type": "acp", "apiKey": "", "acpCommand": "agy", "acpArgs": `["acp"]`})
+	code, _ := r.fetchModels(t, "agy")
+	if code != 200 {
+		t.Fatalf("fetch status %d", code)
+	}
+	stored := r.stored(t, "agy")
+	wantOrch := `{"id":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)","capabilities":{"reasoning":false,"streaming":true,"functionCalling":true}}`
+	wantNeon := `{"id":"gemini-4-neon","name":"Gemini 4 Neon","capabilities":{"reasoning":true,"reasoningLevels":["low","high"],"streaming":true,"functionCalling":true,"acpEffortLevels":["low","high"]}}`
+	if !strings.Contains(stored, wantOrch) {
+		t.Fatalf("orchestrator caps not cleared:\nwant %s\ngot  %s", wantOrch, stored)
+	}
+	if !strings.Contains(stored, wantNeon) {
+		t.Fatalf("neon caps unexpected:\nwant %s\ngot  %s", wantNeon, stored)
+	}
+
+	// Single-model session without _almaModelCaps: configOptions present without thought_level
+	// still clears catalog reasoning on the current model.
+	session = `{"sessionId":"s2","configOptions":[
+		{"id":"model","category":"model","type":"select","currentValue":"gemini-pro-orchestrator","options":[
+			{"value":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)"}]},
+		{"id":"mode","category":"mode","type":"select","currentValue":"code","options":[{"value":"code"}]}]}`
+	r.insert(t, map[string]any{"id": "agy-single", "type": "acp", "apiKey": "", "acpCommand": "agy", "acpArgs": `["acp"]`,
+		"availableModels": `[{"id":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)","capabilities":{"reasoning":true,"reasoningLevels":["low"],"acpEffortLevels":["low"]}}]`})
+	code, _ = r.fetchModels(t, "agy-single")
+	if code != 200 {
+		t.Fatalf("single fetch status %d", code)
+	}
+	wantSingle := `[{"id":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)","capabilities":{"reasoning":false,"streaming":true,"functionCalling":true}}]`
+	if got := r.stored(t, "agy-single"); got != wantSingle {
+		t.Fatalf("single orchestrator caps not cleared:\nwant %s\ngot  %s", wantSingle, got)
 	}
 }

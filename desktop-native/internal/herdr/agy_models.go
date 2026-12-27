@@ -18,19 +18,17 @@ var (
 )
 
 // AgyEfforts are the levels agy's /effort takes, lowest first.
-var AgyEfforts = []string{"low", "medium", "high", "xhigh", "max"}
-
-var agyAllEfforts = []string{"none", "low", "medium", "high", "xhigh", "max"}
+var AgyEfforts = []string{"none", "low", "medium", "high", "xhigh", "max"}
 
 // AgySplitModel splits an agy model id or display label into its base name/id
 // and thinking level ("gemini-4-neon-xhigh" → "gemini-4-neon", "xhigh";
 // "Gemini 4 Neon (XHigh)" → "Gemini 4 Neon", "xhigh").
 func AgySplitModel(raw string) (base, level string) {
-	if g := reAgyLabelLevel.FindStringSubmatch(raw); g != nil && slices.Contains(agyAllEfforts, strings.ToLower(g[2])) {
+	if g := reAgyLabelLevel.FindStringSubmatch(raw); g != nil && slices.Contains(AgyEfforts, strings.ToLower(g[2])) {
 		return strings.TrimSpace(g[1]), strings.ToLower(g[2])
 	}
 	if !strings.ContainsAny(raw, " \t\r\n") {
-		if g := reAgyIDLevel.FindStringSubmatch(raw); g != nil && slices.Contains(agyAllEfforts, g[2]) {
+		if g := reAgyIDLevel.FindStringSubmatch(raw); g != nil && slices.Contains(AgyEfforts, g[2]) {
 			return g[1], g[2]
 		}
 	}
@@ -40,12 +38,12 @@ func AgySplitModel(raw string) (base, level string) {
 // agyModelLevel splits a listed model into its name and level: the label's
 // "(High)", else the id's "-high"; level "" for a model with none.
 func agyModelLevel(m AgentModelOption) (name, level string) {
-	if g := reAgyLabelLevel.FindStringSubmatch(m.Label); g != nil && slices.Contains(agyAllEfforts, strings.ToLower(g[2])) {
+	if g := reAgyLabelLevel.FindStringSubmatch(m.Label); g != nil && slices.Contains(AgyEfforts, strings.ToLower(g[2])) {
 		name, level = g[1], strings.ToLower(g[2])
 	} else if m.Label != "" {
 		name = m.Label
 	}
-	if g := reAgyIDLevel.FindStringSubmatch(m.ID); g != nil && slices.Contains(agyAllEfforts, g[2]) {
+	if g := reAgyIDLevel.FindStringSubmatch(m.ID); g != nil && slices.Contains(AgyEfforts, g[2]) {
 		if name == "" {
 			name = g[1]
 		}
@@ -61,7 +59,7 @@ func agyModelLevel(m AgentModelOption) (name, level string) {
 
 // agyBaseID is the id with its level cut off.
 func agyBaseID(id string) string {
-	if g := reAgyIDLevel.FindStringSubmatch(id); g != nil && slices.Contains(agyAllEfforts, g[2]) {
+	if g := reAgyIDLevel.FindStringSubmatch(id); g != nil && slices.Contains(AgyEfforts, g[2]) {
 		return g[1]
 	}
 	return id
@@ -171,7 +169,7 @@ func AgyLaunchModels(l AgentLaunch) AgentLaunch {
 			id = g.base
 		}
 		o := AgentModelOption{ID: id, Label: g.name, HasEfforts: true}
-		for _, lv := range agyAllEfforts {
+		for _, lv := range AgyEfforts {
 			if _, ok := g.ids[lv]; ok {
 				o.Efforts = append(o.Efforts, lv)
 			}
