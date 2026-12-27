@@ -2,8 +2,10 @@ package feishubridge
 
 import (
 	"os"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yetone/alma/server-go/internal/channelcontinue"
@@ -337,15 +339,156 @@ func (b *Bot) completionFallback(threadID, assistantMessageID, source string) {
 }
 
 var (
-	// JS's \s, for the patterns ported from the bridge.
-	jsWS = `\t\n\v\f\r \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
-	// /(?:^|\s)(\/[\w./-]+\.(?:jpg|…|xlsx))\b/gi
-	filePathRe      = lazyre.New(`(?i)(?:^|[` + jsWS + `])(/[\w./-]+\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx))\b`)
-	imageExtRe      = lazyre.New(`(?i)\.(jpg|jpeg|png|gif|webp)$`)
-	sentStatusStrip = lazyre.New("[()（）.*_~`]")
-	sentStatusRe    = lazyre.New(`(?i)^(sent|done|已发送|已发|message sent|消息已发送)\.?!?$`)
-	authErrorRe     = lazyre.New(`(?i)authentication|token|unauthorized|401|signing in`)
+	replyExtRe         = lazyre.New(`(?i)\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx)`)
+	quotedPathRe       = lazyre.New("`([^`\\r\\n]+)`|\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)'")
+	replyExtSuffixRe   = lazyre.New(`(?i)\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx)$`)
+	imageExtRe         = lazyre.New(`(?i)\.(jpg|jpeg|png|gif|webp)$`)
+	sentStatusStrip    = lazyre.New("[()（）.*_~`]")
+	sentStatusRe       = lazyre.New(`(?i)^(sent|done|已发送|已发|message sent|消息已发送)\.?!?$`)
+	authErrorRe        = lazyre.New(`(?i)authentication|token|unauthorized|401|signing in`)
 )
+
+const (
+	pathBoundaryPunct  = "`\"'<>()[]{}.,;:!?=：；，。！？（）【】《》「」『』、"
+	maxCandidateStarts = 16
+)
+
+func isASCIIWord(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isPathBoundary(s string, idx int) bool {
+	if idx <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:idx])
+	return unicode.IsSpace(r) || strings.ContainsRune(pathBoundaryPunct, r)
+}
+
+func isPathStart(s string, idx int) bool {
+	if !isPathBoundary(s, idx) {
+		return false
+	}
+	if s[idx] == '/' {
+		return true
+	}
+	return s[idx] == '~' && idx+1 < len(s) && s[idx+1] == '/'
+}
+
+func resolveRegularFile(raw, home string) string {
+	fp := strings.TrimSpace(raw)
+	if !strings.HasPrefix(fp, "/") && !strings.HasPrefix(fp, "~/") {
+		return ""
+	}
+	if strings.HasPrefix(fp, "~/") {
+		if home == "" {
+			return ""
+		}
+		fp = home + fp[1:]
+	}
+	st, err := os.Stat(fp)
+	if err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	return fp
+}
+
+// extractReplyAttachments extracts existing regular files (supporting spaces,
+// CJK/Unicode, and ~/) from reply text and strips only the matched spans so
+// surrounding prose is never swallowed.
+func extractReplyAttachments(text, home string) (filePaths []string, cleanedText string) {
+	type span struct{ start, end int }
+	var spans []span
+	seen := map[string]bool{}
+	add := func(fp string, start, end int) {
+		spans = append(spans, span{start, end})
+		if !seen[fp] {
+			seen[fp] = true
+			filePaths = append(filePaths, fp)
+		}
+	}
+	overlaps := func(start, end int) bool {
+		for _, sp := range spans {
+			if start < sp.end && end > sp.start {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Quoted / backticked paths.
+	for _, m := range quotedPathRe.FindAllStringSubmatchIndex(text, -1) {
+		inner := ""
+		for g := 1; g <= 3; g++ {
+			if m[2*g] >= 0 {
+				inner = strings.TrimSpace(text[m[2*g]:m[2*g+1]])
+				break
+			}
+		}
+		if !strings.HasPrefix(inner, "/") && !strings.HasPrefix(inner, "~/") {
+			continue
+		}
+		if !replyExtSuffixRe.MatchString(inner) {
+			continue
+		}
+		if fp := resolveRegularFile(inner, home); fp != "" {
+			add(fp, m[0], m[1])
+		}
+	}
+
+	// 2. Unquoted paths ending at a known extension on the same line.
+	for _, m := range replyExtRe.FindAllStringIndex(text, -1) {
+		extStart, extEnd := m[0], m[1]
+		if extEnd < len(text) && isASCIIWord(text[extEnd]) {
+			continue
+		}
+		if overlaps(extStart, extEnd) {
+			continue
+		}
+		lineStart := strings.LastIndexAny(text[:extStart], "\r\n") + 1
+		for _, sp := range spans {
+			if sp.end > lineStart && sp.end <= extStart {
+				lineStart = sp.end
+			}
+		}
+		var starts []int
+		for i := lineStart; i < extStart; i++ {
+			if isPathStart(text, i) {
+				starts = append(starts, i)
+			}
+		}
+		if len(starts) > maxCandidateStarts {
+			starts = starts[len(starts)-maxCandidateStarts:]
+		}
+		for _, s := range starts {
+			if fp := resolveRegularFile(text[s:extEnd], home); fp != "" {
+				add(fp, s, extEnd)
+				break
+			}
+		}
+	}
+
+	if len(spans) == 0 {
+		return filePaths, jsonx.TrimJS(text)
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var out strings.Builder
+	cursor := 0
+	for _, sp := range spans {
+		out.WriteString(text[cursor:sp.start])
+		cursor = sp.end
+		if cursor < len(text) && (text[cursor] == ' ' || text[cursor] == '\t') {
+			cur := out.String()
+			if strings.HasSuffix(cur, " ") || strings.HasSuffix(cur, "\t") {
+				for cursor < len(text) && (text[cursor] == ' ' || text[cursor] == '\t') {
+					cursor++
+				}
+			}
+		}
+	}
+	out.WriteString(text[cursor:])
+	return filePaths, jsonx.TrimJS(out.String())
+}
 
 // deliver is deliverFor without a specific assistantMessageId.
 func (b *Bot) deliver(g *gen, threadID string) (attempted bool, err error) {
@@ -386,13 +529,8 @@ func (b *Bot) deliverFor(g *gen, threadID, assistantMessageID string) (attempted
 		return false, nil
 	}
 
-	var filePaths []string
-	for _, m := range filePathRe.FindAllStringSubmatch(finalText, -1) {
-		if _, err := os.Stat(m[1]); err == nil {
-			filePaths = append(filePaths, m[1])
-		}
-	}
-	cleanedText := jsonx.TrimJS(filePathRe.ReplaceAllString(finalText, ""))
+	home, _ := os.UserHomeDir()
+	filePaths, cleanedText := extractReplyAttachments(finalText, home)
 	b.mu.Lock()
 	badge := g.botBadge
 	b.mu.Unlock()

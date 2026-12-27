@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unicode/utf16"
 
 	"github.com/yetone/alma/server-go/internal/dbrow"
@@ -300,10 +302,121 @@ func ChatLogLine(dir, prefix, channelID, from, text string, isBot bool, botTag s
 const jsSpace = `\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
 
 var (
-	toolFileRe  = lazyre.New("([/~](?:[^" + jsSpace + "`\"'<>()\\[\\]{}])+\\.[0-9A-Za-z_]+)")
-	trailPunct  = lazyre.New(`[.,;:!?)]+$`)
-	lastAsstErr = errors.New("chanops: message row")
+	toolFileRe       = lazyre.New("([/~](?:[^" + jsSpace + "`\"'<>()\\[\\]{}])+\\.[0-9A-Za-z_]+)")
+	toolQuotedPathRe = lazyre.New("`([^`\\r\\n]+)`|\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)'")
+	toolExtRe        = lazyre.New(`\.[0-9A-Za-z_]+`)
+	toolExtSuffixRe  = lazyre.New(`\.[0-9A-Za-z_]+$`)
+	trailPunct       = lazyre.New(`[.,;:!?)]+$`)
+	lastAsstErr      = errors.New("chanops: message row")
 )
+
+const (
+	toolBoundaryPunct      = "`\"'<>()[]{}.,;:!?=：；，。！？（）【】《》「」『』、"
+	toolMaxCandidateStarts = 16
+)
+
+func isToolASCIIWord(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isToolPathStart(s string, idx int) bool {
+	if idx > 0 {
+		r, _ := utf8.DecodeLastRuneInString(s[:idx])
+		if !unicode.IsSpace(r) && !strings.ContainsRune(toolBoundaryPunct, r) {
+			return false
+		}
+	}
+	if s[idx] == '/' {
+		return true
+	}
+	return s[idx] == '~' && idx+1 < len(s) && s[idx+1] == '/'
+}
+
+func resolveToolRegularFile(raw, home string) string {
+	fp := strings.TrimSpace(raw)
+	if !strings.HasPrefix(fp, "/") && !strings.HasPrefix(fp, "~/") {
+		return ""
+	}
+	if strings.HasPrefix(fp, "~/") {
+		if home == "" {
+			return ""
+		}
+		fp = home + fp[1:]
+	}
+	st, err := os.Stat(fp)
+	if err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	return fp
+}
+
+func extractToolResultPaths(text, home string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(fp string) {
+		if fp != "" && !seen[fp] {
+			seen[fp] = true
+			out = append(out, fp)
+		}
+	}
+
+	// 1. Quoted / backticked paths (allows spaces and Unicode).
+	for _, m := range toolQuotedPathRe.FindAllStringSubmatchIndex(text, -1) {
+		inner := ""
+		for g := 1; g <= 3; g++ {
+			if m[2*g] >= 0 {
+				inner = strings.TrimSpace(trailPunct.ReplaceAllString(text[m[2*g]:m[2*g+1]], ""))
+				break
+			}
+		}
+		if !strings.HasPrefix(inner, "/") && !strings.HasPrefix(inner, "~/") {
+			continue
+		}
+		if !toolExtSuffixRe.MatchString(inner) {
+			continue
+		}
+		add(resolveToolRegularFile(inner, home))
+	}
+
+	// 2. Non-whitespace paths (already supports CJK/Unicode).
+	for _, m := range toolFileRe.FindAllStringSubmatch(text, -1) {
+		raw := trailPunct.ReplaceAllString(m[1], "")
+		add(resolveToolRegularFile(raw, home))
+	}
+
+	// 3. Unquoted paths containing spaces on the same line.
+	for _, m := range toolExtRe.FindAllStringIndex(text, -1) {
+		extStart, extEnd := m[0], m[1]
+		if extEnd < len(text) && isToolASCIIWord(text[extEnd]) {
+			continue
+		}
+		lineStart := strings.LastIndexAny(text[:extStart], "\r\n") + 1
+		var starts []int
+		for i := lineStart; i < extStart; i++ {
+			if isToolPathStart(text, i) {
+				starts = append(starts, i)
+			}
+		}
+		if len(starts) > toolMaxCandidateStarts {
+			starts = starts[len(starts)-toolMaxCandidateStarts:]
+		}
+		for _, s := range starts {
+			cand := text[s:extEnd]
+			if !strings.ContainsAny(cand, " \t") {
+				continue
+			}
+			if strings.ContainsAny(cand, "`\"'<>()[]{}") {
+				continue
+			}
+			if fp := resolveToolRegularFile(cand, home); fp != "" {
+				add(fp)
+				break
+			}
+		}
+	}
+
+	return out
+}
 
 // ToolResultFiles is the files sendFilesFromToolResults would send from
 // the thread's last top-level assistant message (alreadySent left out);
@@ -365,19 +478,8 @@ func filesInParts(ps []any, alreadySent map[string]bool) ([]string, error) {
 		if text == "" {
 			continue
 		}
-		for _, m := range toolFileRe.FindAllStringSubmatch(text, -1) {
-			fp := trailPunct.ReplaceAllString(m[1], "")
-			if strings.HasPrefix(fp, "~") {
-				if home == "" {
-					return nil, ErrNode
-				}
-				fp = home + fp[1:]
-			}
+		for _, fp := range extractToolResultPaths(text, home) {
 			if strings.Contains(fp, "/selfies/") || strings.Contains(fp, "/alma/selfies") || alreadySent[fp] {
-				continue
-			}
-			st, err := os.Stat(fp)
-			if err != nil || !st.Mode().IsRegular() {
 				continue
 			}
 			out = append(out, fp)

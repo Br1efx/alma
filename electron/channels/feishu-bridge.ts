@@ -87,6 +87,180 @@ interface ActiveGeneration {
     typingReactionId?: string;
 }
 
+const FEISHU_REPLY_EXT_RE = /\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx)(?![0-9A-Za-z_])/gi;
+const FEISHU_TOOL_EXT_RE = /\.[0-9A-Za-z_]+(?![0-9A-Za-z_])/g;
+const FEISHU_QUOTED_PATH_RE = /`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'/g;
+const FEISHU_PATH_BOUNDARY_PUNCT = '`"\'<>()[]{}.,;:!?=：；，。！？（）【】《》「」『』、';
+const FEISHU_MAX_CANDIDATE_STARTS = 16;
+
+function isFeishuPathBoundary(text: string, idx: number): boolean {
+    if (idx <= 0) return true;
+    const ch = text[idx - 1];
+    return /\s/.test(ch) || FEISHU_PATH_BOUNDARY_PUNCT.includes(ch);
+}
+
+function isFeishuPathStart(text: string, idx: number): boolean {
+    if (!isFeishuPathBoundary(text, idx)) return false;
+    const ch = text[idx];
+    if (ch === '/') return true;
+    if (ch === '~' && idx + 1 < text.length && text[idx + 1] === '/') return true;
+    return false;
+}
+
+function resolveRegularFile(rawPath: string, home: string): string | null {
+    let fp = rawPath.trim();
+    if (!fp.startsWith('/') && !fp.startsWith('~/')) return null;
+    if (fp.startsWith('~/')) {
+        if (!home) return null;
+        fp = home + fp.slice(1);
+    }
+    try {
+        if (fs.statSync(fp).isFile()) return fp;
+    } catch {
+        /* ignore */
+    }
+    return null;
+}
+
+export function extractReplyAttachments(text: string, home: string): { filePaths: string[]; cleanedText: string } {
+    type Span = { start: number; end: number };
+    const spans: Span[] = [];
+    const filePaths: string[] = [];
+    const seen = new Set<string>();
+    const addPath = (fp: string, start: number, end: number) => {
+        spans.push({ start, end });
+        if (!seen.has(fp)) {
+            seen.add(fp);
+            filePaths.push(fp);
+        }
+    };
+    const overlapsClaimed = (start: number, end: number) => spans.some(s => start < s.end && end > s.start);
+
+    // 1. Quoted / backticked paths (allows spaces and CJK inside delimiters).
+    const quotedRe = new RegExp(FEISHU_QUOTED_PATH_RE.source, 'g');
+    let qm: RegExpExecArray | null;
+    while ((qm = quotedRe.exec(text)) !== null) {
+        const inner = (qm[1] ?? qm[2] ?? qm[3] ?? '').trim();
+        if (!inner.startsWith('/') && !inner.startsWith('~/')) continue;
+        if (!/\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx)$/i.test(inner)) continue;
+        const resolved = resolveRegularFile(inner, home);
+        if (resolved) {
+            addPath(resolved, qm.index, qm.index + qm[0].length);
+        }
+    }
+
+    // 2. Unquoted paths ending at a known extension on the same line.
+    const extRe = new RegExp(FEISHU_REPLY_EXT_RE.source, 'gi');
+    let em: RegExpExecArray | null;
+    while ((em = extRe.exec(text)) !== null) {
+        const extEnd = em.index + em[0].length;
+        if (overlapsClaimed(em.index, extEnd)) continue;
+
+        let lineStart = Math.max(text.lastIndexOf('\n', em.index - 1), text.lastIndexOf('\r', em.index - 1)) + 1;
+        for (const s of spans) {
+            if (s.end > lineStart && s.end <= em.index) {
+                lineStart = s.end;
+            }
+        }
+
+        const starts: number[] = [];
+        for (let i = lineStart; i < em.index; i++) {
+            if (isFeishuPathStart(text, i)) {
+                starts.push(i);
+            }
+        }
+        if (starts.length > FEISHU_MAX_CANDIDATE_STARTS) {
+            starts.splice(0, starts.length - FEISHU_MAX_CANDIDATE_STARTS);
+        }
+        for (const s of starts) {
+            const candidate = text.slice(s, extEnd);
+            const resolved = resolveRegularFile(candidate, home);
+            if (resolved) {
+                addPath(resolved, s, extEnd);
+                break;
+            }
+        }
+    }
+
+    if (spans.length === 0) {
+        return { filePaths, cleanedText: text.trim() };
+    }
+
+    spans.sort((a, b) => a.start - b.start);
+    let out = '';
+    let cursor = 0;
+    for (const s of spans) {
+        const before = text.slice(cursor, s.start);
+        out += before;
+        cursor = s.end;
+        const nextChar = text[cursor];
+        if (nextChar && (nextChar === ' ' || nextChar === '\t') && (out.endsWith(' ') || out.endsWith('\t'))) {
+            while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t')) {
+                cursor++;
+            }
+        }
+    }
+    out += text.slice(cursor);
+    return { filePaths, cleanedText: out.trim() };
+}
+
+export function extractToolResultPaths(text: string, home: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (fp: string | null) => {
+        if (fp && !seen.has(fp)) {
+            seen.add(fp);
+            out.push(fp);
+        }
+    };
+
+    // 1. Quoted / backticked paths (supports spaces and Unicode).
+    const quotedRe = new RegExp(FEISHU_QUOTED_PATH_RE.source, 'g');
+    let qm: RegExpExecArray | null;
+    while ((qm = quotedRe.exec(text)) !== null) {
+        const inner = (qm[1] ?? qm[2] ?? qm[3] ?? '').replace(/[.,;:!?)]+$/, '').trim();
+        if (!inner.startsWith('/') && !inner.startsWith('~/')) continue;
+        if (!/\.[0-9A-Za-z_]+$/.test(inner)) continue;
+        add(resolveRegularFile(inner, home));
+    }
+
+    // 2. Existing fast path for non-whitespace paths (already supports CJK/Unicode).
+    const filePathRegex = /([/~](?:[^\s`"'<>()[\]{}])+\.\w+)/g;
+    for (const match of text.matchAll(filePathRegex)) {
+        const raw = match[1].replace(/[.,;:!?)]+$/, '');
+        add(resolveRegularFile(raw, home));
+    }
+
+    // 3. Unquoted paths containing spaces on the same line.
+    const extRe = new RegExp(FEISHU_TOOL_EXT_RE.source, 'g');
+    let em: RegExpExecArray | null;
+    while ((em = extRe.exec(text)) !== null) {
+        const extEnd = em.index + em[0].length;
+        const lineStart = Math.max(text.lastIndexOf('\n', em.index - 1), text.lastIndexOf('\r', em.index - 1)) + 1;
+        const starts: number[] = [];
+        for (let i = lineStart; i < em.index; i++) {
+            if (isFeishuPathStart(text, i)) {
+                starts.push(i);
+            }
+        }
+        if (starts.length > FEISHU_MAX_CANDIDATE_STARTS) {
+            starts.splice(0, starts.length - FEISHU_MAX_CANDIDATE_STARTS);
+        }
+        for (const s of starts) {
+            const candidate = text.slice(s, extEnd);
+            if (!/\s/.test(candidate)) continue;
+            if (/[`"'<>()[\]{}]/.test(candidate)) continue;
+            const resolved = resolveRegularFile(candidate, home);
+            if (resolved) {
+                add(resolved);
+                break;
+            }
+        }
+    }
+
+    return out;
+}
+
 export class FeishuBridge {
     private bot: FeishuBot | null = null;
     private ws: WebSocket | null = null;
@@ -995,7 +1169,7 @@ SELFIE RULES: wear normal everyday clothes (T-shirt, hoodie, sweater, blouse). K
 
             const parsed = typeof lastAsst.message === 'string' ? JSON.parse(lastAsst.message) : lastAsst.message;
             const parts = parsed.parts || [];
-            const filePathRegex = /([/~](?:[^\s`"'<>()[\]{}])+\.\w+)/g;
+            const home = process.env.HOME || os.homedir();
 
             const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'tiff', 'heic', 'heif', 'avif']);
 
@@ -1004,17 +1178,9 @@ SELFIE RULES: wear normal everyday clothes (T-shirt, hoodie, sweater, blouse). K
                 if (!partType.startsWith('tool-')) continue;
                 const text = typeof part.result === 'string' ? part.result : part.text || '';
                 if (!text) continue;
-                for (const match of text.matchAll(filePathRegex)) {
-                    let fp = match[1].replace(/[.,;:!?)]+$/, '');
-                    if (fp.startsWith('~')) fp = fp.replace('~', process.env.HOME || os.homedir());
+                for (const fp of extractToolResultPaths(text, home)) {
                     if (fp.includes('/selfies/') || fp.includes('/alma/selfies')) continue;
                     if (alreadySent.has(fp)) continue;
-                    if (!fs.existsSync(fp)) continue;
-                    try {
-                        if (!fs.statSync(fp).isFile()) continue;
-                    } catch {
-                        continue;
-                    }
                     const ext = path.extname(fp).replace('.', '').toLowerCase();
                     try {
                         if (IMAGE_EXTS.has(ext)) {
@@ -1169,16 +1335,8 @@ SELFIE RULES: wear normal everyday clothes (T-shirt, hoodie, sweater, blouse). K
             }
 
             // 提取文件路径并作为附件发送
-            const filePathRegex = /(?:^|\s)(\/[\w./-]+\.(?:jpg|jpeg|png|gif|webp|mp4|mp3|wav|pdf|zip|csv|xlsx))\b/gi;
-            const filePaths: string[] = [];
-            let match;
-            while ((match = filePathRegex.exec(finalText)) !== null) {
-                const fp = match[1];
-                if (fs.existsSync(fp)) filePaths.push(fp);
-            }
-
-            // 发送文本
-            const cleanedText = finalText.replace(filePathRegex, '').trim();
+            const home = process.env.HOME || os.homedir();
+            const { filePaths, cleanedText } = extractReplyAttachments(finalText, home);
             if (cleanedText) {
                 // Log bot reply
                 this.appendChatLog(gen.channelId, 'Alma', cleanedText.substring(0, 500), true, Date.now());

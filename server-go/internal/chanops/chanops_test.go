@@ -60,6 +60,65 @@ func TestFilesInParts(t *testing.T) {
 	}
 }
 
+func TestFilesInPartsSpacesAndCJK(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	relPdf := "Library/Application Support/alma/workspaces/default/毛毛/数学/报告.pdf"
+	absPdf := filepath.Join(home, filepath.FromSlash(relPdf))
+	relTxt := "Documents/My Notes/笔记 1.txt"
+	absTxt := filepath.Join(home, filepath.FromSlash(relTxt))
+	fakeDir := filepath.Join(home, "fake dir.pdf")
+	if err := os.MkdirAll(filepath.Dir(absPdf), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absTxt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(absPdf, []byte("pdf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(absTxt, []byte("txt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parse := func(s string) []any {
+		v, err := jsonx.Parse([]byte(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.([]any)
+	}
+
+	expectedPdf := home + "/" + relPdf
+	expectedTxt := home + "/" + relTxt
+	result := "saved: ~/" + relPdf + "\nquoted: \"~/" + relTxt + "\"\nrepeat: `~/" + relPdf + "`\ndir: ~/fake dir.pdf\nmissing: ~/no/such file.pdf"
+	parts := parse(`[{"type":"tool-Bash","result":` + quoteJSON(result) + `}]`)
+	got, err := filesInParts(parts, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 || got[0] != expectedTxt || got[1] != expectedPdf {
+		t.Fatalf("got %v, want [%q %q]", got, expectedTxt, expectedPdf)
+	}
+
+	got, err = filesInParts(parts, map[string]bool{expectedPdf: true})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 1 || got[0] != expectedTxt {
+		t.Fatalf("got %v with alreadySent, want [%q]", got, expectedTxt)
+	}
+}
+
+func quoteJSON(s string) string {
+	return string(jsonx.Marshal(s))
+}
+
 func TestAssistantMessageSkipsSubagentRows(t *testing.T) {
 	const msgSchema = `CREATE TABLE chat_messages (id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, parent_id TEXT, slot_id TEXT,
  depth INTEGER NOT NULL DEFAULT 0, parent_tool_call_id TEXT, message TEXT NOT NULL, timestamp TEXT NOT NULL, metadata TEXT DEFAULT '{}',

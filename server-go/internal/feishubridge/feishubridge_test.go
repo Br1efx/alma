@@ -204,7 +204,7 @@ func TestFilePaths(t *testing.T) {
 	}
 	got := strings.Join(f.take(), "\n")
 	want := strings.Join([]string{
-		`sendMessageWithOutcome ["oc_1","Here and and done"]`,
+		`sendMessageWithOutcome ["oc_1","Here and and /no/such.csv done"]`,
 		`sendPhoto ["oc_1",` + string(jsonx.Marshal(img)) + `]`,
 		`sendFile ["oc_1",` + string(jsonx.Marshal(doc)) + `]`,
 		`tool-result-files`,

@@ -10,7 +10,7 @@ vi.mock('./feishu-bot', () => ({
 vi.mock('./lark-cli-manager', () => ({ getLarkCliManager: vi.fn() }));
 vi.mock('./channel-mapping', () => ({ channelMappingService: { setActiveThread: mocks.setActiveThread }, getWorkspaceIdForChannel: vi.fn() }));
 vi.mock('../database-sqlite', () => ({ databaseService: { getMessagesByThreadId: mocks.messages, getSettings: () => null } }));
-import { FeishuBridge } from './feishu-bridge';
+import { extractReplyAttachments, extractToolResultPaths, FeishuBridge } from './feishu-bridge';
 
 const stored = (...parts: Array<Record<string, unknown>>) => [
     { id: 'u1', message: { role: 'user', parts: [{ type: 'text', text: 'hi' }] } },
@@ -210,5 +210,52 @@ describe('Feishu group silent reply', () => {
         b.activeGenerations.set('t3', { channelId: 'c1', threadId: 't3', accumulatedText: '', toolStatus: [], completed: false, isGroupChat: true });
         await b.handleGenerationError({ threadId: 't3', error: 'Error: 401 Unauthorized' });
         expect(bot.sendMessage).toHaveBeenCalledWith('c1', expect.stringContaining('401 Unauthorized'));
+    });
+});
+
+describe('Feishu attachment extraction (spaces, CJK, ~/)', () => {
+    it('extracts unquoted, quoted, and backticked spaced CJK paths without swallowing prose', async () => {
+        const fs = await import('fs');
+        const os = await import('os');
+        const path = await import('path');
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fsb-cjk-'));
+        try {
+            const relPdf = 'Library/Application Support/alma/workspaces/default/毛毛/数学/报告.pdf';
+            const absPdf = path.join(home, relPdf);
+            const relPng = 'Documents/My Charts/图表 1.png';
+            const absPng = path.join(home, relPng);
+            const fakeDir = path.join(home, 'fake dir.pdf');
+            fs.mkdirSync(path.dirname(absPdf), { recursive: true });
+            fs.mkdirSync(path.dirname(absPng), { recursive: true });
+            fs.mkdirSync(fakeDir, { recursive: true });
+            fs.writeFileSync(absPdf, 'pdf');
+            fs.writeFileSync(absPng, 'png');
+
+            const r1 = extractReplyAttachments(`Here is the file ~/${relPdf}`, home);
+            expect(r1.filePaths).toEqual([`${home}/${relPdf}`]);
+            expect(r1.cleanedText).toBe('Here is the file');
+
+            const r2 = extractReplyAttachments(`已生成 \`~/${relPdf}\` 和 "~/${relPng}" 请查收`, home);
+            expect(r2.filePaths).toEqual([`${home}/${relPdf}`, `${home}/${relPng}`]);
+            expect(r2.cleanedText).toBe('已生成 和 请查收');
+
+            const r3 = extractReplyAttachments(`Missing ~/no/such file.pdf and dir ~/fake dir.pdf stay`, home);
+            expect(r3.filePaths).toEqual([]);
+            expect(r3.cleanedText).toBe('Missing ~/no/such file.pdf and dir ~/fake dir.pdf stay');
+
+            const r4 = extractReplyAttachments(`Repeat ~/${relPdf} and ~/${relPdf}`, home);
+            expect(r4.filePaths).toEqual([`${home}/${relPdf}`]);
+            expect(r4.cleanedText).toBe('Repeat and');
+
+            const toolText = [
+                `saved: ~/${relPdf}`,
+                `quoted: "~/${relPng}"`,
+                `missing: ~/no/such file.pdf`,
+                `dir: ~/fake dir.pdf`,
+            ].join('\n');
+            expect(extractToolResultPaths(toolText, home)).toEqual([`${home}/${relPng}`, `${home}/${relPdf}`]);
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
     });
 });
