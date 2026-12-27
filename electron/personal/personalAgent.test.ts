@@ -1300,6 +1300,103 @@ describe('PersonalAgent', () => {
         expect(posted).toHaveLength(0);
     });
 
+    it('reports non-interrupt routed inbound conclusions to main without phone push', async () => {
+        // new_thread + interrupt=false with substantive conclusion -> delivered without push
+        const { agent, posted, pushes } = setup({
+            smallText: async () => '{"action":"new_thread","title":"Check metrics","interrupt":false,"summary":"Needs research","reason":"not urgent"}',
+            messageText: () => 'Verified metrics: A includes refunds, B excludes them.',
+        });
+        const { run } = await agent.inbound({ source: 'email', from: 'colleague@x.com', subject: 'Metrics', text: 'Please check definitions' });
+        expect(posted).toHaveLength(0);
+        expect(pushes).toHaveLength(0);
+        agent.onThreadEvent('generation_completed', { threadId: run.threadId!, source: 'routed', assistantMessageId: 'a1' });
+        expect(agent.getRun(run.id)).toMatchObject({ status: 'done', reportStatus: 'delivered' });
+        expect(agent.getRun(run.id)?.reportMessageId).toBeTruthy();
+        expect(agent.getRun(run.id)?.reportSkipReason).toBeUndefined();
+        expect(posted).toHaveLength(1);
+        expect(posted[0].text).toBe('Verified metrics: A includes refunds, B excludes them.');
+        expect(posted[0].meta).toMatchObject({ type: 'message', runId: run.id, kind: 'inbound', status: 'done', threadId: run.threadId });
+        expect(pushes).toHaveLength(0);
+    });
+
+    it('reports non-interrupt existing_thread inbound conclusions without phone push', async () => {
+        const { agent, posted, pushes } = setup({
+            recentThreads: () => [{ id: 'ex1', title: 'Review' }],
+            threadExists: id => id === 'main' || id === 'ex1',
+            smallText: async () => '{"action":"existing_thread","threadId":"ex1","interrupt":false,"summary":"Follow-up","reason":"same topic"}',
+            messageText: () => 'Updated review thread with numbers.',
+        });
+        const { run } = await agent.inbound({ source: 'email', from: 'colleague@x.com', subject: 'Re: Review', text: 'Update?' });
+        agent.onThreadEvent('generation_completed', { threadId: run.threadId!, source: 'routed', assistantMessageId: 'a2' });
+        expect(agent.getRun(run.id)).toMatchObject({ status: 'done', reportStatus: 'delivered' });
+        expect(agent.getRun(run.id)?.reportMessageId).toBeTruthy();
+        expect(posted).toHaveLength(1);
+        expect(pushes).toHaveLength(0);
+    });
+
+    it('keeps non-interrupt routed inbound silent on quiet reply or when reportResults is off', async () => {
+        const { agent, posted, pushes } = setup({
+            smallText: async () => '{"action":"new_thread","title":"Quiet","interrupt":false,"summary":"Check","reason":"research"}',
+            messageText: () => '(no output)',
+        });
+        const { run: qRun } = await agent.inbound({ source: 'email', from: 'a@x.com', subject: 'Quiet', text: 'check' });
+        agent.onThreadEvent('generation_completed', { threadId: qRun.threadId!, source: 'routed', assistantMessageId: 'a3' });
+        expect(agent.getRun(qRun.id)).toMatchObject({ status: 'done', reportStatus: 'skipped', reportSkipReason: 'quiet' });
+        expect(posted).toHaveLength(0);
+        expect(pushes).toHaveLength(0);
+
+        const off = setup({
+            smallText: async () => '{"action":"new_thread","title":"Off","interrupt":false,"summary":"Check","reason":"research"}',
+            messageText: () => 'Substantive result.',
+        });
+        off.agent.updateSettings({ reportResults: false });
+        const { run: offRun } = await off.agent.inbound({ source: 'email', from: 'a@x.com', subject: 'Off', text: 'check' });
+        off.agent.onThreadEvent('generation_completed', { threadId: offRun.threadId!, source: 'routed', assistantMessageId: 'a4' });
+        expect(off.agent.getRun(offRun.id)).toMatchObject({ status: 'done', reportStatus: 'skipped', reportSkipReason: 'report_results_off' });
+        expect(off.posted).toHaveLength(0);
+    });
+
+    it('reports non-interrupt routed inbound errors without phone push while keeping ignore silent', async () => {
+        const { agent, posted, pushes } = setup({
+            smallText: async () => '{"action":"new_thread","title":"Check metrics","interrupt":false,"summary":"Check","reason":"research"}',
+        });
+        const { run: failRun } = await agent.inbound({ source: 'email', from: 'a@x.com', subject: 'Fail', text: 'check' });
+        agent.onThreadEvent('generation_error', { threadId: failRun.threadId!, error: 'upstream 502' });
+        expect(agent.getRun(failRun.id)).toMatchObject({ status: 'failed', reportStatus: 'delivered' });
+        expect(agent.getRun(failRun.id)?.reportMessageId).toBeTruthy();
+        expect(posted).toHaveLength(1);
+        expect(posted[0].text).toContain('upstream 502');
+        expect(pushes).toHaveLength(0);
+
+        // action=ignore stays silent even if an error arrives
+        const ignRun = {
+            id: 'rign1',
+            kind: 'inbound' as const,
+            title: 'Promo',
+            source: 'routed',
+            status: 'running' as const,
+            startedAt: new Date().toISOString(),
+            costUsd: 0,
+            threadId: 'bg_ign',
+            inbound: { source: 'email', action: 'ignore', interrupt: false, reason: 'marketing' },
+        };
+        (agent as unknown as { state: { runs: (typeof ignRun)[] } }).state.runs.push(ignRun);
+        agent.onThreadEvent('generation_error', { threadId: 'bg_ign', error: 'boom' });
+        expect(agent.getRun('rign1')).toMatchObject({ status: 'failed', reportStatus: 'skipped', reportSkipReason: 'suppressed' });
+        expect(posted).toHaveLength(1);
+        expect(pushes).toHaveLength(0);
+    });
+
+    it('still triggers phone push for interrupt=true inbound completion', async () => {
+        const { agent, pushes } = setup({
+            smallText: async () => '{"action":"new_thread","title":"Urgent","interrupt":true,"summary":"Urgent request","reason":"urgent"}',
+            messageText: () => 'Urgent finding ready.',
+        });
+        const { run } = await agent.inbound({ source: 'email', from: 'boss@x.com', subject: 'Urgent', text: 'Need now' });
+        agent.onThreadEvent('generation_completed', { threadId: run.threadId!, source: 'routed', assistantMessageId: 'a5' });
+        expect(pushes).toHaveLength(2);
+    });
+
     it('tells the main conversation its role, and background runs their rules', async () => {
         const { agent } = setup();
         expect(agent.contextFor('main', undefined)).toMatch(/alma personal dispatch/);

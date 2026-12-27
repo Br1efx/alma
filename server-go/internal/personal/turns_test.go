@@ -1019,3 +1019,142 @@ func TestReportGoesToTheAskingThread(t *testing.T) {
 		t.Fatal(jsonx.MarshalString(got), h.notices)
 	}
 }
+
+type customTextHost struct {
+	*fakeHost
+	reply string
+}
+
+func (h *customTextHost) MessageText(context.Context, string) string { return h.reply }
+
+func TestInboundNonInterruptReportsWithoutPush(t *testing.T) {
+	ctx := context.Background()
+	newCustom := func(st, reply string) (*Agent, *customTextHost) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(st), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fh := &fakeHost{threads: map[string]bool{"main": true, "other": true, "ex1": true}}
+		ch := &customTextHost{fakeHost: fh, reply: reply}
+		a := New(dir, ch)
+		a.now = func() time.Time { return fixedNow }
+		a.sleep = func(time.Duration) {}
+		return a, ch
+	}
+
+	// 1. new_thread + interrupt=false with substantive conclusion posts to main without push.
+	a, h := newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}}}`, "Verified metrics: A includes refunds, B excludes them.")
+	h.small = `{"action":"new_thread","interrupt":false,"title":"Check metrics","summary":"Needs research","reason":"not urgent"}`
+	run, _, err := a.Inbound(ctx, InboundMessage{Source: "email", From: "colleague@x.co", Subject: "Next week metrics", Text: "Please check the definitions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	if len(h.notices) != 0 || len(h.pushes) != 0 {
+		t.Fatalf("expected no triage notice/push for interrupt=false, got notices=%v pushes=%v", h.notices, h.pushes)
+	}
+	a.ThreadEvent(ctx, "generation_completed", obj("threadId", sv(run, "threadId"), "source", "routed", "assistantMessageId", "a1"))
+	got := a.GetRun(sv(run, "id"))
+	if got.Val("status") != "done" || got.Val("reportStatus") != "delivered" || sv(got, "reportMessageId") == "" || sv(got, "reportSkipReason") != "" {
+		t.Fatalf("expected delivered report, got %s", jsonx.MarshalString(got))
+	}
+	if len(h.notices) != 1 || !strings.Contains(h.notices[0], "Verified metrics: A includes refunds") {
+		t.Fatalf("expected conclusion notice, got %v", h.notices)
+	}
+	if len(h.pushes) != 0 {
+		t.Fatalf("expected no phone push for interrupt=false inbound, got %v", h.pushes)
+	}
+
+	// 2. existing_thread + interrupt=false also delivers without push.
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}}}`, "Updated the existing review thread with numbers.")
+	h.recent = []TriageCandidate{{ID: "ex1", Title: "Review"}}
+	h.small = `{"action":"existing_thread","threadId":"ex1","interrupt":false,"summary":"Follow-up","reason":"same topic"}`
+	run, _, err = a.Inbound(ctx, InboundMessage{Source: "email", From: "colleague@x.co", Subject: "Re: Review", Text: "Any update?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	a.ThreadEvent(ctx, "generation_completed", obj("threadId", "ex1", "source", "routed", "assistantMessageId", "a2"))
+	got = a.GetRun(sv(run, "id"))
+	if got.Val("reportStatus") != "delivered" || sv(got, "reportMessageId") == "" {
+		t.Fatalf("expected delivered existing_thread report, got %s", jsonx.MarshalString(got))
+	}
+	if len(h.notices) != 1 || len(h.pushes) != 0 {
+		t.Fatalf("expected 1 notice and 0 pushes, got notices=%v pushes=%v", h.notices, h.pushes)
+	}
+
+	// 3. Quiet reply stays silent.
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}}}`, "(no output)")
+	h.small = `{"action":"new_thread","interrupt":false,"title":"Check","summary":"Check","reason":"research"}`
+	run, _, err = a.Inbound(ctx, InboundMessage{Source: "email", From: "a@x.co", Subject: "Quiet", Text: "check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	a.ThreadEvent(ctx, "generation_completed", obj("threadId", sv(run, "threadId"), "source", "routed", "assistantMessageId", "a3"))
+	got = a.GetRun(sv(run, "id"))
+	if got.Val("reportStatus") != "skipped" || got.Val("reportSkipReason") != "quiet" || len(h.notices) != 0 || len(h.pushes) != 0 {
+		t.Fatalf("expected quiet skip, got %s notices=%v pushes=%v", jsonx.MarshalString(got), h.notices, h.pushes)
+	}
+
+	// 4. reportResults=false is respected.
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":false,"routing":{"autoHandle":true}}}`, "Substantive result.")
+	h.small = `{"action":"new_thread","interrupt":false,"title":"Check","summary":"Check","reason":"research"}`
+	run, _, err = a.Inbound(ctx, InboundMessage{Source: "email", From: "a@x.co", Subject: "Off", Text: "check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	a.ThreadEvent(ctx, "generation_completed", obj("threadId", sv(run, "threadId"), "source", "routed", "assistantMessageId", "a4"))
+	got = a.GetRun(sv(run, "id"))
+	if got.Val("reportStatus") != "skipped" || got.Val("reportSkipReason") != "report_results_off" || len(h.notices) != 0 {
+		t.Fatalf("expected report_results_off skip, got %s notices=%v", jsonx.MarshalString(got), h.notices)
+	}
+
+	// 5. onError for non-ignore inbound (interrupt=false) reports without push.
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}}}`, "")
+	h.small = `{"action":"new_thread","interrupt":false,"title":"Check metrics","summary":"Check","reason":"research"}`
+	run, _, err = a.Inbound(ctx, InboundMessage{Source: "email", From: "a@x.co", Subject: "Fail", Text: "check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	a.ThreadEvent(ctx, "generation_error", obj("threadId", sv(run, "threadId"), "error", "upstream 502"))
+	got = a.GetRun(sv(run, "id"))
+	if got.Val("status") != "failed" || got.Val("reportStatus") != "delivered" || sv(got, "reportMessageId") == "" {
+		t.Fatalf("expected delivered failure report, got %s", jsonx.MarshalString(got))
+	}
+	if len(h.notices) != 1 || !strings.Contains(h.notices[0], "upstream 502") || len(h.pushes) != 0 {
+		t.Fatalf("expected failure notice without push, got notices=%v pushes=%v", h.notices, h.pushes)
+	}
+
+	// 6. action=ignore stays silent (including on error).
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}},"runs":[{"id":"rign1","kind":"inbound","status":"running","threadId":"bg_ign","title":"Promo","inbound":{"source":"email","action":"ignore","interrupt":false}}]}`, "")
+	h.small = `{"action":"ignore","interrupt":false,"summary":"promo","reason":"marketing"}`
+	ignRun, _, err := a.Inbound(ctx, InboundMessage{Source: "email", From: "ads@x.co", Subject: "Sale", Text: "50% off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.GetRun(sv(ignRun, "id")).Val("reportStatus") != "skipped" || a.GetRun(sv(ignRun, "id")).Val("reportSkipReason") != "suppressed" {
+		t.Fatalf("expected ignored run suppressed, got %s", jsonx.MarshalString(a.GetRun(sv(ignRun, "id"))))
+	}
+	a.ThreadEvent(ctx, "generation_error", obj("threadId", "bg_ign", "error", "boom"))
+	gotIgn := a.GetRun("rign1")
+	if gotIgn.Val("reportStatus") != "skipped" || gotIgn.Val("reportSkipReason") != "suppressed" || len(h.notices) != 0 || len(h.pushes) != 0 {
+		t.Fatalf("expected ignored error run suppressed, got %s notices=%v pushes=%v", jsonx.MarshalString(gotIgn), h.notices, h.pushes)
+	}
+
+	// 7. interrupt=true still sends a phone push on completion.
+	a, h = newCustom(`{"settings":{"threadId":"main","reportResults":true,"routing":{"autoHandle":true}}}`, "Urgent finding ready.")
+	h.small = `{"action":"new_thread","interrupt":true,"title":"Urgent","summary":"Urgent request","reason":"urgent"}`
+	run, _, err = a.Inbound(ctx, InboundMessage{Source: "email", From: "boss@x.co", Subject: "Urgent", Text: "Need now"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.fakeHost, func() bool { return len(h.turns) == 1 })
+	a.ThreadEvent(ctx, "generation_completed", obj("threadId", sv(run, "threadId"), "source", "routed", "assistantMessageId", "a5"))
+	if len(h.pushes) != 2 {
+		t.Fatalf("expected 2 pushes (triage + completion) for interrupt=true, got %v", h.pushes)
+	}
+}

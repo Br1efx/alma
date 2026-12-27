@@ -1560,7 +1560,7 @@ export class PersonalAgent implements PersonalAgentApi {
                 this.save();
                 await this.whenIdle(workThread, 2000);
                 host.startTurn(workThread, model, body, 'routed', { personalRunId: run.id }).catch(err => {
-                    this.finishRun(run, 'failed', undefined, err instanceof Error ? err.message : String(err), decision.interrupt);
+                    this.finishRun(run, 'failed', undefined, err instanceof Error ? err.message : String(err), this.shouldReportRun(run));
                 });
             } else {
                 decision.action = 'notify';
@@ -1676,8 +1676,7 @@ export class PersonalAgent implements PersonalAgentApi {
             this.finishRun(run, 'done', 'Nothing to report', undefined, false);
             return;
         }
-        const loud = run.kind !== 'inbound' || !!run.inbound?.interrupt;
-        this.finishRun(run, 'done', reportOf(text), undefined, loud, reportOf(text, REPORT_IN_CHAT_MAX));
+        this.finishRun(run, 'done', reportOf(text), undefined, this.shouldReportRun(run), reportOf(text, REPORT_IN_CHAT_MAX));
     }
 
     /**
@@ -1782,7 +1781,7 @@ export class PersonalAgent implements PersonalAgentApi {
         const run = this.runForThread(data.threadId);
         if (!run || run.status !== 'running' || (run.kind === 'routine' && !run.resumed)) return;
         const message = typeof data.error === 'string' ? data.error : typeof data.message === 'string' ? data.message : 'Generation failed';
-        this.finishRun(run, 'failed', undefined, clip(message, 300), run.kind !== 'inbound' || !!run.inbound?.interrupt);
+        this.finishRun(run, 'failed', undefined, clip(message, 300), this.shouldReportRun(run));
     }
 
     // ── internals ──────────────────────────────────────────────────────
@@ -1803,6 +1802,16 @@ export class PersonalAgent implements PersonalAgentApi {
 
     private runTitle(runId?: string): string {
         return (runId && this.getRun(runId)?.title) || 'A background run';
+    }
+
+    private shouldReportRun(run: BackgroundRun): boolean {
+        if (run.kind !== 'inbound') return true;
+        if (run.inbound?.interrupt) return true;
+        return run.inbound?.action === 'new_thread' || run.inbound?.action === 'existing_thread';
+    }
+
+    private shouldPushRun(run: BackgroundRun): boolean {
+        return run.kind !== 'inbound' || !!run.inbound?.interrupt;
     }
 
     /**
@@ -1875,7 +1884,7 @@ export class PersonalAgent implements PersonalAgentApi {
                 threadId: run.threadId,
                 ...herdrMeta(run.herdr),
             },
-            { title: 'Alma', body: clip(said, 140) },
+            this.shouldPushRun(run) ? { title: 'Alma', body: clip(said, 140) } : undefined,
             `run:${run.id}`,
             run.replyTo
         );

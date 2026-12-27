@@ -663,6 +663,35 @@ func (a *Agent) scheduleFlushLocked() {
 	})
 }
 
+// shouldReportRun reports whether a background run's completion or error
+// should post into the main conversation. Routed inbound runs (new_thread /
+// existing_thread) still report when interrupt is false (without a phone
+// push), while ignored inbound runs remain silent.
+func shouldReportRun(run *jsonx.Object) bool {
+	if run.Val("kind") != "inbound" {
+		return true
+	}
+	in, ok := jsonx.AsObject(run.Val("inbound"))
+	if !ok {
+		return false
+	}
+	if jsonx.Truthy(in.Val("interrupt")) {
+		return true
+	}
+	action := sv(in, "action")
+	return action == "new_thread" || action == "existing_thread"
+}
+
+// shouldPushRun reports whether a run's report should trigger a phone push.
+// Non-interrupt inbound runs post quietly to the main conversation instead.
+func shouldPushRun(run *jsonx.Object) bool {
+	if run.Val("kind") != "inbound" {
+		return true
+	}
+	in, ok := jsonx.AsObject(run.Val("inbound"))
+	return ok && jsonx.Truthy(in.Val("interrupt"))
+}
+
 // finishRunLocked is finishRun. full, when given, is what the main
 // conversation is told in place of the stored summary: a report goes in
 // whole, so the client cuts a long one where it draws it and its Open full
@@ -759,13 +788,17 @@ func (a *Agent) finishRunLocked(ctx context.Context, run *jsonx.Object, status s
 		}
 	}
 	meta := herdrMeta(obj("type", "message", "runId", rid, "kind", run.Val("kind"), "jobId?", jsonx.ToString(run.Val("jobId")), "botId?", sv(run, "botId"), "status", status, "title", run.Val("title"), "threadId", run.Val("threadId")), run.Val("herdr"))
-	pushTitle := sv(run, "botName")
-	if pushTitle == "" {
-		pushTitle = "Alma"
+	var push *jsonx.Object
+	if shouldPushRun(run) {
+		pushTitle := sv(run, "botName")
+		if pushTitle == "" {
+			pushTitle = "Alma"
+		}
+		push = obj("title", pushTitle, "body", Clip(said, 140))
 	}
 	// A bot ask or bot herdr follow-up reports back to its own conversation
 	// (reportThreadId), not into the main conversation (Discord: jujuxia).
-	a.notifyToLocked(ctx, reportTo, said, meta, obj("title", pushTitle, "body", Clip(said, 140)), "run:"+jsonx.ToString(rid), run.Val("replyTo"))
+	a.notifyToLocked(ctx, reportTo, said, meta, push, "run:"+jsonx.ToString(rid), run.Val("replyTo"))
 }
 
 // speaksCJKLocked: Settings → General → Language when it names one, else
@@ -1776,7 +1809,7 @@ func (a *Agent) Inbound(ctx context.Context, m InboundMessage) (*jsonx.Object, *
 			a.mu.Unlock()
 			a.whenIdle(ctx, workThread, 2*time.Second)
 			a.mu.Lock()
-			a.startTurnAsync(workThread, model, strings.Join(lines, "\n"), "routed", obj("personalRunId", run.Val("id")), run, d.Interrupt, "")
+			a.startTurnAsync(workThread, model, strings.Join(lines, "\n"), "routed", obj("personalRunId", run.Val("id")), run, shouldReportRun(run), "")
 		} else {
 			d.Action = "notify"
 		}
@@ -2015,11 +2048,7 @@ func (a *Agent) onCompletedLocked(ctx context.Context, data *jsonx.Object) {
 		a.finishRunLocked(ctx, run, "done", sp("Nothing to report"), nil, false)
 		return
 	}
-	loud := run.Val("kind") != "inbound"
-	if in, ok := jsonx.AsObject(run.Val("inbound")); ok && jsonx.Truthy(in.Val("interrupt")) {
-		loud = true
-	}
-	a.finishRunLocked(ctx, run, "done", sp(ReportOf(text, 1500)), nil, loud, ReportOf(text, reportInChatMax))
+	a.finishRunLocked(ctx, run, "done", sp(ReportOf(text, 1500)), nil, shouldReportRun(run), ReportOf(text, reportInChatMax))
 }
 
 // RepeatOf is repeatOf: the earlier main-conversation reply messageID repeats.
@@ -2185,11 +2214,7 @@ func (a *Agent) onErrorLocked(ctx context.Context, data *jsonx.Object) {
 	} else if s, ok := data.Val("message").(string); ok {
 		msg = s
 	}
-	loud := run.Val("kind") != "inbound"
-	if in, ok := jsonx.AsObject(run.Val("inbound")); ok && jsonx.Truthy(in.Val("interrupt")) {
-		loud = true
-	}
-	a.finishRunLocked(ctx, run, "failed", nil, sp(Clip(msg, 300)), loud)
+	a.finishRunLocked(ctx, run, "failed", nil, sp(Clip(msg, 300)), shouldReportRun(run))
 }
 
 // ── routines (cron) ────────────────────────────────────────────────────
