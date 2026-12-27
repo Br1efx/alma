@@ -273,4 +273,30 @@ describe('turn-compact-decide cross-model and anti-thrash', () => {
         });
         expect(withExclusions.shouldCompact).toBe(false);
     });
+
+    it('anchors on persisted ACP contextTokens even when inputTokens is absent', () => {
+        const decision = decideTurnStartCompactionInNode({
+            threadId: 'th-acp-crash',
+            rows: [
+                { id: 'r-u1', uiId: 'u1', role: 'user', metadata: {} },
+                { id: 'r-a1', uiId: 'a1', role: 'assistant', metadata: { usage: { contextTokens: 180_911 } } },
+                { id: 'r-u2', uiId: 'u2', role: 'user', metadata: {} },
+            ],
+            messages: [
+                { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'a'.repeat(800_000) }] },
+                { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'b'.repeat(800_000) }] },
+                { id: 'u2', role: 'user', parts: [{ type: 'text', text: 'continue' }] },
+            ],
+            systemPrompt: 'sys',
+            toolDefinitionTokens: 1_500,
+            fixedOverheadTokens: 1_510,
+            contextWindow: 258_400,
+            threshold: 80,
+            configuredKeepRecentMessages: 1,
+            wireRatio: 1.97,
+            thrash: null,
+        });
+        // 180,911 / 258,400 ≈ 70% < 80% threshold: must NOT compact based on 1.6M char estimate!
+        expect(decision.shouldCompact).toBe(false);
+    });
 });

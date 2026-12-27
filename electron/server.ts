@@ -535,7 +535,7 @@ import {
     recordRejection,
     recordReportedContextWindow,
 } from './contextLimits';
-import { buildEffectiveMessages, planCompactionMarks } from './compaction-view';
+import { buildEffectiveMessages, planCompactionMarks, sliceAfterNativeCompaction } from './compaction-view';
 import { applyToolOutputsCleared } from './tool-output-clearing';
 import { memoryAnchorsFromMessages } from './memory-chronology';
 import {
@@ -5256,6 +5256,7 @@ export class APIServer {
         acpSessionManager.onContextUsage = (threadId, totalTokens, contextWindow) => {
             const usagePercent = Math.round((totalTokens / contextWindow) * 1000) / 10;
             this.broadcastThreadSync('context_usage_update', { threadId, totalTokens, contextWindow, usagePercent });
+            this.persistLiveAcpContextTokens(threadId, totalTokens);
         };
         acpSessionManager.setToolExecutionResultCallback((result: ACPToolExecutionResult) => {
             this.handleACPToolExecutionResult(result);
@@ -5277,6 +5278,37 @@ export class APIServer {
                 });
             }
         });
+    }
+
+    /**
+     * Persist the latest measured ACP context size (`usage_update.used`) onto the
+     * active streaming assistant row's metadata without loading the potentially
+     * multi-MB `message` JSON blob. If the server crashes or restarts mid-turn,
+     * GET /context-usage still recovers the agent's real post-compaction usage.
+     */
+    private persistLiveAcpContextTokens(threadId: string, contextTokens: number): void {
+        if (!threadId || !Number.isFinite(contextTokens) || contextTokens <= 0) return;
+        try {
+            const sqlite = databaseService.getSqlite();
+            if (!sqlite) return;
+            const row = sqlite
+                .prepare(
+                    `SELECT id, CASE WHEN json_valid(message) THEN json_extract(message, '$.role') END AS role, metadata
+                     FROM chat_messages
+                     WHERE thread_id = ? AND parent_tool_call_id IS NULL
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1`
+                )
+                .get(threadId) as { id: string; role: string | null; metadata: string | null } | undefined;
+            if (!row || row.role !== 'assistant') return;
+            const meta = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : {};
+            if (!meta || typeof meta !== 'object' || meta.isCompactionIndicator || meta.isCompacted) return;
+            const existingUsage = meta.usage && typeof meta.usage === 'object' ? (meta.usage as Record<string, unknown>) : {};
+            if (existingUsage.contextTokens === contextTokens) return;
+            const nextMeta = { ...meta, usage: { ...existingUsage, contextTokens } };
+            sqlite.prepare('UPDATE chat_messages SET metadata = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(nextMeta), new Date().toISOString(), row.id);
+        } catch {
+            // Best-effort persistence must never interrupt ACP update handling.
+        }
     }
 
     /**
@@ -17956,8 +17988,9 @@ Write it in the same language as the user's message (or the agent's reply if the
             if (compactionResult.compactedMessageCount > 0) {
                 for (let i = dbMessages.length - 1; i >= 0; i--) {
                     const usage = dbMessages[i].metadata?.usage;
-                    if (dbMessages[i].message.role === 'assistant' && usage?.inputTokens) {
-                        compactionResult.originalTokenCount = usage.inputTokens + (usage.outputTokens ?? 0);
+                    const hasContextTokens = typeof usage?.contextTokens === 'number' && usage.contextTokens > 0;
+                    if (dbMessages[i].message.role === 'assistant' && (hasContextTokens || usage?.inputTokens)) {
+                        compactionResult.originalTokenCount = hasContextTokens ? usage!.contextTokens! : usage!.inputTokens! + (usage!.outputTokens ?? 0);
                         break;
                     }
                 }
@@ -18983,20 +19016,20 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (msg.metadata?.isCompacted) continue;
                 if (msg.metadata?.isCompactionIndicator) continue;
                 const usage = msg.metadata?.usage;
-                // A finished turn that reported no input tokens (an ACP agent
-                // records only timings) ends the search: its context is the
-                // newest, and an older turn's count would stay frozen under
-                // every later one. The estimate follows. (Discord: Ling_Ruilin)
-                if (msg.message.role === 'assistant' && usage && !usage.inputTokens) break;
-                if (msg.message.role === 'assistant' && usage?.inputTokens) {
+                const hasContextTokens = typeof usage?.contextTokens === 'number' && usage.contextTokens > 0;
+                // A finished turn that reported neither contextTokens nor input tokens
+                // (an ACP agent records only timings) ends the search: its context is
+                // the newest, and an older turn's count would stay frozen under every
+                // later one. The estimate follows. (Discord: Ling_Ruilin)
+                if (msg.message.role === 'assistant' && usage && !hasContextTokens && !usage.inputTokens) break;
+                if (msg.message.role === 'assistant' && (hasContextTokens || usage?.inputTokens)) {
                     // Only use this usage if it comes after the last compaction
                     // (meaning it was generated with the post-compact context)
                     if (lastCompactionIndex === -1 || i > lastCompactionIndex || msg.id === liveTurnMessageId) {
                         usageMessageId = msg.id;
-                        totalTokens =
-                            typeof usage.contextTokens === 'number' && usage.contextTokens > 0
-                                ? usage.contextTokens
-                                : computeTotalContextTokens(usage.inputTokens, usage.outputTokens ?? 0, usage.cachedInputTokens ?? 0);
+                        totalTokens = hasContextTokens
+                            ? usage!.contextTokens!
+                            : computeTotalContextTokens(usage!.inputTokens!, usage!.outputTokens ?? 0, usage!.cachedInputTokens ?? 0);
                     }
                     break;
                 }
@@ -19024,9 +19057,15 @@ Write it in the same language as the user's message (or the agent's reply if the
             // available. The rows are only part of the wire: add the system prompt
             // and tool definitions measured at this thread's last generation.
             if (totalTokens === undefined) {
+                // For an ACP session whose agent compacted natively mid-turn
+                // (e.g. Codex ACP `Compact conversation`), exclude pre-compaction
+                // messages and parts so an interrupted session without stored usage
+                // does not sum all compacted history into 500%+ readings.
+                const isAcp = databaseService.getProviderByIdFromDatabaseOnly(parsed.providerId)?.type === 'acp';
+                const messagesForEstimate = isAcp ? sliceAfterNativeCompaction(effectiveMessages) : effectiveMessages;
                 // Scaled by this thread's measured wire/estimate ratio, or a fresh
                 // summary reads 45% and the next real request lands at 90%.
-                totalTokens = Math.round((estimateTotalContextTokens('', effectiveMessages) + this.fixedOverheadFor(threadId)) * this.wireRatioFor(threadId));
+                totalTokens = Math.round((estimateTotalContextTokens('', messagesForEstimate) + this.fixedOverheadFor(threadId)) * this.wireRatioFor(threadId));
             }
 
             const usagePercent = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
@@ -21708,6 +21747,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                         const capabilities = await resolveModelCapabilities(providerId, modelId, { forApiResponse: false, threadId });
                         const contextWindow = effectiveContextWindow(contextLimitKey(providerId, modelId), capabilities.contextWindow);
                         const acpLive = acpSessionManager.getLiveContextUsage(threadId, providerId, modelId);
+                        const isAcp = databaseService.getProviderByIdFromDatabaseOnly(providerId)?.type === 'acp';
                         return res.json({
                             contextWindow,
                             compactWindow: this.acpCompactWindowFor(providerId, modelId, contextWindow, threadId),
@@ -21716,6 +21756,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                             wireRatio: this.wireRatioFor(threadId),
                             hostZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
                             outputReserve: gaugeOutputReserve(capabilities.maxOutputTokens),
+                            isAcp,
                             ...(acpLive ? { acpContextUsed: acpLive.used, acpContextInflight: acpLive.inflight } : {}),
                         });
                     }
@@ -26231,10 +26272,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                     }
                     return { ...part, state: 'output-error' as const, errorText: partErrorText };
                 }
-                // Also fix reasoning parts stuck in 'streaming' state
-                if (part.type === 'reasoning' && (part as any).state === 'streaming') {
+                // Also fix reasoning and text parts stuck in 'streaming' state
+                if ((part.type === 'reasoning' || part.type === 'text') && (part as any).state === 'streaming') {
                     updated = true;
-                    console.log(`[fixMessageStuckToolStates] Fixing stuck reasoning from streaming to done`);
+                    console.log(`[fixMessageStuckToolStates] Fixing stuck ${part.type} from streaming to done`);
                     return { ...part, state: 'done' as const };
                 }
                 return part;
@@ -26260,7 +26301,7 @@ Write it in the same language as the user's message (or the agent's reply if the
 
     /**
      * On startup, find any tool parts stuck in 'input-available' or 'input-streaming' state
-     * or reasoning parts stuck in 'streaming' state
+     * or reasoning/text parts stuck in 'streaming' state
      * (from previous crashes/restarts) and mark them as errored/done so the UI stops spinning.
      */
     private cleanupStaleToolStates(): void {
@@ -26269,18 +26310,23 @@ Write it in the same language as the user's message (or the agent's reply if the
             const sqlite = databaseService.getSqlite();
             if (!sqlite) return;
 
-            // Find messages with stuck tool or reasoning states (only recent — within last 30 minutes)
-            const cutoffTime = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+            // Find messages with stuck tool, reasoning, or text streaming states.
+            // Use COALESCE(updated_at, created_at) so long-running turns created
+            // hours before a crash (still written seconds before exit) are caught,
+            // plus any thread still marked generating within the recovery window.
+            const cutoffTime = new Date(Date.now() - INTERRUPTED_TOOL_WINDOW_MS).toISOString();
+            const stuckCutoffTime = new Date(Date.now() - STUCK_GENERATION_WINDOW_MS).toISOString();
             const rows = sqlite
                 .prepare(
                     `SELECT id, message FROM chat_messages
                      WHERE (message LIKE '%"state":"input-available"%'
                         OR message LIKE '%"state":"input-streaming"%'
-                        OR (message LIKE '%"type":"reasoning"%' AND message LIKE '%"state":"streaming"%'))
-                        AND created_at > ?
-                     ORDER BY created_at DESC LIMIT 100`
+                        OR ((message LIKE '%"type":"reasoning"%' OR message LIKE '%"type":"text"%') AND message LIKE '%"state":"streaming"%'))
+                        AND (COALESCE(updated_at, created_at) > ?
+                             OR thread_id IN (SELECT id FROM chat_threads WHERE prompt_app_id IS NULL AND is_generating = 1 AND updated_at > ?))
+                     ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 100`
                 )
-                .all(cutoffTime) as Array<{ id: string; message: string }>;
+                .all(cutoffTime, stuckCutoffTime) as Array<{ id: string; message: string }>;
 
             let fixed = 0;
             for (const row of rows) {
@@ -26296,7 +26342,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                         updated = true;
                         return { ...part, state: 'output-error', errorText: 'Interrupted (app restarted)' };
                     }
-                    if (part.type === 'reasoning' && part.state === 'streaming') {
+                    if ((part.type === 'reasoning' || part.type === 'text') && part.state === 'streaming') {
                         updated = true;
                         return { ...part, state: 'done' };
                     }
@@ -31464,6 +31510,7 @@ ${memoryList}`;
         const acpContextTokens = provider?.type === 'acp' ? acpSessionManager.getTurnContextUsed(threadId, providerId) : undefined;
         if (
             hasUsageNumbers ||
+            (acpContextTokens != null && acpContextTokens > 0) ||
             typeof timeToFirstTokenMs === 'number' ||
             typeof streamingDurationMs === 'number' ||
             typeof tokensPerSecond === 'number' ||

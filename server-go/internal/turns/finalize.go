@@ -696,7 +696,7 @@ func (t *turn) postGenMetadata(o *nodebridge.TurnOutcome, resp *nodebridge.TurnF
 	}
 
 	post := jsonx.NewObject()
-	hasNumbers := in != nil || out != nil || total != nil || reasoning != nil || cached != nil || cacheWrite != nil
+	hasNumbers := in != nil || out != nil || total != nil || reasoning != nil || cached != nil || cacheWrite != nil || o.ACPContextTokens > 0
 	if hasNumbers || ttft != nil || streaming != nil || tps != nil || peakTps != nil {
 		roundMs := func(p *float64) any {
 			if p == nil {

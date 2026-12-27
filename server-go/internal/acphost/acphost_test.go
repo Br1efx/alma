@@ -787,3 +787,63 @@ func TestLiveContextUsageUpdatesAcrossCompactionOnlyForActiveSession(t *testing.
 		t.Fatalf("compact-window events:\ngot:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want2, "\n"))
 	}
 }
+
+func TestPersistLiveContextUsageAcrossCompactions(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), store.DBFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TABLE chat_messages (
+		id TEXT PRIMARY KEY,
+		thread_id TEXT NOT NULL,
+		message TEXT NOT NULL,
+		metadata TEXT,
+		parent_tool_call_id TEXT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO chat_messages VALUES
+		('t--u1','t','{"id":"u1","role":"user","parts":[{"type":"text","text":"hi"}]}','{}',NULL,'2026-12-27T10:00:00.000Z','2026-12-27T10:00:00.000Z'),
+		('t--a1','t','{"id":"a1","role":"assistant","parts":[{"type":"text","text":"working","state":"streaming"}]}','{"model":"codex-acp:gpt-6.3-astra"}',NULL,'2026-12-27T10:00:01.000Z','2026-12-27T10:00:01.000Z'),
+		('t--sub1','t','{"id":"sub1","role":"assistant","parts":[{"type":"text","text":"child"}]}','{}','tc1','2026-12-27T10:00:05.000Z','2026-12-27T10:00:05.000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := newHost(t, &fakeAgent{}, db)
+	h.d.Threads = &liveUsageHub{}
+
+	// Mid-turn usage_update before compaction, then drop after compaction, then later growth.
+	h.onContextUsage("t", 244368, 258400)
+	h.onContextUsage("t", 86023, 258400)
+	h.onContextUsage("t", 180911, 258400)
+
+	var a1Meta, subMeta string
+	if err := db.QueryRow(`SELECT metadata FROM chat_messages WHERE id = 't--a1'`).Scan(&a1Meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT metadata FROM chat_messages WHERE id = 't--sub1'`).Scan(&subMeta); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(a1Meta, `"contextTokens":180911`) || !strings.Contains(a1Meta, `"model":"codex-acp:gpt-6.3-astra"`) {
+		t.Fatalf("main assistant metadata did not persist contextTokens while preserving existing fields: %s", a1Meta)
+	}
+	if strings.Contains(subMeta, `"contextTokens"`) {
+		t.Fatalf("subagent row must not receive main-thread contextTokens: %s", subMeta)
+	}
+
+	// If the newest non-subagent row is a user message (next turn not yet created),
+	// persistContextUsage must not overwrite the previous assistant row.
+	if _, err := db.Exec(`INSERT INTO chat_messages VALUES
+		('t--u2','t','{"id":"u2","role":"user","parts":[{"type":"text","text":"next"}]}','{}',NULL,'2026-12-27T10:01:00.000Z','2026-12-27T10:01:00.000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	h.onContextUsage("t", 50000, 258400)
+	if err := db.QueryRow(`SELECT metadata FROM chat_messages WHERE id = 't--a1'`).Scan(&a1Meta); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(a1Meta, `"contextTokens":180911`) {
+		t.Fatalf("previous assistant row overwritten while latest row is user: %s", a1Meta)
+	}
+}

@@ -206,12 +206,14 @@ func backfillReferenceLinks(ctx context.Context, db *sql.DB, now time.Time) erro
 // Node's loop throws.
 func cleanupStaleToolStates(ctx context.Context, db *sql.DB, now time.Time, opts Options) error {
 	cutoff := jsISO(now.Add(-30 * time.Minute))
+	stuckCutoff := jsISO(now.Add(-2 * time.Hour))
 	rows, err := db.QueryContext(ctx, `SELECT id, message, thread_id FROM chat_messages
                      WHERE (message LIKE '%"state":"input-available"%'
                         OR message LIKE '%"state":"input-streaming"%'
-                        OR (message LIKE '%"type":"reasoning"%' AND message LIKE '%"state":"streaming"%'))
-                        AND created_at > ?
-                     ORDER BY created_at DESC LIMIT 100`, cutoff)
+                        OR ((message LIKE '%"type":"reasoning"%' OR message LIKE '%"type":"text"%') AND message LIKE '%"state":"streaming"%'))
+                        AND (COALESCE(updated_at, created_at) > ?
+                             OR thread_id IN (SELECT id FROM chat_threads WHERE prompt_app_id IS NULL AND is_generating = 1 AND updated_at > ?))
+                     ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 100`, cutoff, stuckCutoff)
 	if err != nil {
 		return err
 	}
@@ -299,7 +301,7 @@ func fixStaleParts(raw string) (*jsonx.Object, bool, error) {
 			updated = true
 			continue
 		}
-		if typ == "reasoning" && state == "streaming" {
+		if (typ == "reasoning" || typ == "text") && state == "streaming" {
 			p := part.Clone()
 			p.Set("state", "done")
 			out[i] = p

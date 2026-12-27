@@ -136,3 +136,88 @@ func TestKillSwitch(t *testing.T) {
 		t.Fatal("default: not InGo")
 	}
 }
+
+// TestCleanupLongRunningMessageAndStreamingText reproduces issue #652:
+// an assistant message created hours before a crash (updated seconds before)
+// had both unfinished tool calls (input-available) and a trailing text part
+// stuck in state="streaming". Startup recovery must finalize both while
+// leaving truly old idle messages untouched.
+func TestCleanupLongRunningMessageAndStreamingText(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), store.DBFile)
+	if _, err := schema.Migrate(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	now := time.Now().UTC()
+	ts := func(d time.Duration) string { return jsISO(now.Add(-d)) }
+	if _, err := db.Exec(`INSERT OR IGNORE INTO migrations (name, executed_at) VALUES ('reference_links_backfill_v1', ?)`, ts(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Long-running turn: created 2h41m ago, last updated 7s before crash.
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, title, model, is_generating, created_at, updated_at) VALUES ('t-long', 'Long ACP', 'codex-acp:gpt-6.3-astra', 1, ?, ?)`, ts(161*time.Minute), ts(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	longBody := `{"id":"a-long","role":"assistant","parts":[` +
+		`{"type":"step-start"},` +
+		`{"type":"tool-Compact conversation","toolCallId":"c0","state":"output-available","output":"ok"},` +
+		`{"type":"tool-Bash","toolCallId":"c1","state":"input-available","input":{"cmd":"cargo test"}},` +
+		`{"type":"dynamic-tool","toolName":"Bash","toolCallId":"c2","state":"input-available","input":{"cmd":"python3"}},` +
+		`{"type":"text","text":"earlier","state":"done"},` +
+		`{"type":"text","text":"partial tail","state":"streaming"}` +
+		`]}`
+	if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, metadata, created_at, updated_at) VALUES ('t-long--a-long', 't-long', ?, ?, '{}', ?, ?)`, longBody, ts(161*time.Minute), ts(161*time.Minute), ts(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Generating thread whose message updated_at was not bumped past creation (45m ago, within 2h stuck window).
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, title, model, is_generating, created_at, updated_at) VALUES ('t-stuck', 'Stuck stream', 'p:m', 1, ?, ?)`, ts(45*time.Minute), ts(45*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	stuckBody := `{"id":"a-stuck","role":"assistant","parts":[{"type":"text","text":"still going","state":"streaming"}]}`
+	if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, metadata, created_at, updated_at) VALUES ('t-stuck--a-stuck', 't-stuck', ?, ?, '{}', ?, ?)`, stuckBody, ts(45*time.Minute), ts(45*time.Minute), ts(45*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Truly old idle thread (2h old, not generating): must stay untouched.
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, title, model, is_generating, created_at, updated_at) VALUES ('t-old-idle', 'Old idle', 'p:m', 0, ?, ?)`, ts(2*time.Hour), ts(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	oldBody := `{"id":"a-old","role":"assistant","parts":[{"type":"text","text":"ancient","state":"streaming"}]}`
+	if _, err := db.Exec(`INSERT INTO chat_messages (id, thread_id, message, timestamp, metadata, created_at, updated_at) VALUES ('t-old-idle--a-old', 't-old-idle', ?, ?, '{}', ?, ?)`, oldBody, ts(2*time.Hour), ts(2*time.Hour), ts(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Run(ctx, db, now)
+	if len(res.Left) > 0 {
+		t.Fatalf("left: %v (why: %s)", res.Left, res.Why)
+	}
+	readMsg := func(id string) string {
+		var s string
+		if err := db.QueryRow(`SELECT message FROM chat_messages WHERE id = ?`, id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	gotLong := readMsg("t-long--a-long")
+	if strings.Contains(gotLong, `"input-available"`) || strings.Contains(gotLong, `"streaming"`) {
+		t.Fatalf("long ACP message still has stuck parts: %s", gotLong)
+	}
+	if strings.Count(gotLong, `"Interrupted (app restarted)"`) != 2 {
+		t.Fatalf("expected 2 interrupted tools in long ACP message: %s", gotLong)
+	}
+	if !strings.Contains(gotLong, `"text":"partial tail","state":"done"`) {
+		t.Fatalf("trailing text part was not settled to done: %s", gotLong)
+	}
+	gotStuck := readMsg("t-stuck--a-stuck")
+	if !strings.Contains(gotStuck, `"state":"done"`) || strings.Contains(gotStuck, `"streaming"`) {
+		t.Fatalf("stuck generating thread's streaming text was not settled: %s", gotStuck)
+	}
+	gotOld := readMsg("t-old-idle--a-old")
+	if !strings.Contains(gotOld, `"state":"streaming"`) {
+		t.Fatalf("old idle message should remain untouched: %s", gotOld)
+	}
+}

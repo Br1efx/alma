@@ -243,26 +243,28 @@ func DecideTurnStartCompaction(in *jsonx.Object) (*CompactDecision, error) {
 		}
 		if msg.role == "assistant" {
 			generatedOnCurrentContext := lastCompactionIndex == -1 || i > lastCompactionIndex || isLiveTurn(msg.id)
-			if usage, ok := jsonx.AsObject(msg.meta.Val("usage")); ok && jsonx.Truthy(usage.Val("inputTokens")) && generatedOnCurrentContext {
-				in, ok := usage.Val("inputTokens").(float64)
-				if !ok {
-					return nil, errDecideFallback
+			if usage, ok := jsonx.AsObject(msg.meta.Val("usage")); ok && generatedOnCurrentContext {
+				if held, ok := usage.Val("contextTokens").(float64); ok && held > 0 {
+					// An agent says how full its context is; its output count is
+					// the whole turn's and is not in it.
+					usageIn, usageOut, usageCache, haveUsage = held, 0, 0, true
+					usageUIID = msg.uiID
+				} else if jsonx.Truthy(usage.Val("inputTokens")) {
+					in, ok := usage.Val("inputTokens").(float64)
+					if !ok {
+						return nil, errDecideFallback
+					}
+					out, err := nullishNum(usage.Val("outputTokens"))
+					if err != nil {
+						return nil, err
+					}
+					cache, err := nullishNum(usage.Val("cachedInputTokens"))
+					if err != nil {
+						return nil, err
+					}
+					usageIn, usageOut, usageCache, haveUsage = in, out, cache, true
+					usageUIID = msg.uiID
 				}
-				out, err := nullishNum(usage.Val("outputTokens"))
-				if err != nil {
-					return nil, err
-				}
-				cache, err := nullishNum(usage.Val("cachedInputTokens"))
-				if err != nil {
-					return nil, err
-				}
-				// An agent says how full its context is; its output count is
-				// the whole turn's and is not in it.
-				if held, _ := usage.Val("contextTokens").(float64); held > 0 {
-					in, out, cache = held, 0, 0
-				}
-				usageIn, usageOut, usageCache, haveUsage = in, out, cache, true
-				usageUIID = msg.uiID
 			}
 			break
 		}

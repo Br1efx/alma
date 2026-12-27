@@ -503,3 +503,68 @@ func TestB49ACPContextUsageOverridesEstimateAndCumulativeOutput(t *testing.T) {
 		t.Fatalf("inflight post-compact overrides stale stored: got %v (%v%%), want 65261 (25.3%%)", got, pct)
 	}
 }
+
+// TestB49ContextUsageAfterCrashWithCompactedACPTurn reproduces issue #652:
+// 1. Mid-turn persisted contextTokens (without inputTokens) is honored after restart.
+// 2. When stored usage is missing completely (legacy crashed row), ACP fallback
+//    estimation excludes everything up to the latest completed native
+//    "Compact conversation" marker instead of reporting 503%, while non-ACP
+//    models still count the full effective history they would send on the wire.
+func TestB49ContextUsageAfterCrashWithCompactedACPTurn(t *testing.T) {
+	db, reg, svc := setupB26(t)
+	gaugeObj := `{"contextWindow":258400,"fixedOverhead":10056,"wireRatio":1.97,"hostZone":"UTC","outputReserve":32000,"isAcp":true}`
+	node := &b29Node{resp: func(*jsonx.Object) *jsonx.Object {
+		v, err := jsonx.Parse([]byte(gaugeObj))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(*jsonx.Object)
+	}}
+	svc.Node = node.call
+	settled(t, db)
+
+	buildBody := func(preSize int) string {
+		pre := strings.Repeat("a", preSize)
+		post := strings.Repeat("b", 12_000)
+		return `{"id":"a","role":"assistant","parts":[` +
+			`{"type":"step-start"},` +
+			`{"type":"tool-Bash","toolCallId":"t1","state":"output-available","input":{"cmd":"cargo test"},"output":"` + pre + `"},` +
+			`{"type":"dynamic-tool","toolName":"Compact conversation","toolCallId":"cmp1","state":"output-available","output":"compacted"},` +
+			`{"type":"tool-Bash","toolCallId":"t2","state":"output-available","input":{"cmd":"cargo test"},"output":"` + pre + `"},` +
+			`{"type":"tool-Compact conversation","toolCallId":"cmp2","state":"output-available","output":"compacted"},` +
+			`{"type":"tool-Bash","toolCallId":"t3","state":"output-available","input":{"cmd":"cargo test"},"output":"` + post + `"},` +
+			`{"type":"dynamic-tool","toolName":"Compact conversation","toolCallId":"cmp-fail","state":"output-error","errorText":"failed"},` +
+			`{"type":"text","text":"after compaction","state":"done"}` +
+			`]}`
+	}
+	read := func(model string) (float64, float64) {
+		t.Helper()
+		o := routetest.Obj(t, reg, "GET", "/api/threads/t/context-usage?model="+model, "", 200)
+		return o.Val("totalTokens").(float64), o.Val("usagePercent").(float64)
+	}
+
+	// 1. Mid-turn persisted contextTokens alone (no inputTokens) recovers exact native usage after restart.
+	exec(t, db, `UPDATE chat_messages SET message = ?, metadata = '{"usage":{"contextTokens":180911}}' WHERE id = 'a'`, buildBody(500_000))
+	if got, pct := read("codex-acp:gpt-6.3-astra"); got != 180911 || pct != 70 {
+		t.Fatalf("persisted contextTokens without inputTokens: got %v (%v%%), want 180911 (70%%)", got, pct)
+	}
+
+	// 2. Fallback estimation with no stored usage: varying pre-compaction size 10x must not change ACP estimate.
+	exec(t, db, `UPDATE chat_messages SET message = ?, metadata = '{}' WHERE id = 'a'`, buildBody(50_000))
+	smallPreTok, smallPrePct := read("codex-acp:gpt-6.3-astra")
+	exec(t, db, `UPDATE chat_messages SET message = ?, metadata = '{}' WHERE id = 'a'`, buildBody(500_000))
+	hugePreTok, hugePrePct := read("codex-acp:gpt-6.3-astra")
+	if smallPreTok != hugePreTok || smallPrePct != hugePrePct {
+		t.Fatalf("ACP fallback estimate must ignore pre-compaction parts: small=%v (%v%%), huge=%v (%v%%)", smallPreTok, smallPrePct, hugePreTok, hugePrePct)
+	}
+	if hugePrePct >= 30 {
+		t.Fatalf("ACP fallback estimate after compaction too high: %v (%v%%)", hugePreTok, hugePrePct)
+	}
+
+	// 3. Non-ACP model on the same history still estimates the full effective wire payload.
+	gaugeObj = `{"contextWindow":258400,"fixedOverhead":10056,"wireRatio":1.97,"hostZone":"UTC","outputReserve":32000,"isAcp":false}`
+	nonAcpTok, nonAcpPct := read("openai:gpt-5")
+	if nonAcpTok <= hugePreTok*5 || nonAcpPct < 100 {
+		t.Fatalf("non-ACP fallback should still count full wire history: got %v (%v%%) vs ACP %v", nonAcpTok, nonAcpPct, hugePreTok)
+	}
+}

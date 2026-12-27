@@ -520,6 +520,60 @@ func (h *Host) onContextUsage(threadID string, totalTokens, contextWindow int) {
 		"contextWindow", contextWindow,
 		"usagePercent", usagePercent,
 	))
+	h.persistContextUsage(threadID, totalTokens)
+}
+
+// persistContextUsage saves the agent's latest measured context size onto the
+// active assistant row's metadata without loading its message JSON blob, so an
+// OOM or crash mid-turn still recovers the post-compaction count on restart.
+func (h *Host) persistContextUsage(threadID string, contextTokens int) {
+	if h == nil || h.d.DB == nil || threadID == "" || contextTokens <= 0 {
+		return
+	}
+	db := h.d.DB()
+	if db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var id string
+	var role, rawMeta sql.NullString
+	err := db.QueryRowContext(ctx,
+		`SELECT id, CASE WHEN json_valid(message) THEN json_extract(message, '$.role') END, metadata
+		 FROM chat_messages
+		 WHERE thread_id = ? AND parent_tool_call_id IS NULL
+		 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+		threadID,
+	).Scan(&id, &role, &rawMeta)
+	if err != nil || !role.Valid || role.String != "assistant" {
+		return
+	}
+	meta := jsonx.NewObject()
+	if rawMeta.Valid && rawMeta.String != "" {
+		v, err := jsonx.Parse([]byte(rawMeta.String))
+		if err != nil {
+			return
+		}
+		o, ok := jsonx.AsObject(v)
+		if !ok {
+			return
+		}
+		meta = o.Clone()
+	}
+	if jsonx.Truthy(meta.Val("isCompactionIndicator")) || jsonx.Truthy(meta.Val("isCompacted")) {
+		return
+	}
+	usage := jsonx.NewObject()
+	if existing, ok := jsonx.AsObject(meta.Val("usage")); ok {
+		if cur, ok := existing.Val("contextTokens").(float64); ok && cur == float64(contextTokens) {
+			return
+		}
+		usage = existing.Clone()
+	}
+	usage.Set("contextTokens", float64(contextTokens))
+	meta.Set("usage", usage)
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	_, _ = db.ExecContext(ctx, `UPDATE chat_messages SET metadata = ?, updated_at = ? WHERE id = ?`, jsonx.MarshalString(meta), now, id)
 }
 
 // onCompaction is the agent's own context compaction, shown as Alma's.

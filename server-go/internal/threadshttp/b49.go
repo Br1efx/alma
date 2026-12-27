@@ -592,6 +592,66 @@ func textTokens(s string) int {
 	return compaction.EstimateTokensFromText(s)
 }
 
+// isCompletedNativeCompactionPart mirrors compaction-view.ts
+// isCompletedNativeCompactionPart: a completed native agent compaction tool
+// part (e.g. Codex ACP's `Compact conversation` in `output-available` state).
+func isCompletedNativeCompactionPart(p any) bool {
+	o, ok := jsonx.AsObject(p)
+	if !ok {
+		return false
+	}
+	if state, _ := o.Val("state").(string); state != "output-available" {
+		return false
+	}
+	typ, ok := o.Val("type").(string)
+	if !ok {
+		return false
+	}
+	var name string
+	switch {
+	case typ == "dynamic-tool":
+		name, _ = o.Val("toolName").(string)
+	case strings.HasPrefix(typ, "tool-"):
+		if n, _ := o.Val("toolName").(string); n != "" {
+			name = n
+		} else {
+			name = typ[len("tool-"):]
+		}
+	default:
+		return false
+	}
+	return strings.EqualFold(jsonx.TrimJS(name), "compact conversation")
+}
+
+// sliceAfterNativeCompaction mirrors compaction-view.ts
+// sliceAfterNativeCompaction: drops messages and parts up to and including the
+// latest completed native agent compaction marker when estimating an ACP
+// session's fallback context usage.
+func sliceAfterNativeCompaction(messages []*effMsg) []*effMsg {
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.role != "assistant" || !m.hasParts {
+			continue
+		}
+		for j := len(m.parts) - 1; j >= 0; j-- {
+			if isCompletedNativeCompactionPart(m.parts[j]) {
+				tail := m.parts[j+1:]
+				after := messages[i+1:]
+				if len(tail) > 0 {
+					c := *m
+					c.parts = tail
+					out := make([]*effMsg, 0, 1+len(after))
+					out = append(out, &c)
+					out = append(out, after...)
+					return out
+				}
+				return after
+			}
+		}
+	}
+	return messages
+}
+
 // estimate is estimateTotalContextTokens("", messages).
 func estimate(messages []*effMsg) (int, error) {
 	total := 50
@@ -650,11 +710,30 @@ func storedUsage(rows []effRow, msgs []any) (float64, string, bool, error) {
 		if !ok || rows[i].role != "assistant" {
 			continue
 		}
+		id := msgs[i].(*jsonx.Object).Val("id")
+		idStr, _ := id.(string)
+		hasContextTokens := false
+		var ctxTok float64
+		if rawCtx, hasCtx := usage.Get("contextTokens"); hasCtx && rawCtx != nil {
+			v, ok := rawCtx.(float64)
+			if !ok {
+				return 0, "", false, deferWhy("context tokens not a number")
+			}
+			if v > 0 {
+				ctxTok, hasContextTokens = v, true
+			}
+		}
 		in := usage.Val("inputTokens")
-		if !jsonx.Truthy(in) {
-			// A finished turn without input tokens (an ACP agent records
-			// only timings) is the newest context: the estimate follows,
-			// not an older turn's frozen count (server.ts).
+		if !hasContextTokens && !jsonx.Truthy(in) {
+			// A finished turn without contextTokens or input tokens (an ACP
+			// agent records only timings) is the newest context: the estimate
+			// follows, not an older turn's frozen count (server.ts).
+			return 0, "", false, nil
+		}
+		if hasContextTokens {
+			if lastIndicator == -1 || i > lastIndicator || (liveTurn != nil && id == liveTurn) {
+				return ctxTok, idStr, true, nil
+			}
 			return 0, "", false, nil
 		}
 		inN, ok := in.(float64)
@@ -669,18 +748,7 @@ func storedUsage(rows []effRow, msgs []any) (float64, string, bool, error) {
 		if err != nil {
 			return 0, "", false, err
 		}
-		id := msgs[i].(*jsonx.Object).Val("id")
-		idStr, _ := id.(string)
 		if lastIndicator == -1 || i > lastIndicator || (liveTurn != nil && id == liveTurn) {
-			if rawCtx, hasCtx := usage.Get("contextTokens"); hasCtx && rawCtx != nil {
-				ctxTok, ok := rawCtx.(float64)
-				if !ok {
-					return 0, "", false, deferWhy("context tokens not a number")
-				}
-				if ctxTok > 0 {
-					return ctxTok, idStr, true, nil
-				}
-			}
 			if cached > 0 && cached > inN {
 				return inN + cached + out, idStr, true, nil
 			}
@@ -714,7 +782,11 @@ func latestUsageMessageID(rows []effRow) string {
 		if !ok || rows[i].role != "assistant" {
 			continue
 		}
-		if !jsonx.Truthy(usage.Val("inputTokens")) {
+		hasCtx := false
+		if ct, ok := usage.Val("contextTokens").(float64); ok && ct > 0 {
+			hasCtx = true
+		}
+		if !hasCtx && !jsonx.Truthy(usage.Val("inputTokens")) {
 			return ""
 		}
 		if lastIndicator == -1 || i > lastIndicator || (liveTurn != nil && rows[i].id == liveTurn) {
@@ -764,7 +836,11 @@ func LatestUsageMessageIDFromPresendRows(rows []any) string {
 		if !ok || role != "assistant" {
 			continue
 		}
-		if !jsonx.Truthy(usage.Val("inputTokens")) {
+		hasCtx := false
+		if ct, ok := usage.Val("contextTokens").(float64); ok && ct > 0 {
+			hasCtx = true
+		}
+		if !hasCtx && !jsonx.Truthy(usage.Val("inputTokens")) {
 			return ""
 		}
 		id, _ := o.Val("id").(string)
@@ -1008,9 +1084,22 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 			}
 		}
 	}
+	isAcp := false
+	if rawAcp, hasAcp := gauge.Get("isAcp"); hasAcp {
+		isAcp = jsonx.Truthy(rawAcp)
+	} else {
+		var ptype sql.NullString
+		if db.QueryRowContext(ctx, `SELECT type FROM providers WHERE id = ?`, providerID).Scan(&ptype) == nil && ptype.String == "acp" {
+			isAcp = true
+		}
+	}
+	estMessages := effective
+	if isAcp {
+		estMessages = sliceAfterNativeCompaction(effective)
+	}
 	// Node estimates only without usage, but the estimator's throws are
 	// read either way here: deferring more is safe, answering less is not.
-	est, err := estimate(effective)
+	est, err := estimate(estMessages)
 	if err != nil {
 		return err
 	}
