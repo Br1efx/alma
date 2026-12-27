@@ -67,16 +67,17 @@ const (
 
 // Board is one board as boards.json keeps it.
 type Board struct {
-	ID          string
-	Name        string
-	Workspace   string
-	Cwd         string
-	Agent       string
-	Model       string
-	Parallel    int
-	Pause       string
-	Follow      bool
-	ArchiveDone *bool
+	ID              string
+	Name            string
+	Workspace       string
+	Cwd             string
+	Agent           string
+	Model           string
+	ReasoningEffort string
+	Parallel        int
+	Pause           string
+	Follow          bool
+	ArchiveDone     *bool
 	// Worktrees: each card starts in a git worktree and branch of its own.
 	Worktrees *bool
 	// WorktreeBase is the optional base git ref for new card worktrees (e.g. origin/main).
@@ -469,7 +470,11 @@ func modelOf(in *jsonx.Object) (opt, error) {
 }
 
 func reasoningEffortOf(in *jsonx.Object) (opt, error) {
-	e, err := optional(in, "reasoningEffort")
+	field := "reasoningEffort"
+	if !in.Has(field) && in.Has("reasoning_effort") {
+		field = "reasoning_effort"
+	}
+	e, err := optional(in, field)
 	if err == nil && e.set {
 		e.v = strings.ToLower(e.v)
 		if len16(e.v) > modelMax || hasSpace(e.v) {
@@ -552,6 +557,18 @@ func CardModel(c *Card, b *Board) string {
 	return b.Model
 }
 
+// CardReasoningEffort is cardReasoningEffort: the card's reasoning effort,
+// else the board's.
+func CardReasoningEffort(c *Card, b *Board) string {
+	if c.ReasoningEffort != "" {
+		return c.ReasoningEffort
+	}
+	if b == nil {
+		return ""
+	}
+	return b.ReasoningEffort
+}
+
 // ── Text for the chats ──────────────────────────────────────────────
 
 // SizeText is "2.4 MB": a size as people read it.
@@ -622,7 +639,7 @@ func ColumnPlace(col string) string {
 // Run is where a card's chat runs, over the card's and the board's; a
 // set field (even "") wins.
 type Run struct {
-	Workspace, Cwd, Agent, Model *string
+	Workspace, Cwd, Agent, Model, ReasoningEffort *string
 	// Worktree: it runs in a git worktree of its own (Board.Worktrees).
 	Worktree bool
 }
@@ -654,8 +671,9 @@ func CardPrompt(c *Card, b *Board, cards []*Card, column string, run Run) string
 	cwd := pick(run.Cwd, at.cwd)
 	agent := pick(run.Agent, c.Agent, b.Agent)
 	model := pick(run.Model, CardModel(c, b))
+	effort := pick(run.ReasoningEffort, CardReasoningEffort(c, b))
 	var where []string
-	for _, w := range [][2]string{{"workspace ", workspace}, {"folder ", cwd}, {"agent ", agent}, {"model ", model}} {
+	for _, w := range [][2]string{{"workspace ", workspace}, {"folder ", cwd}, {"agent ", agent}, {"model ", model}, {"effort ", effort}} {
 		if w[1] != "" {
 			where = append(where, w[0]+w[1])
 		}

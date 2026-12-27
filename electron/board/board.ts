@@ -78,6 +78,8 @@ export interface Board {
     agent?: BoardAgent;
     /** The model its chats' agent starts on (`--model`); only for cards that keep the board's agent. */
     model?: string;
+    /** Optional reasoning effort level for its chats' agent, e.g. low, medium, high, xhigh, max. */
+    reasoningEffort?: string;
     /** How many cards auto-run keeps in `doing` (DEFAULT_PARALLEL for a new board); 0 = cards start only by hand. */
     parallel: number;
     /** Auto-run starts no card in these hours of the server's local day, e.g. "14:00-18:00, 20:00-02:00": a provider's peak, billed higher. */
@@ -368,11 +370,21 @@ function reasoningEffortOf(v: unknown): string | null | undefined {
     return low;
 }
 
+function reasoningEffortInput(input: Record<string, unknown>): string | null | undefined {
+    const v = 'reasoningEffort' in input ? input.reasoningEffort : input.reasoning_effort;
+    return reasoningEffortOf(v);
+}
+
 /** The model a card's new chat starts on: the card's, else the board's while the card runs the board's agent. */
 export function cardModel(card: Pick<Card, 'agent' | 'model'>, board?: Pick<Board, 'agent' | 'model'>): string | undefined {
     if (card.model) return card.model;
     if (card.agent && card.agent !== board?.agent) return undefined;
     return board?.model;
+}
+
+/** The reasoning effort a card's new chat starts on: the card's, else the board's. */
+export function cardReasoningEffort(card: Pick<Card, 'reasoningEffort'>, board?: Pick<Board, 'reasoningEffort'>): string | undefined {
+    return card.reasoningEffort || board?.reasoningEffort;
 }
 
 function flagOf(v: unknown, field: string): boolean | undefined {
@@ -450,11 +462,11 @@ const SIBLINGS_MAX = 15;
  * `cards` is the board's cards (this one included); `column` is where the card stands once its chat starts.
  */
 export function cardPrompt(
-    card: Pick<Card, 'id' | 'title' | 'body' | 'workspace' | 'workspaceFolder' | 'cwd' | 'agent' | 'model' | 'attachments'>,
-    board: Pick<Board, 'id' | 'name' | 'workspace' | 'workspaceFolder' | 'projectDir' | 'cwd' | 'agent' | 'model' | 'parallel'>,
+    card: Pick<Card, 'id' | 'title' | 'body' | 'workspace' | 'workspaceFolder' | 'cwd' | 'agent' | 'model' | 'reasoningEffort' | 'attachments'>,
+    board: Pick<Board, 'id' | 'name' | 'workspace' | 'workspaceFolder' | 'projectDir' | 'cwd' | 'agent' | 'model' | 'reasoningEffort' | 'parallel'>,
     cards: Pick<Card, 'id' | 'title' | 'column'>[],
     column: Column,
-    run: { workspace?: string; cwd?: string; agent?: string; model?: string; worktree?: boolean } = {}
+    run: { workspace?: string; cwd?: string; agent?: string; model?: string; reasoningEffort?: string; worktree?: boolean } = {}
 ): string {
     const q = (s: string) => `"${s.replace(/\s+/g, ' ').trim()}"`;
     const lines = [
@@ -467,7 +479,8 @@ export function cardPrompt(
     const cwd = run.cwd ?? at.cwd;
     const agent = run.agent ?? card.agent ?? board.agent;
     const model = run.model ?? cardModel(card, board);
-    const where = [workspace && `workspace ${workspace}`, cwd && `folder ${cwd}`, agent && `agent ${agent}`, model && `model ${model}`].filter(Boolean);
+    const effort = run.reasoningEffort ?? cardReasoningEffort(card, board);
+    const where = [workspace && `workspace ${workspace}`, cwd && `folder ${cwd}`, agent && `agent ${agent}`, model && `model ${model}`, effort && `effort ${effort}`].filter(Boolean);
     if (where.length) lines.push(`It runs in: ${where.join(', ')}.`);
     if (run.worktree)
         lines.push(
@@ -811,6 +824,7 @@ export class BoardService {
         setOptional(board, 'cwd', optional(input.cwd, 'cwd'));
         setOptional(board, 'agent', agentOf(input.agent));
         setOptional(board, 'model', modelOf(input.model));
+        setOptional(board, 'reasoningEffort', reasoningEffortInput(input));
         keepFolder(board, optional(input.workspaceFolder, 'workspaceFolder'), workspace, () => this.workspaces());
         if (input.parallel !== undefined) {
             const n = Number(input.parallel);
@@ -980,7 +994,7 @@ export class BoardService {
         keepFolder(card, optional(input.workspaceFolder, 'workspaceFolder'), placed, () => this.workspaces());
         setOptional(card, 'agent', agentOf(input.agent));
         setOptional(card, 'model', modelOf(input.model));
-        setOptional(card, 'reasoningEffort', reasoningEffortOf(input.reasoningEffort));
+        setOptional(card, 'reasoningEffort', reasoningEffortInput(input));
         this.log(card, { event: 'created', to: card.column });
         this.claim(card, this.staged(card, idList(input.attach, 'attach')));
         this.cards.push(card);
@@ -1034,7 +1048,7 @@ export class BoardService {
         keepFolder(card, optional(input.workspaceFolder, 'workspaceFolder'), placed, () => this.workspaces());
         setOptional(card, 'agent', agentOf(input.agent));
         setOptional(card, 'model', modelOf(input.model));
-        setOptional(card, 'reasoningEffort', reasoningEffortOf(input.reasoningEffort));
+        setOptional(card, 'reasoningEffort', reasoningEffortInput(input));
         // Edited or moved by the person: an old start error is theirs to retry.
         delete card.error;
         card.updatedAt = nowIso();
@@ -1198,6 +1212,7 @@ export class BoardService {
         if (before && (before.agent_status === 'working' || before.agent_status === 'blocked')) return done({ paneId: before.pane_id });
         if (!before && noPlace(boardPlace(board))) return done({ error: 'Say where it runs: set the board’s workspace or folder.' });
         const model = before ? undefined : board.model;
+        const reasoningEffort = before ? undefined : board.reasoningEffort;
         const to = before ? {} : targetOf(boardPlace(board), this.workspaces());
         if ('error' in to) return done({ error: to.error });
         try {
@@ -1205,6 +1220,7 @@ export class BoardService {
                 text: gatherPrompt(board, cards),
                 ...(before ? { pane: before.pane_id } : { workspace: to.workspace, cwd: to.cwd, ...(to.fresh ? { new_workspace: true } : {}), agent: board.agent, title: gatherTitle(board) }),
                 ...(model ? { args: ['--model', model] } : {}),
+                ...(reasoningEffort ? { reasoningEffort } : {}),
                 thread_id: from?.threadId,
             });
             if (!this.boards.includes(board)) return done({ paneId: result.pane_id });
@@ -1263,12 +1279,12 @@ export class BoardService {
             if ('error' in to) return fail(to.error);
             const task = taskText(card);
             const agent = card.agent ?? board?.agent;
-            // A chat that is already open (--pane) keeps the model it runs on.
+            // A chat that is already open (--pane) keeps the model and effort it runs on.
             const model = opts.pane ? undefined : cardModel(card, board);
-            const reasoningEffort = opts.pane ? undefined : card.reasoningEffort;
+            const reasoningEffort = opts.pane ? undefined : cardReasoningEffort(card, board);
             const worktree = !opts.pane && !!board?.worktrees;
             const prompt = board
-                ? cardPrompt(card, board, this.cardsOf(board.id), 'doing', opts.pane ? { model: '' } : { workspace: to.name ?? '', cwd: to.cwd ?? '', agent, model, worktree })
+                ? cardPrompt(card, board, this.cardsOf(board.id), 'doing', opts.pane ? { model: '', reasoningEffort: '' } : { workspace: to.name ?? '', cwd: to.cwd ?? '', agent, model, reasoningEffort, worktree })
                 : task;
             const result = await host.start(
                 {
@@ -2327,6 +2343,7 @@ export class BoardService {
         put(board, 'name', clip(String(e.name).trim(), TITLE_MAX) || board.name);
         put(board, 'agent', agentFrom(e.agent));
         put(board, 'model', str(e.model));
+        put(board, 'reasoningEffort', str(e.reasoningEffort)?.trim().toLowerCase());
         const pause = typeof e.pause === 'string' ? parsePause(e.pause) : null;
         put(board, 'pause', pause?.length ? pause.map(formatRange).join(', ') : undefined);
         put(board, 'archiveDone', typeof e.archiveDone === 'boolean' ? e.archiveDone : undefined);
@@ -2402,7 +2419,7 @@ export class BoardService {
                     startedAt: c.startedAt,
                     finishedAt: c.finishedAt,
                 }));
-            entries.push({ id: b.id, name: b.name, agent: b.agent, model: b.model, pause: b.pause, archiveDone: b.archiveDone, worktrees: b.worktrees, issues: b.issues, projectSync: b.projectSync, createdAt: b.createdAt, updatedAt: b.updatedAt, cards });
+            entries.push({ id: b.id, name: b.name, agent: b.agent, model: b.model, reasoningEffort: b.reasoningEffort, pause: b.pause, archiveDone: b.archiveDone, worktrees: b.worktrees, issues: b.issues, projectSync: b.projectSync, createdAt: b.createdAt, updatedAt: b.updatedAt, cards });
         }
         for (const [id, e] of this.projects.get(dir)?.foreign ?? []) if (!own.has(id)) entries.push(e);
         return entries.length ? renderProjectFile(entries) : '';

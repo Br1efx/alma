@@ -229,6 +229,58 @@ describe('BoardService', () => {
         }
     });
 
+    it('stores, inherits, persists and clears optional reasoningEffort on boards', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alma-board-level-effort-'));
+        const file = path.join(dir, 'boards.json');
+        const proj = path.join(dir, 'proj');
+        fs.mkdirSync(proj);
+        const s1 = new BoardService({ file, herdr: () => herdr.host, changed: () => {} });
+        try {
+            const b = s1.createBoard({ name: 'EffortBoard', cwd: proj, project: true, agent: 'claude', model: 'opus', reasoningEffort: '  High ', parallel: 0 });
+            expect(b.reasoningEffort).toBe('high');
+
+            // Persisted in boards.json and .alma/boards.json.
+            const s2 = new BoardService({ file, herdr: () => herdr.host, changed: () => {} });
+            expect(s2.get(b.id).board.reasoningEffort).toBe('high');
+            const projJson = JSON.parse(fs.readFileSync(path.join(proj, '.alma', 'boards.json'), 'utf8'));
+            expect(projJson.boards[0].reasoningEffort).toBe('high');
+
+            // Plain card inherits board effort; card effort overrides it; another agent still inherits board effort.
+            const plain = (await s1.addCard(b.id, { title: 'Inherit' })).card;
+            const own = (await s1.addCard(b.id, { title: 'Override', reasoning_effort: 'xhigh' })).card;
+            const other = (await s1.addCard(b.id, { title: 'OtherAgent', agent: 'codex' })).card;
+            await s1.runCard(plain.id, {});
+            await s1.runCard(own.id, {});
+            await s1.runCard(other.id, {});
+            expect(herdr.started[0]).toMatchObject({ agent: 'claude', args: ['--model', 'opus'], reasoningEffort: 'high' });
+            expect(herdr.started[0].text).toContain('agent claude, model opus, effort high');
+            expect(herdr.started[1]).toMatchObject({ agent: 'claude', args: ['--model', 'opus'], reasoningEffort: 'xhigh' });
+            expect(herdr.started[1].text).toContain('agent claude, model opus, effort xhigh');
+            expect(herdr.started[2]).toMatchObject({ agent: 'codex', reasoningEffort: 'high' });
+            expect(herdr.started[2].args).toBeUndefined();
+            expect(herdr.started[2].text).toContain('agent codex, effort high');
+
+            // Continuing an existing chat (--pane) omits board effort.
+            herdr.panes.push({ pane_id: 'w1:p9', agent: 'claude', agent_status: 'idle' });
+            await s1.runCard(plain.id, { pane: 'w1:p9' });
+            expect(herdr.started[3].reasoningEffort).toBeUndefined();
+            expect(herdr.started[3].text).not.toContain('effort high');
+
+            // Update, clear via "" / null, accept reasoning_effort alias, and validate.
+            expect(s1.updateBoard(b.id, { reasoning_effort: 'Max' }).reasoningEffort).toBe('max');
+            expect(s1.updateBoard(b.id, { reasoningEffort: '' }).reasoningEffort).toBeUndefined();
+            expect(s1.updateBoard(b.id, { reasoningEffort: 'low' }).reasoningEffort).toBe('low');
+            expect(s1.updateBoard(b.id, { reasoningEffort: null }).reasoningEffort).toBeUndefined();
+            expect(() => s1.updateBoard(b.id, { reasoningEffort: 'high --yolo' })).toThrow(/reasoningEffort/);
+            expect(() => s1.updateBoard(b.id, { reasoningEffort: 123 })).toThrow(/reasoningEffort/);
+
+            const projAfter = JSON.parse(fs.readFileSync(path.join(proj, '.alma', 'boards.json'), 'utf8'));
+            expect(projAfter.boards[0].reasoningEffort).toBeUndefined();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     it('maps reasoningEffort to agent-specific CLI flags and omits unsupported levels', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alma-effort-args-'));
         try {

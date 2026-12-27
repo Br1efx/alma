@@ -379,28 +379,51 @@ func TestProjectBoardsFromWorkspace(t *testing.T) {
 
 func TestProjectBoardsReasoningEffort(t *testing.T) {
 	p := newProjRig(t)
-	b := p.create("name", "Shared", "cwd", p.proj, "project", true, "parallel", 0)
+	b := p.create("name", "Shared", "cwd", p.proj, "project", true, "parallel", 0, "reasoningEffort", "high")
 	bid := str(b, "id")
 	c, _ := p.add(bid, "title", "Think", "reasoningEffort", "xhigh")
 	cid := str(c, "id")
 
-	cards := entryCards(entries(p.read())[0])
+	entry := entries(p.read())[0]
+	eq(t, str(entry, "reasoningEffort"), "high")
+	cards := entryCards(entry)
 	eq(t, str(cards[0], "reasoningEffort"), "xhigh")
 
 	p.herdr.spaces = []Workspace{{ID: "w7", Label: "app", Folder: p.proj}}
 	other := p.other(filepath.Join(p.root, "other.json"))
+	got, err := other.Get(bid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBoard, _ := jsonx.AsObject(got.Val("board"))
+	eq(t, str(otherBoard, "reasoningEffort"), "high")
 	otherCards := getCards(t, other, bid)
 	eq(t, str(otherCards[0], "reasoningEffort"), "xhigh")
 
 	// Clearing removes it from .alma/boards.json and propagates on sync.
+	if _, err := p.svc.UpdateBoard(bid, in("reasoningEffort", "")); err != nil {
+		t.Fatal(err)
+	}
 	p.update(cid, "reasoningEffort", "")
-	cards = entryCards(entries(p.read())[0])
+	entry = entries(p.read())[0]
+	if entry.Has("reasoningEffort") {
+		t.Fatalf("expected cleared board reasoningEffort in project file, got %v", entry.Val("reasoningEffort"))
+	}
+	cards = entryCards(entry)
 	if cards[0].Has("reasoningEffort") {
 		t.Fatalf("expected cleared reasoningEffort in project file, got %v", cards[0].Val("reasoningEffort"))
 	}
 	later := time.Now().Add(5 * time.Second)
 	if err := os.Chtimes(p.projFile(), later, later); err != nil {
 		t.Fatal(err)
+	}
+	got, err = other.Get(bid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBoard, _ = jsonx.AsObject(got.Val("board"))
+	if otherBoard.Has("reasoningEffort") {
+		t.Fatalf("expected cleared board reasoningEffort after project sync, got %v", otherBoard.Val("reasoningEffort"))
 	}
 	otherCards = getCards(t, other, bid)
 	if otherCards[0].Has("reasoningEffort") {

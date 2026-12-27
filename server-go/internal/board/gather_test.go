@@ -119,6 +119,27 @@ func TestGatherNowhere(t *testing.T) {
 	eq(t, again.Val("added"), any(0))
 }
 
+func TestGatherReasoningEffort(t *testing.T) {
+	r := newRig(t, Options{})
+	b := r.board("agent", "claude", "model", "opus", "reasoningEffort", "high")
+	r.herdr.push(&Pane{PaneID: "w2:p1", Agent: "claude", AgentStatus: "working"})
+	first, _ := r.gather(b)
+	sent := r.herdr.last()
+	eq(t, str(sent, "reasoningEffort"), "high")
+	eq(t, string(jsonx.Marshal(sent.Val("args"))), `["--model","opus"]`)
+
+	// Reusing the existing gather pane omits reasoningEffort.
+	gatherPane := str(first, "paneId")
+	r.herdr.status(gatherPane, "idle")
+	r.herdr.push(&Pane{PaneID: "w2:p2", Agent: "codex", AgentStatus: "idle"})
+	r.gather(b)
+	again := r.herdr.last()
+	eq(t, str(again, "pane"), gatherPane)
+	if again.Has("reasoningEffort") {
+		t.Fatalf("expected no reasoningEffort when reusing gather pane, got %v", again.Val("reasoningEffort"))
+	}
+}
+
 // board.test.ts: never archives a gathered chat: the board did not start it.
 func TestGatherNoArchive(t *testing.T) {
 	r := newRig(t, Options{})

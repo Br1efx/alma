@@ -44,10 +44,50 @@ async function fakeAlma(): Promise<{ url: string; paths: string[]; bodies: Recor
         if (p === `/api/boards/cards/${card.id}/item`) return res.end(JSON.stringify({ card: { ...card, item: { id: 'PVTI_1', status: 'Todo' } } }));
         if (p === `/api/boards/${board.id}/issues/sync`) return res.end(JSON.stringify({ board: synced }));
         if (p === `/api/boards/cards/${card.id}/issue`) return res.end(JSON.stringify({ card: linked }));
-        if (req.method === 'PATCH' && p === `/api/boards/${board.id}`) return res.end(JSON.stringify({ board: synced }));
+        if (req.method === 'POST' && p === '/api/boards') {
+            const b = bodies.at(-1) ?? {};
+            return res.end(
+                JSON.stringify({
+                    board: {
+                        ...board,
+                        name: typeof b.name === 'string' ? b.name : board.name,
+                        ...(typeof b.reasoningEffort === 'string' && b.reasoningEffort ? { reasoningEffort: b.reasoningEffort } : {}),
+                    },
+                })
+            );
+        }
+        if (req.method === 'POST' && p === `/api/boards/${board.id}/cards`) {
+            const b = bodies.at(-1) ?? {};
+            return res.end(
+                JSON.stringify({
+                    card: {
+                        ...card,
+                        title: typeof b.title === 'string' ? b.title : card.title,
+                        column: typeof b.column === 'string' ? b.column : card.column,
+                        ...(typeof b.reasoningEffort === 'string' && b.reasoningEffort ? { reasoningEffort: b.reasoningEffort } : {}),
+                    },
+                })
+            );
+        }
+        if (req.method === 'PATCH' && p === `/api/boards/cards/${card.id}`) {
+            const b = bodies.at(-1) ?? {};
+            return res.end(
+                JSON.stringify({
+                    card: {
+                        ...card,
+                        ...(typeof b.reasoningEffort === 'string' && b.reasoningEffort ? { reasoningEffort: b.reasoningEffort } : {}),
+                    },
+                })
+            );
+        }
+        if (req.method === 'PATCH' && p === `/api/boards/${board.id}`) {
+            const b = bodies.at(-1) ?? {};
+            const out = b.issues !== undefined ? synced : { ...board, ...(typeof b.reasoningEffort === 'string' && b.reasoningEffort ? { reasoningEffort: b.reasoningEffort } : {}) };
+            return res.end(JSON.stringify({ board: out }));
+        }
         if (p === '/api/boards') return res.end(JSON.stringify({ boards: [board] }));
         if (p === `/api/boards/${board.id}` || p === '/api/boards/Alma') return res.end(JSON.stringify({ board, cards: [card] }));
-        if (p === `/api/boards/cards/${card.id}`) return res.end(JSON.stringify({ card, board }));
+        if (p === `/api/boards/cards/${card.id}`) return res.end(JSON.stringify({ card: { ...card, reasoningEffort: 'high' }, board: { ...board, agent: 'codex', model: 'gpt-5.4' } }));
         if (p === '/api/boards/overview') return res.end(JSON.stringify({ boards: [board], activeCards: [], needsYouCards: [], runs: [], counts: { doing: 0, needsYou: 0, review: 0, activeRuns: 1 } }));
         if (p === `/api/boards/${board.id}/runs`) return res.end(JSON.stringify({ boardId: board.id, activeRuns: 1, totalAttempts: 3, totalKept: 1, runs: [{ runId: 'run_1', cardId: card.id, cardTitle: card.title, status: 'running', keptCount: 1, totalAttempts: 3, undoneCount: 2 }] }));
         if (p === `/api/boards/cards/${card.id}/run/check`) return res.end(JSON.stringify({ attempt: { id: 'att_0001', seq: 1, status: 'kept', reason: 'All tests passed' } }));
@@ -88,7 +128,10 @@ describe('alma board options', () => {
         const alma = await fakeAlma();
         expect(JSON.parse((await run(alma.url, '--json')).stdout)).toEqual({ boards: [board] });
         expect(JSON.parse((await run(alma.url, 'ls', '--json')).stdout)).toEqual({ boards: [board] });
-        expect(JSON.parse((await run(alma.url, 'card', card.id, '--json')).stdout)).toEqual({ card, board });
+        expect(JSON.parse((await run(alma.url, 'card', card.id, '--json')).stdout)).toEqual({
+            card: { ...card, reasoningEffort: 'high' },
+            board: { ...board, agent: 'codex', model: 'gpt-5.4' },
+        });
     });
 
     it('an unknown option is an error, not part of the board name', async () => {
@@ -193,5 +236,68 @@ describe('alma board autopilot commands', () => {
         expect(l.code).toBe(0);
         expect(l.stdout).toContain('Landed alma/c_fa1gcb-t1 via merge');
         expect(alma.bodies.at(-1)).toMatchObject({ strategy: 'merge', markDone: true });
+    });
+});
+
+describe('alma board --effort', () => {
+    it('forwards --effort and --reasoning-effort on new, set, add and edit', async () => {
+        const alma = await fakeAlma();
+
+        let r = await run(alma.url, 'new', 'Sprint', '--cwd', '/repo', '--effort', 'High');
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain('effort high');
+        expect(alma.bodies.at(-1)).toMatchObject({ name: 'Sprint', cwd: '/repo', reasoningEffort: 'high' });
+
+        r = await run(alma.url, 'new', 'Sprint 2', '--cwd', '/repo', '--reasoning-effort=XHIGH');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ name: 'Sprint 2', reasoningEffort: 'xhigh' });
+
+        r = await run(alma.url, 'set', board.id, '--effort', 'max');
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain('effort max');
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: 'max' });
+
+        r = await run(alma.url, 'set', board.id, '--effort', 'off');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: 'off' });
+
+        r = await run(alma.url, 'set', board.id, '--effort', 'default');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: '' });
+
+        r = await run(alma.url, 'set', board.id, '--effort=auto');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: '' });
+
+        r = await run(alma.url, 'add', board.id, 'Deep task', '--effort', 'high', '--run');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ title: 'Deep task', column: 'doing', reasoningEffort: 'high' });
+
+        r = await run(alma.url, 'edit', card.id, '--reasoning-effort', 'medium');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: 'medium' });
+
+        r = await run(alma.url, 'edit', card.id, '--effort', '');
+        expect(r.code).toBe(0);
+        expect(alma.bodies.at(-1)).toMatchObject({ reasoningEffort: '' });
+
+        r = await run(alma.url, 'card', card.id);
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain('Runs:  workspace alma, agent codex, model gpt-5.4, effort high');
+    });
+
+    it('rejects missing or malformed --effort values before calling the server', async () => {
+        const alma = await fakeAlma();
+        for (const args of [
+            ['add', board.id, 'Task', '--effort'],
+            ['add', board.id, 'Task', '--effort', '--run'],
+            ['set', board.id, '--effort', 'high --yolo'],
+            ['edit', card.id, '--reasoning-effort=-bad'],
+        ]) {
+            const r = await run(alma.url, ...args);
+            expect(r.code).not.toBe(0);
+            expect(r.stderr).toMatch(/--(reasoning-)?effort/);
+        }
+        expect(alma.paths).toEqual([]);
     });
 });

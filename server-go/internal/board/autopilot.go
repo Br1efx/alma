@@ -307,7 +307,7 @@ func (s *Service) startAutopilotCardLocked(c *Card, b *Board, to target, verifyO
 		WorktreeBase: wtBase,
 		DefaultAgent: agent,
 		DefaultModel: model,
-		Effort:       c.ReasoningEffort,
+		Effort:       CardReasoningEffort(c, b),
 		AccountID:    c.AccountID,
 		ComputerID:   c.ComputerID,
 		Verify:       *v,

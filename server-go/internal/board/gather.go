@@ -200,6 +200,9 @@ func (s *Service) Gather(idOrName string, from From) (*jsonx.Object, error) {
 		if b.Model != "" {
 			body.Set("args", []any{"--model", b.Model})
 		}
+		if b.ReasoningEffort != "" {
+			body.Set("reasoningEffort", b.ReasoningEffort)
+		}
 	}
 	if from.ThreadID != "" {
 		body.Set("thread_id", from.ThreadID)

@@ -50,15 +50,15 @@ All bodies are JSON. Errors: `{ "error": { "code", "message" } }` (HTTP 400/404,
 
 ```
 GET    /api/boards                      → { boards: Board[] }          (each with counts)
-POST   /api/boards                      { name, workspace?, workspaceFolder?, cwd?, agent?, parallel?, follow?, project?, issues?, projectSync? } → { board }
+POST   /api/boards                      { name, workspace?, workspaceFolder?, cwd?, agent?, model?, reasoningEffort?, parallel?, follow?, project?, issues?, projectSync? } → { board }
 GET    /api/boards/:boardId             → { board: Board, cards: Card[] }   (cards in column, then order; :boardId = id or name)
 GET    /api/boards/cards/:cardId        → { card, board }               (card with its history)
 GET    /api/boards/by-pane/:paneId      → { card, board }               (the card herdr pane :paneId works on; both null when none)
-PATCH  /api/boards/:boardId             { name?, workspace?, workspaceFolder?, cwd?, agent?, parallel?, follow?, project?, issues?, projectSync? } → { board }
+PATCH  /api/boards/:boardId             { name?, workspace?, workspaceFolder?, cwd?, agent?, model?, reasoningEffort?, parallel?, follow?, project?, issues?, projectSync? } → { board }
 DELETE /api/boards/:boardId             → { ok: true }                 (its cards too; chats are left alone)
 
-POST   /api/boards/:boardId/cards       { title, body?, column?, workspace?, workspaceFolder?, cwd?, agent?, attach?: [id] } → { card, error? }
-PATCH  /api/boards/cards/:cardId        { title?, body?, column?, index?, workspace?, workspaceFolder?, cwd?, agent?, attach?: [id], detach?: [id] } → { card, error? }
+POST   /api/boards/:boardId/cards       { title, body?, column?, workspace?, workspaceFolder?, cwd?, agent?, model?, reasoningEffort?, attach?: [id] } → { card, error? }
+PATCH  /api/boards/cards/:cardId        { title?, body?, column?, index?, workspace?, workspaceFolder?, cwd?, agent?, model?, reasoningEffort?, attach?: [id], detach?: [id] } → { card, error? }
 DELETE /api/boards/cards/:cardId        → { ok: true }
 POST   /api/boards/cards/:cardId/run    { pane? } → { card, error? }   start now (a new chat, or continue free chat `pane`)
 POST   /api/boards/cards/:cardId/send   { text } → { card, error? }    send its chat a follow-up ("not yet: …"); card → doing
@@ -103,7 +103,9 @@ the column changes, unchanged otherwise. A PATCH that moves a card into
   of that name. When the workspace is closed, its chats open a new one in this
   folder; they never go to another workspace that only has its name. With two
   open ones of the name and no folder known, the card's `error` says to pick.
-- `agent`: `claude` | `codex` | `pi`, absent = the user's coding agent setting.
+- `agent`: `claude` | `codex` | `pi` | `agy`, absent = the user's coding agent setting.
+- `model`: optional `--model` name its cards' chats start on (only for cards that keep the board's agent).
+- `reasoningEffort`: optional thinking effort level (`low`, `medium`, `high`, `xhigh`, `max`, …) its cards' chats start on unless the card sets its own.
 - `follow`: the personal agent follows every chat the board starts (it is told
   each time one stops, answers it or moves the card on).
 - `projectDir`: the project folder whose `.alma/boards.json` keeps the board
@@ -195,8 +197,8 @@ A board can be kept in its project, to share it through git: `project: true`
   It must be a folder on this computer and not the home folder or `/`; else
   the request is a 400. A board with neither has no switch.
 - **The file holds what a team shares**: per board `id`, `name`, `agent`,
-  `model`, `pause`, `archiveDone`, `createdAt`, `updatedAt` and `cards`; per
-  card `id`, `title`, `body`, `column`, `order`, `agent`, `model`,
+  `model`, `reasoningEffort`, `pause`, `archiveDone`, `createdAt`, `updatedAt` and `cards`; per
+  card `id`, `title`, `body`, `column`, `order`, `agent`, `model`, `reasoningEffort`,
   `createdAt`, `updatedAt`, `startedAt`, `finishedAt`. Keys are sorted,
   boards and cards are sorted by id (byte order), indents are two spaces and
   it ends in a newline, so the same board is the same bytes on every computer
@@ -400,18 +402,18 @@ Phones already talk to one computer at a time: they show that computer's.
 
 ```
 alma board                                   boards, with counts
-alma board new "<name>" [--workspace W | --cwd DIR] [--agent A] [--parallel N (default 5)] [--follow] [--project] [--issues] [--issue-label L]
+alma board new "<name>" [--workspace W | --cwd DIR] [--agent A] [--model M] [--effort E] [--parallel N (default 5)] [--follow] [--project] [--issues] [--issue-label L]
 alma board show <board>                      its cards by column (board = id or name)
 alma board card [<card>]                     one card in full: board, column, chat, history, other open cards
                                              (no id, inside a herdr chat: the card that chat works on)
-alma board add <board> "<title>" [--body "…"] [--attach FILE]… [--run]   (--attach uploads the file to the card)
+alma board add <board> "<title>" [--body "…"] [--agent A] [--model M] [--effort E] [--attach FILE]… [--run]   (--attach uploads the file to the card)
 alma board move <card> <todo|doing|review|done> [--index N]
 alma board run <card> [--pane P]             start it now
 alma board send <card> "<follow-up>"         send its chat more work; back to doing
-alma board edit <card> [--title T] [--body B] [--workspace W] [--cwd DIR] [--agent A] [--attach FILE]… [--detach ID]…
+alma board edit <card> [--title T] [--body B] [--workspace W] [--cwd DIR] [--agent A] [--model M] [--effort E] [--attach FILE]… [--detach ID]…
 alma board rm <card>
 alma board delete <board>
-alma board set <board> [--parallel N] [--follow on|off] [--project on|off] [--workspace W] [--cwd DIR] [--agent A] [--name N]
+alma board set <board> [--parallel N] [--follow on|off] [--project on|off] [--workspace W] [--cwd DIR] [--agent A] [--model M] [--effort E] [--name N]
                          [--issues on|off] [--issue-label L|off] [--close-issues on|off]
                          [--sync-project <ref>|off] [--project-field F|off] [--project-map todo=X,…|off]
 alma board sync <board>                      sync its issues and project now

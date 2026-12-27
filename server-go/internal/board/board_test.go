@@ -578,6 +578,102 @@ func TestG162ReasoningEffort(t *testing.T) {
 	wantErr(t, err, "reasoningEffort")
 }
 
+func TestG162BoardReasoningEffort(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "boards.json")
+	r := newRig(t, Options{File: file})
+	b := r.board("agent", "claude", "model", "opus", "reasoningEffort", "  High ")
+
+	// Returned by Get and persisted across boards.json reload.
+	got, err := r.svc.Get(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBoard, _ := jsonx.AsObject(got.Val("board"))
+	eq(t, str(gotBoard, "reasoningEffort"), "high")
+
+	reloaded := New(Options{File: file, Host: func() Host { return r.herdr }})
+	got2, err := reloaded.Get(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBoard2, _ := jsonx.AsObject(got2.Val("board"))
+	eq(t, str(gotBoard2, "reasoningEffort"), "high")
+
+	// Plain card inherits board effort; card effort overrides it; another agent still inherits board effort.
+	plain, _ := r.add(b, "title", "Inherit")
+	own, _ := r.add(b, "title", "Override", "reasoning_effort", "xhigh")
+	other, _ := r.add(b, "title", "OtherAgent", "agent", "codex")
+	for _, c := range []*jsonx.Object{plain, own, other} {
+		if _, err := r.svc.RunCard(str(c, "id"), in(), From{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts := r.herdr.starts()
+	eq(t, str(starts[0], "reasoningEffort"), "high")
+	if !strings.Contains(str(starts[0], "text"), "agent claude, model opus, effort high") {
+		t.Fatal(str(starts[0], "text"))
+	}
+	eq(t, str(starts[1], "reasoningEffort"), "xhigh")
+	if !strings.Contains(str(starts[1], "text"), "agent claude, model opus, effort xhigh") {
+		t.Fatal(str(starts[1], "text"))
+	}
+	eq(t, str(starts[2], "reasoningEffort"), "high")
+	if starts[2].Has("args") || !strings.Contains(str(starts[2], "text"), "agent codex, effort high") {
+		t.Fatal(starts[2])
+	}
+
+	// Continuing an existing chat (--pane) omits board effort from both start body and prompt.
+	r.herdr.mu.Lock()
+	r.herdr.panes = append(r.herdr.panes, &Pane{PaneID: "w1:p9", Agent: "claude", AgentStatus: "idle"})
+	r.herdr.mu.Unlock()
+	if _, err := r.svc.RunCard(str(plain, "id"), in("pane", "w1:p9"), From{}); err != nil {
+		t.Fatal(err)
+	}
+	last := r.herdr.last()
+	if last.Has("reasoningEffort") || strings.Contains(str(last, "text"), "effort high") {
+		t.Fatal(last)
+	}
+
+	// Update, clear via "" and null, accept snake_case alias, and reject invalid values.
+	ub, err := r.svc.UpdateBoard(b, in("reasoning_effort", "Max"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, str(ub, "reasoningEffort"), "max")
+	ub, err = r.svc.UpdateBoard(b, in("reasoningEffort", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ub.Has("reasoningEffort") {
+		t.Fatalf("expected cleared board reasoningEffort on empty string, got %v", ub.Val("reasoningEffort"))
+	}
+	ub, err = r.svc.UpdateBoard(b, in("reasoningEffort", "low"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, str(ub, "reasoningEffort"), "low")
+	ub, err = r.svc.UpdateBoard(b, in("reasoningEffort", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ub.Has("reasoningEffort") {
+		t.Fatalf("expected cleared board reasoningEffort on null, got %v", ub.Val("reasoningEffort"))
+	}
+	_, err = r.svc.UpdateBoard(b, in("reasoningEffort", "high --yolo"))
+	wantErr(t, err, "reasoningEffort")
+	_, err = r.svc.UpdateBoard(b, in("reasoningEffort", 42))
+	wantErr(t, err, "reasoningEffort")
+
+	// Once cleared on the board, a plain card omits reasoningEffort on start.
+	fresh, _ := r.add(b, "title", "NoEffort")
+	if _, err := r.svc.RunCard(str(fresh, "id"), in(), From{}); err != nil {
+		t.Fatal(err)
+	}
+	if r.herdr.last().Has("reasoningEffort") {
+		t.Fatalf("expected no reasoningEffort after clearing board effort, got %v", r.herdr.last().Val("reasoningEffort"))
+	}
+}
+
 func TestG162FailedStart(t *testing.T) {
 	r := newRig(t, Options{})
 	b := r.board("parallel", 1)

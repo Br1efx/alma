@@ -417,6 +417,7 @@ func (s *Service) mergeBoard(b *Board, e *jsonx.Object) bool {
 	}
 	put(&b.Agent, sharedAgent(e))
 	put(&b.Model, sharedStr(e, "model"))
+	put(&b.ReasoningEffort, strings.ToLower(trim(sharedStr(e, "reasoningEffort"))))
 	pause := ""
 	if p, isStr := e.Val("pause").(string); isStr {
 		if ranges, ok := ParsePause(p); ok && len(ranges) > 0 {
@@ -602,10 +603,10 @@ func (s *Service) projectEntry(b *Board) *jsonx.Object {
 		}
 		list[i] = o
 	}
-	o := jsonx.NewRecord(9)
+	o := jsonx.NewRecord(10)
 	o.Set("id", b.ID)
 	o.Set("name", b.Name)
-	for _, f := range [][2]string{{"agent", b.Agent}, {"model", b.Model}, {"pause", b.Pause}} {
+	for _, f := range [][2]string{{"agent", b.Agent}, {"model", b.Model}, {"reasoningEffort", b.ReasoningEffort}, {"pause", b.Pause}} {
 		if f[1] != "" {
 			o.Set(f[0], f[1])
 		}

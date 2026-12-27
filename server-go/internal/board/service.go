@@ -718,6 +718,7 @@ func (s *Service) applyBoard(b *Board, in *jsonx.Object) error {
 		{func(in *jsonx.Object) (opt, error) { return optional(in, "cwd") }, &b.Cwd},
 		{agentOf, &b.Agent},
 		{modelOf, &b.Model},
+		{reasoningEffortOf, &b.ReasoningEffort},
 		{func(in *jsonx.Object) (opt, error) { return optional(in, "worktreeBase") }, &b.WorktreeBase},
 		{func(in *jsonx.Object) (opt, error) { return optional(in, "followTarget") }, &b.FollowTarget},
 		{func(in *jsonx.Object) (opt, error) { return optional(in, "squadId") }, &b.SquadID},
@@ -1339,12 +1340,12 @@ func (s *Service) runStart(c *Card, pane string, from From, h Host) (msg string)
 		agent = b.Agent
 	}
 	task := TaskText(c)
-	// A chat that is already open (--pane) keeps the model it runs on.
+	// A chat that is already open (--pane) keeps the model and effort it runs on.
 	model := ""
 	effort := ""
 	if pane == "" {
 		model = CardModel(c, b)
-		effort = c.ReasoningEffort
+		effort = CardReasoningEffort(c, b)
 	}
 	prompt := task
 	worktree := pane == "" && b != nil && b.Worktrees != nil && *b.Worktrees
@@ -1364,10 +1365,10 @@ func (s *Service) runStart(c *Card, pane string, from From, h Host) (msg string)
 		wtBase = b.WorktreeBase
 	}
 	if b != nil {
-		run := Run{Workspace: &to.name, Cwd: &to.cwd, Agent: &agent, Model: &model, Worktree: worktree}
+		run := Run{Workspace: &to.name, Cwd: &to.cwd, Agent: &agent, Model: &model, ReasoningEffort: &effort, Worktree: worktree}
 		if pane != "" {
 			empty := ""
-			run = Run{Model: &empty}
+			run = Run{Model: &empty, ReasoningEffort: &empty}
 		}
 		prompt = CardPrompt(c, b, s.cardsOf(b.ID, ""), "doing", run)
 	}
