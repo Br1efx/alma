@@ -13,6 +13,7 @@ func TestSameFolder(t *testing.T) {
 		{`C:\work\app`, `C:/work/app/`, true},
 		{`C:\work\app`, `\\?\C:\work\app`, true},
 		{`\\box\share\app`, `\\?\UNC\box\share\app`, true},
+		{`\\box\share\app`, `\\?\unc\box\share\app`, true},
 		{`C:\work\app`, `C:\work\other`, false},
 		{`C:\`, `c:/`, true},
 		{"", `C:\work`, false},

@@ -630,3 +630,53 @@ func TestCodexSessionFinderToldPromptWithoutProcesses(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexSessionFinderVerbatimRegistryCwd(t *testing.T) {
+	now := float64(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC).UnixMilli())
+	for _, tc := range []struct {
+		name        string
+		registryCwd string
+		paneCwd     string
+	}{
+		{
+			name:        "registry has verbatim drive prefix",
+			registryCwd: `\\?\D:\Projects\demo`,
+			paneCwd:     `D:\Projects\demo`,
+		},
+		{
+			name:        "pane has verbatim drive prefix",
+			registryCwd: `D:\Projects\demo`,
+			paneCwd:     `\\?\D:\Projects\demo`,
+		},
+		{
+			name:        "verbatim prefix with different slash and case",
+			registryCwd: `\\?\d:/Projects/Demo/`,
+			paneCwd:     `D:\projects\demo`,
+		},
+		{
+			name:        "lowercase unc verbatim prefix",
+			registryCwd: `\\?\unc\server\share\demo`,
+			paneCwd:     `\\server\share\demo`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			const sid = "01a2968d-ea6f-70a1-91e0-105f61a7046f"
+			f := NewCodexSessionFinder(CodexSessionFinderDeps{
+				Home: home,
+				Now:  func() float64 { return now },
+				Processes: func() ([]CodexProcess, error) {
+					return []CodexProcess{{PaneID: "hc:t17", Started: now - 5_000, Resumed: true}}, nil
+				},
+				Threads: func() ([]CodexThread, error) {
+					return []CodexThread{{ID: sid, Cwd: tc.registryCwd, Created: now - 60_000, Updated: now - 1_000}}, nil
+				},
+				Zone: time.UTC,
+			})
+			got := f.Find([]CodexPane{{PaneID: "hc:t17", Agent: "codex", Cwd: tc.paneCwd, Status: "idle"}}, nil, nil, nil)
+			if len(got) != 1 || got[0].PaneID != "hc:t17" || got[0].SessionID != sid {
+				t.Fatalf("Find = %+v, want [{PaneID:hc:t17 SessionID:%s}]", got, sid)
+			}
+		})
+	}
+}

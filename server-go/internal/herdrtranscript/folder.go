@@ -16,13 +16,13 @@ func folderKey(p string) string {
 	if !isWindowsPath(p) {
 		return p
 	}
-	k := strings.ReplaceAll(p, "/", `\`)
-	if rest, ok := strings.CutPrefix(k, `\\?\UNC\`); ok {
+	k := strings.ToLower(strings.ReplaceAll(p, "/", `\`))
+	if rest, ok := strings.CutPrefix(k, `\\?\unc\`); ok {
 		k = `\\` + rest
 	} else {
 		k = strings.TrimPrefix(k, `\\?\`)
 	}
-	return strings.ToLower(strings.TrimRight(k, `\`))
+	return strings.TrimRight(k, `\`)
 }
 
 // isWindowsPath is whether p starts with a drive or a share.
