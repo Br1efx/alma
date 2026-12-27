@@ -6,8 +6,8 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/herdr"
 )
 
-// A board card offers the agents installed where it runs (Discord: jym);
-// unknown or none of them lists all four, and the one chosen stays.
+// A board card offers the Herdr coding agents installed where it runs (Discord: jym);
+// unknown or none of them lists all of them, and the one chosen stays.
 func TestBdBoardKinds(t *testing.T) {
 	kinds := func(installed []herdr.AgentKind, cur string) []string {
 		var out []string
@@ -27,9 +27,13 @@ func TestBdBoardKinds(t *testing.T) {
 			}
 		}
 	}
-	eq(kinds(nil, ""), "claude", "codex", "pi", "agy")
-	eq(kinds([]herdr.AgentKind{"amp"}, ""), "claude", "codex", "pi", "agy")
-	eq(kinds([]herdr.AgentKind{"codex", "amp"}, ""), "codex")
+	all := []string{"claude", "codex", "pi", "omp", "amp", "opencode", "devin", "hermes", "agy", "grok", "codebuddy"}
+	eq(kinds(nil, ""), all...)
+	eq(kinds([]herdr.AgentKind{}, ""), all...)
+	eq(kinds([]herdr.AgentKind{"unknown"}, ""), all...)
+	eq(kinds([]herdr.AgentKind{"amp"}, ""), "amp")
+	eq(kinds([]herdr.AgentKind{"codex", "amp", "opencode"}, ""), "codex", "amp", "opencode")
 	eq(kinds([]herdr.AgentKind{"codex"}, "claude"), "claude", "codex")
-	eq(kinds([]herdr.AgentKind{"claude", "agy"}, ""), "claude", "agy")
+	eq(kinds([]herdr.AgentKind{"codex"}, "hermes"), "codex", "hermes")
+	eq(kinds([]herdr.AgentKind{"claude", "agy", "grok"}, ""), "claude", "agy", "grok")
 }

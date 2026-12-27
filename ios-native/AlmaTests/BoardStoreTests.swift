@@ -959,4 +959,17 @@ final class BoardStoreTests: XCTestCase {
         store.show(computer: "peer2", pairing: "mac2")
         XCTAssertTrue(store.models.isEmpty)
     }
+
+    func testBoardAgentsIncludeAllHerdrKinds() throws {
+        XCTAssertEqual(boardAgents, AgentKind.allCases)
+        XCTAssertEqual(
+            boardAgents.map(\.rawValue),
+            ["claude", "codex", "pi", "omp", "amp", "opencode", "devin", "hermes", "agy", "grok", "codebuddy"]
+        )
+        for kind in AgentKind.allCases {
+            guard case .object(var b) = Self.board else { return XCTFail() }
+            b["agent"] = .string(kind.rawValue)
+            XCTAssertEqual(try XCTUnwrap(Board(.object(b))).agent, kind.rawValue)
+        }
+    }
 }

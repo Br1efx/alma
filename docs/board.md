@@ -103,7 +103,7 @@ the column changes, unchanged otherwise. A PATCH that moves a card into
   of that name. When the workspace is closed, its chats open a new one in this
   folder; they never go to another workspace that only has its name. With two
   open ones of the name and no folder known, the card's `error` says to pick.
-- `agent`: `claude` | `codex` | `pi`, absent = the user's coding agent setting.
+- `agent`: `claude` | `codex` | `pi` | `omp` | `amp` | `opencode` | `devin` | `hermes` | `agy` | `grok` | `codebuddy`, absent = the user's coding agent setting.
 - `follow`: the personal agent follows every chat the board starts (it is told
   each time one stops, answers it or moves the card on).
 - `projectDir`: the project folder whose `.alma/boards.json` keeps the board

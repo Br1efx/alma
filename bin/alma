@@ -8994,7 +8994,7 @@ Without --squad: the squad of the project this folder is in.`;
             const body = { ...placeOpts(), follow: has('--follow') || undefined, worktrees: has('--worktrees') || undefined, project: has('--project') || undefined, parallel: parallel !== undefined ? Number(parallel) : undefined, name: rest.join(' ').trim() };
             if (issues) body.issues = issuesBody('on', issueLabel, undefined);
             if (!body.name) {
-                console.error('Usage: alma board new "<name>" [--workspace W | --cwd DIR] [--agent claude|codex|pi|agy] [--model M] [--parallel N] [--follow] [--worktrees] [--project] [--issues] [--issue-label L] [--sync-project P] [--project-field F] [--project-map todo=X,…]');
+                console.error('Usage: alma board new "<name>" [--workspace W | --cwd DIR] [--agent claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok|codebuddy] [--model M] [--parallel N] [--follow] [--worktrees] [--project] [--issues] [--issue-label L] [--sync-project P] [--project-field F] [--project-map todo=X,…]');
                 process.exit(1);
             }
             let { board } = await call('POST', '/api/boards', body);

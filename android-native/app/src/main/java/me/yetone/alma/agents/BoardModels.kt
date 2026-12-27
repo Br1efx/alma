@@ -177,7 +177,7 @@ data class CardItem(val id: String, val status: String? = null) {
 }
 
 /** The agents a board can start. Absent = the user's coding agent setting. */
-val BoardAgents = listOf(AgentKind.Claude, AgentKind.Codex, AgentKind.Pi)
+val BoardAgents: List<AgentKind> = AgentKind.entries
 
 data class Board(
     val id: String,

@@ -399,7 +399,7 @@ func TestG162Boards(t *testing.T) {
 	_, err = r.svc.UpdateBoard(id, in("parallel", -1))
 	wantErr(t, err, "parallel")
 	_, err = r.svc.UpdateBoard(id, in("agent", "gemini"))
-	wantErr(t, err, "claude, codex, pi or agy")
+	wantErr(t, err, "claude, codex, pi, omp, amp, opencode, devin, hermes, agy, grok or codebuddy")
 
 	// A card id given as a board points at the card command (Discord: pseudoyu).
 	c, _ := r.add(id, "title", "A")
@@ -457,6 +457,27 @@ func TestG162StartCard(t *testing.T) {
 	if str(moved, "startedAt") == "" || !slices.Contains(r.changed, b) {
 		t.Fatal(moved, r.changed)
 	}
+}
+
+func TestG162AllHerdrAgents(t *testing.T) {
+	want := []string{"claude", "codex", "pi", "omp", "amp", "opencode", "devin", "hermes", "agy", "grok", "codebuddy"}
+	eqList(t, Agents, want...)
+
+	r := newRig(t, Options{})
+	b := r.board("agent", "opencode")
+	for _, agent := range want {
+		card, _ := r.add(b, "title", "Run "+agent, "agent", agent)
+		moved, errMsg := r.update(str(card, "id"), "column", "doing")
+		eq(t, errMsg, "")
+		eq(t, str(moved, "agent"), agent)
+		starts := r.herdr.starts()
+		eq(t, str(starts[len(starts)-1], "agent"), agent)
+	}
+	// Shared project file accepts every Herdr coding agent too.
+	for _, agent := range want {
+		eq(t, sharedAgent(in("agent", agent)), agent)
+	}
+	eq(t, sharedAgent(in("agent", "gemini")), "")
 }
 
 func TestG162Models(t *testing.T) {

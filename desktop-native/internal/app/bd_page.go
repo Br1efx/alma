@@ -1224,21 +1224,18 @@ func (a *App) bdInstalled(f *bdForm, card bool) []herdr.AgentKind {
 	return s.State().Installed
 }
 
-// bdBoardKinds is the agents a board runs (agy since Discord: tovelo),
-// narrowed to the ones installed when that is known (Discord: jym); the
-// one already chosen stays.
+// bdBoardKinds is every Herdr coding agent a board can run, narrowed to the
+// ones installed when that is known (Discord: jym); the one already chosen
+// stays.
 func bdBoardKinds(installed []herdr.AgentKind, cur string) []herdr.AgentKindInfo {
-	var all, have []herdr.AgentKindInfo
+	var have []herdr.AgentKindInfo
 	for _, k := range herdr.AgentKinds {
-		if k.Kind == "claude" || k.Kind == "codex" || k.Kind == "pi" || k.Kind == "agy" {
-			all = append(all, k)
-			if slices.Contains(installed, k.Kind) || string(k.Kind) == cur {
-				have = append(have, k)
-			}
+		if slices.Contains(installed, k.Kind) || string(k.Kind) == cur {
+			have = append(have, k)
 		}
 	}
 	if installed == nil || !slices.ContainsFunc(have, func(k herdr.AgentKindInfo) bool { return slices.Contains(installed, k.Kind) }) {
-		return all
+		return herdr.AgentKinds
 	}
 	return have
 }

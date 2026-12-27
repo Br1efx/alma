@@ -6,8 +6,8 @@ import SwiftUI
 
 // MARK: - Place and agent
 
-/// The agents a board can start: the ones Alma reads a transcript of.
-private let boardAgents: [AgentKind] = [.claude, .codex, .pi]
+/// Every Herdr coding agent a board can start.
+let boardAgents: [AgentKind] = AgentKind.allCases
 
 /// Where chats open: one of herdr's workspaces, or a folder when none is
 /// picked. A value herdr doesn't list (a folder, an old label) stays a choice.

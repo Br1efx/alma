@@ -58,7 +58,7 @@ struct Board: Identifiable, Hashable, Sendable {
     /// The folder that workspace had when it was picked: two can share a name.
     var workspaceFolder: String?
     var cwd: String?
-    /// claude, codex or pi; nil = the user's coding agent setting.
+    /// Any Herdr coding agent (AgentKind); nil = the user's coding agent setting.
     var agent: String?
     /// The model its cards start on (`--model`); nil = the agent's own default.
     var model: String?

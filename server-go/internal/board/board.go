@@ -30,7 +30,9 @@ import (
 // Columns is board.ts COLUMNS, in order.
 var Columns = []string{"todo", "doing", "review", "done"}
 
-var agents = []string{"claude", "codex", "pi", "agy"}
+// Agents is electron/herdr/installed-agents.ts HERDR_AGENT_KINDS in menu order.
+var Agents = []string{"claude", "codex", "pi", "omp", "amp", "opencode", "devin", "hermes", "agy", "grok", "codebuddy"}
+var agents = Agents
 
 const (
 	// DefaultParallel: auto-run is on for a new board; clients show it as
@@ -288,7 +290,7 @@ func optional(in *jsonx.Object, field string) (opt, error) {
 func agentOf(in *jsonx.Object) (opt, error) {
 	a, err := optional(in, "agent")
 	if err == nil && a.set && !contains(agents, a.v) {
-		err = bad("agent is claude, codex, pi or agy")
+		err = bad("agent is " + strings.Join(agents[:len(agents)-1], ", ") + " or " + agents[len(agents)-1])
 	}
 	return a, err
 }

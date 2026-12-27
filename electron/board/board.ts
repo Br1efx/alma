@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import { randomBytes } from 'crypto';
 import type { BoardHerdrHost } from '../herdr';
+import { HERDR_AGENT_KINDS } from '../herdr/installed-agents';
 import { boardPlace, broadFolder, findPlace, keepFolder, noPlace, placeOf, spacesOf, targetOf } from './place';
 import { byId, folderPath, isDir, parseProjectFile, projectFile, renderProjectFile, stampOf, workspaceFolders, type WorkspaceFolder } from './project';
 import {
@@ -63,8 +64,9 @@ import {
 
 export const COLUMNS = ['todo', 'doing', 'review', 'done'] as const;
 export type Column = (typeof COLUMNS)[number];
-export type BoardAgent = 'claude' | 'codex' | 'pi' | 'agy';
-const AGENTS: readonly string[] = ['claude', 'codex', 'pi', 'agy'];
+export type BoardAgent = (typeof HERDR_AGENT_KINDS)[number];
+const AGENTS: readonly string[] = HERDR_AGENT_KINDS;
+const AGENT_LIST = `${AGENTS.slice(0, -1).join(', ')} or ${AGENTS[AGENTS.length - 1]}`;
 /** Auto-run is on for a new board: clients show it as a switch, not a count, so this is the cap. */
 export const DEFAULT_PARALLEL = 5;
 
@@ -343,7 +345,7 @@ function optional(v: unknown, field: string): string | null | undefined {
 
 function agentOf(v: unknown): BoardAgent | null | undefined {
     const a = optional(v, 'agent');
-    if (a && !AGENTS.includes(a)) throw new BoardError(400, 'bad_request', 'agent is claude, codex, pi or agy');
+    if (a && !AGENTS.includes(a)) throw new BoardError(400, 'bad_request', `agent is ${AGENT_LIST}`);
     return a as BoardAgent | null | undefined;
 }
 

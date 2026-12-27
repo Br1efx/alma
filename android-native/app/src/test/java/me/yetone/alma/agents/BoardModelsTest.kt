@@ -472,4 +472,18 @@ class BoardModelsTest {
         val c = BoardCard.from(JsonValue.parse("""{"id":"c1","workspace":"app","workspaceFolder":"/srv/two/app"}"""))
         assertEquals(two, BoardModelRules.place(c?.workspace, c?.workspaceFolder))
     }
+
+    @Test fun boardAgentsIncludeAllHerdrKinds() {
+        assertEquals(AgentKind.entries, BoardAgents)
+        assertEquals(
+            listOf("claude", "codex", "pi", "omp", "amp", "opencode", "devin", "hermes", "agy", "grok", "codebuddy"),
+            BoardAgents.map { it.raw },
+        )
+        for (kind in AgentKind.entries) {
+            val b = Board.from(JsonValue.of("id" to "b1", "name" to "Alma", "agent" to kind.raw))!!
+            assertEquals(kind, b.agent)
+            val c = card("c1", "todo", 0.0, "agent" to kind.raw)
+            assertEquals(kind, c.agent)
+        }
+    }
 }
