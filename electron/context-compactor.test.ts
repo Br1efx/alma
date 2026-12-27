@@ -1387,6 +1387,73 @@ describe('compactContext — summarizer failure', () => {
         }
         expect(prompts[prompts.length - 1]).toContain('...[clipped ');
     });
+
+    it('rejects a partial summary when finishReason is "error" and retries once', async () => {
+        streamTextMock
+            .mockImplementationOnce(() => mockSummary('## Goal\nShip the rel', 'error'))
+            .mockImplementationOnce(() => mockSummary('## Summary\nRecovered cleanly on retry.'));
+        const messages = [
+            userMsg('u0', 'earlier'),
+            asUIMessage({ id: 'a0', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] }),
+            userMsg('u1', 'now'),
+            giantAssistant('a1', 300),
+        ];
+        const recovered = await compactContext(messages, 'system', { targetTokenLimit: 19_200, keepRecentMessages: 1, model: {} as never });
+        expect(recovered.success).toBe(true);
+        expect(recovered.summary).toContain('Recovered cleanly on retry.');
+        expect(recovered.summary).not.toContain('Ship the rel');
+        expect(streamTextMock).toHaveBeenCalledTimes(2);
+
+        streamTextMock.mockReset();
+        streamTextMock.mockImplementation(() => mockSummary('## Goal\nShip the rel', 'error'));
+        const failed = await compactContext(messages, 'system', { targetTokenLimit: 19_200, keepRecentMessages: 1, model: {} as never });
+        expect(failed.success).toBe(false);
+        expect(failed.compactedMessages).toBe(messages);
+        expect(failed.summary).toBe('');
+        expect(streamTextMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects a partial summary when onError fires even if finishReason is not "error"', async () => {
+        streamTextMock.mockImplementation(opts => {
+            (opts as { onError?: (event: { error: unknown }) => void }).onError?.({
+                error: { message: 'upstream overloaded', type: 'server_error' },
+            });
+            return mockSummary('## Goal\nShip the rel', 'other');
+        });
+        const messages = [userMsg('u0', 'earlier'), asUIMessage({ id: 'a0', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] }), userMsg('u1', 'now')];
+        const result = await compactContext(messages, 'system', { targetTokenLimit: 19_200, keepRecentMessages: 1, model: {} as never });
+        expect(result.success).toBe(false);
+        expect(result.error).toContain('upstream overloaded');
+        expect(result.compactedMessages).toBe(messages);
+        expect(streamTextMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves Error instances from onError so token-limit stream errors trigger progressive shrinking', async () => {
+        let attempts = 0;
+        streamTextMock.mockImplementation(opts => {
+            attempts++;
+            if (attempts <= 3) {
+                (opts as { onError?: (event: { error: unknown }) => void }).onError?.({
+                    error: new Error('This model maximum context length exceeded'),
+                });
+                return mockSummary('## Goal\nPartial', 'error');
+            }
+            return mockSummary('## Summary\nShrunk after stream token-limit error.');
+        });
+        const messages: UIMessage[] = [];
+        for (let i = 0; i < 20; i++) {
+            messages.push(
+                userMsg(`u${i}`, `turn ${i} ${'alpha beta gamma delta '.repeat(160)}`),
+                asUIMessage({ id: `a${i}`, role: 'assistant', parts: [{ type: 'text', text: `reply ${i} ${'epsilon zeta eta theta '.repeat(160)}` }] })
+            );
+        }
+        messages.push(userMsg('u-last', 'continue'), asUIMessage({ id: 'a-last', role: 'assistant', parts: [{ type: 'text', text: 'ok' }] }));
+
+        const result = await compactContext(messages, 'system', { targetTokenLimit: 40_000, keepRecentMessages: 1, model: {} as never });
+        expect(result.success).toBe(true);
+        expect(result.summary).toContain('Shrunk after stream token-limit error.');
+        expect(streamTextMock).toHaveBeenCalledTimes(4);
+    });
 });
 
 describe('getClearingAwareKeepIndex (Discord: Chicring)', () => {

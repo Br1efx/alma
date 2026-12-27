@@ -1032,7 +1032,20 @@ export function extractSummaryBody(raw: string): { summary: string; truncatedInA
     return { summary: text, truncatedInAnalysis: false };
 }
 
+function summaryStreamError(err: unknown): Error {
+    if (err instanceof Error) return err;
+    if (err === undefined || err === null) return new Error('Summary stream failed');
+    if (typeof err === 'string') return new Error(`Summary stream failed: ${err}`);
+    try {
+        return new Error(`Summary stream failed: ${JSON.stringify(err)}`);
+    } catch {
+        return new Error(`Summary stream failed: ${String(err)}`);
+    }
+}
+
 async function streamSummary(model: LanguageModel, instructions: string, prompt: string): Promise<{ text: string; finishReason: string | undefined }> {
+    let hasStreamError = false;
+    let streamError: unknown;
     const result = streamText({
         model,
         instructions,
@@ -1041,6 +1054,12 @@ async function streamSummary(model: LanguageModel, instructions: string, prompt:
         headers: {
             [ALMA_TIMEOUT_HEADER]: String(SUMMARY_REQUEST_TIMEOUT_MS),
             [ALMA_RETRY_ATTEMPTS_HEADER]: '0',
+        },
+        onError: ({ error }) => {
+            if (!hasStreamError) {
+                hasStreamError = true;
+                streamError = error;
+            }
         },
     });
     // Drain the stream so back-pressure cannot stall it; errors reject `result.text`.
@@ -1051,6 +1070,9 @@ async function streamSummary(model: LanguageModel, instructions: string, prompt:
         finishReason = await result.finishReason;
     } catch {
         finishReason = undefined;
+    }
+    if (hasStreamError || finishReason === 'error') {
+        throw summaryStreamError(streamError);
     }
     return { text, finishReason };
 }

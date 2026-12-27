@@ -3,6 +3,7 @@ package turns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"os"
@@ -110,11 +111,21 @@ func withSummaryOutputCap(ctx context.Context, modelMax *float64) context.Contex
 // streamSummary is context-compactor.ts streamSummary: the text and the
 // finish reason of one summariser call.
 func streamSummary(ctx context.Context, m provider.LanguageModel, instructions, prompt string) (string, string, error) {
+	var (
+		hasStreamErr bool
+		streamErr    any
+	)
 	opts := ai.StreamTextOptions{
 		Model:         m,
 		PromptOptions: ai.PromptOptions{Instructions: ai.InstructionsText(instructions), Prompt: &prompt},
 		Headers:       map[string]string{"x-alma-timeout-ms": summaryRequestTimeoutMs, "x-alma-retry-attempts": "0"},
 		MaxRetries:    intp(0),
+		OnError: func(err any) {
+			if !hasStreamErr {
+				hasStreamErr = true
+				streamErr = err
+			}
+		},
 	}
 	if n, ok := ctx.Value(summaryOutputCapKey{}).(int); ok && n > 0 {
 		opts.CallSettings.MaxOutputTokens = &n
@@ -124,8 +135,24 @@ func streamSummary(ctx context.Context, m provider.LanguageModel, instructions, 
 	if err != nil {
 		return "", "", err
 	}
-	finish, _ := res.FinishReason()
+	finish, err := res.FinishReason()
+	if err != nil {
+		return "", "", err
+	}
+	if hasStreamErr || finish == provider.FinishError {
+		return "", "", summaryStreamError(streamErr)
+	}
 	return text, finish, nil
+}
+
+func summaryStreamError(streamErr any) error {
+	if streamErr == nil {
+		return errors.New("summary stream failed")
+	}
+	if err, ok := streamErr.(error); ok {
+		return fmt.Errorf("summary stream failed: %w", err)
+	}
+	return fmt.Errorf("summary stream failed: %s", provider.GetErrorMessage(streamErr))
 }
 
 // generateSummaryText is context-compactor.ts generateSummaryText: the
