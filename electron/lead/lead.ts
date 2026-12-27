@@ -51,7 +51,7 @@ export class LeadError extends Error {
 /** The reasoning efforts `alma lead spawn --effort` takes for Alma chats. */
 export const LEAD_EFFORTS: readonly string[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
-/** Per-agent effort support and CLI launch flags for coding agents spawned via herdr (mirrors herdr/agent-models.ts LAUNCH). */
+/** Per-agent effort support and CLI launch flags for coding agents spawned via herdr (mirrors herdr/agent-models.ts LAUNCH plus opencode's --variant). */
 const HERDR_AGENT_EFFORTS: Readonly<Record<string, { efforts: readonly string[]; args: (effort: string) => string[] }>> = {
     claude: { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], args: e => ['--effort', e] },
     codex: { efforts: ['low', 'medium', 'high', 'xhigh'], args: e => ['-c', `model_reasoning_effort=${e}`] },
@@ -60,9 +60,14 @@ const HERDR_AGENT_EFFORTS: Readonly<Record<string, { efforts: readonly string[];
     agy: { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], args: e => ['--effort', e] },
     grok: { efforts: ['low', 'medium', 'high', 'xhigh'], args: e => ['--reasoning-effort', e] },
     codebuddy: { efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], args: e => ['--effort', e] },
+    opencode: { efforts: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], args: e => ['--variant', e] },
 };
 
-function resolveLeadEffort(agent: LeadAgent, effort: string | undefined): { effort?: string; herdrArgs: string[] } {
+function resolveLeadEffort(
+    agent: LeadAgent,
+    effort: string | undefined,
+    opts?: { model?: string; cwd?: string; remote?: boolean; host?: LeadHost }
+): { effort?: string; herdrArgs: string[] } {
     if (!effort) return { herdrArgs: [] };
     if (agent === 'alma') {
         if (!LEAD_EFFORTS.includes(effort)) throw new LeadError(400, `effort is ${LEAD_EFFORTS.join(', ')}`);
@@ -71,6 +76,20 @@ function resolveLeadEffort(agent: LeadAgent, effort: string | undefined): { effo
     const spec = HERDR_AGENT_EFFORTS[agent];
     if (!spec) {
         throw new LeadError(400, `--effort is not supported for --agent ${agent} (supported: alma, ${Object.keys(HERDR_AGENT_EFFORTS).join(', ')})`);
+    }
+    if (agent === 'opencode' && !opts?.remote && opts?.host?.modelEfforts) {
+        const modelEfforts = opts.host.modelEfforts(agent, opts.model, opts.cwd);
+        if (modelEfforts != null) {
+            if (modelEfforts.length === 0) {
+                if (opts.model) throw new LeadError(400, `--effort is not supported for opencode model ${opts.model}`);
+                throw new LeadError(400, '--effort is not supported for --agent opencode');
+            }
+            if (!modelEfforts.includes(effort)) {
+                if (opts.model) throw new LeadError(400, `effort for opencode (${opts.model}) is ${modelEfforts.join(', ')}`);
+                throw new LeadError(400, `effort for opencode is ${modelEfforts.join(', ')}`);
+            }
+            return { effort, herdrArgs: spec.args(effort) };
+        }
     }
     if (!spec.efforts.includes(effort)) {
         throw new LeadError(400, `effort for ${agent} is ${spec.efforts.join(', ')}`);
@@ -119,6 +138,8 @@ export interface LeadHost {
     remote(computerId: string, method: 'GET' | 'POST', p: string, body?: unknown): Promise<{ status: number; body: unknown }>;
     installedAgents(): Promise<string[]>;
     defaultAgent(): string;
+    /** Reports the thinking effort levels a coding agent's model supports on this computer (null/undefined = unknown, fall back to static list; [] = unsupported). */
+    modelEfforts?(agent: string, model: string | undefined, cwd: string | undefined): readonly string[] | null | undefined;
     /** The tool model's handoff summary of a transcript, or null. */
     summarize(transcript: string): Promise<string | null>;
     changed?(refs: string[]): void;
@@ -854,7 +875,13 @@ export class LeadService {
         const n = l.children.reduce((m, x) => Math.max(m, x.n), 0) + 1;
         const text = childBrief({ leadTitle: this.info(l).title, leadRef, title, brief, n, isolated });
         const model = str(b.model);
-        const { effort, herdrArgs: herdrEffortArgs } = resolveLeadEffort(agent, str(b.effort) ?? str(b.reasoningEffort));
+        const effortCwd = cwd ?? (workspace || computer || (leadP.kind === 'herdr' && leadP.computerId) ? undefined : (leadDesc.cwd ?? undefined));
+        const { effort, herdrArgs: herdrEffortArgs } = resolveLeadEffort(agent, str(b.effort) ?? str(b.reasoningEffort), {
+            model,
+            cwd: effortCwd,
+            remote: !!computer,
+            host: this.host,
+        });
         let ref: string;
         if (agent === 'alma') {
             const explicitProject = str(b.projectId);
@@ -955,6 +982,9 @@ export class LeadService {
             return r.pane_id;
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            if ((err as { code?: unknown } | null)?.code === 'opencode_model') {
+                throw new LeadError(400, msg);
+            }
             // A chat that opened but stopped at its trust or sign-in screen is
             // still the thread: it needs the user.
             const m = /--pane ([^\s`]+)/.exec(msg);
@@ -1672,12 +1702,19 @@ export class LeadService {
         const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
         const computer = await this.findComputer(to.computer);
         if (agent === 'alma' && computer) throw new LeadError(400, 'an Alma chat runs on this computer');
-        const { effort, herdrArgs: herdrEffortArgs } = resolveLeadEffort(
-            agent,
-            str(to.effort) ?? str(to.reasoningEffort) ?? str(b.effort) ?? str(b.reasoningEffort)
-        );
         const note = typeof b.note === 'string' ? b.note.trim().slice(0, 8000) : '';
         const d = await this.describeRef(fromP);
+        const effortCwd = str(to.cwd) ?? (!computer && !(fromP.kind === 'herdr' && fromP.computerId) ? (d.cwd ?? undefined) : undefined);
+        const { effort, herdrArgs: herdrEffortArgs } = resolveLeadEffort(
+            agent,
+            str(to.effort) ?? str(to.reasoningEffort) ?? str(b.effort) ?? str(b.reasoningEffort),
+            {
+                model: str(to.model),
+                cwd: effortCwd,
+                remote: !!computer,
+                host: this.host,
+            }
+        );
         const fromComputer = fromP.kind === 'herdr' && fromP.computerId ? this.computerLabel(fromP.computerId) : null;
         const fromAgent: LeadAgent = d.agent;
         const fromTitle = d.title;

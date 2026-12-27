@@ -137,6 +137,9 @@ function fakeHost() {
     let nextId = 1;
     let leadBusy = false;
     let nextSendSteered = false;
+    let nextHerdrErr: (Error & { code?: string }) | null = null;
+    let nextHerdrShell = false;
+    let modelEffortsFn: ((agent: string, model: string | undefined, cwd: string | undefined) => readonly string[] | null | undefined) | undefined;
     const host: LeadHost = {
         thread: id => {
             const t = threads.get(id);
@@ -184,6 +187,15 @@ function fakeHost() {
             join: () => () => {},
             start: async body => {
                 herdrStarts.push(body);
+                if (nextHerdrErr) {
+                    const err = nextHerdrErr;
+                    nextHerdrErr = null;
+                    if (nextHerdrShell) {
+                        nextHerdrShell = false;
+                        panes.push({ pane_id: `w1:p${++nextId}`, agent: '', agent_status: 'idle' });
+                    }
+                    throw err;
+                }
                 if (body.title === 'Blocked') {
                     panes.push({ pane_id: 'w1:p99', agent: body.agent ?? 'claude', agent_status: 'blocked' });
                     throw new Error('that chat is waiting on the user; answer it first, or open a new chat');
@@ -230,6 +242,7 @@ function fakeHost() {
         },
         installedAgents: async () => ['claude', 'codex'],
         defaultAgent: () => 'claude',
+        modelEfforts: (agent, model, cwd) => modelEffortsFn?.(agent, model, cwd),
         summarize: async () => 'SUMMARY',
     };
     return {
@@ -244,6 +257,11 @@ function fakeHost() {
         sentRemote,
         setLeadBusy: (b: boolean) => (leadBusy = b),
         setNextSendSteered: (v: boolean) => (nextSendSteered = v),
+        setNextHerdrErr: (err: (Error & { code?: string }) | null, openShell = false) => {
+            nextHerdrErr = err;
+            nextHerdrShell = openShell;
+        },
+        setModelEfforts: (fn: typeof modelEffortsFn) => (modelEffortsFn = fn),
     };
 }
 
@@ -406,10 +424,61 @@ describe('LeadService', () => {
         await svc.spawn({ lead: 'alma:lead1', agent: 'grok', effort: 'high', title: 'G', brief: 'g' });
         expect(f.herdrStarts.at(-1)?.args).toEqual(['--reasoning-effort', 'high']);
 
+        await svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'opencode-go/deepseek-v4.1-flash', effort: 'max', title: 'OC', brief: 'oc' });
+        expect(f.herdrStarts.at(-1)?.args).toEqual(['--model', 'opencode-go/deepseek-v4.1-flash', '--variant', 'max']);
+
+        await svc.spawn({ lead: 'alma:lead1', agent: 'opencode', effort: 'high', title: 'OC2', brief: 'oc2' });
+        expect(f.herdrStarts.at(-1)?.args).toEqual(['--variant', 'high']);
+
         // Unsupported agent rejects explicitly instead of silently dropping --effort.
-        await expect(svc.spawn({ lead: 'alma:lead1', agent: 'opencode', effort: 'high', title: 'Bad1', brief: 'b' })).rejects.toThrow(/--effort is not supported for --agent opencode/);
+        await expect(svc.spawn({ lead: 'alma:lead1', agent: 'amp', effort: 'high', title: 'Bad1', brief: 'b' })).rejects.toThrow(
+            /--effort is not supported for --agent amp.*opencode/
+        );
         // Unsupported effort level for an agent rejects explicitly.
+        await expect(svc.spawn({ lead: 'alma:lead1', agent: 'opencode', effort: 'bogus', title: 'BadOC', brief: 'b' })).rejects.toThrow(
+            /effort for opencode is/
+        );
         await expect(svc.spawn({ lead: 'alma:lead1', agent: 'codex', effort: 'max', title: 'Bad2', brief: 'b' })).rejects.toThrow(/effort for codex is/);
+    });
+
+    it('validates opencode --effort against model-returned variants and refuses opencode_model errors', async () => {
+        const { f, svc } = make();
+        f.setModelEfforts((agent, model) => {
+            if (agent !== 'opencode') return null;
+            if (model === 'opencode-go/deepseek-v4.1-flash') return ['low', 'high', 'max'];
+            if (model === 'custom/think') return ['thinking'];
+            if (model === 'other/plain') return [];
+            return null;
+        });
+        svc.startLead({ ref: 'alma:lead1' });
+
+        await svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'opencode-go/deepseek-v4.1-flash', effort: 'max', title: 'OC OK', brief: 'go' });
+        expect(f.herdrStarts.at(-1)?.args).toEqual(['--model', 'opencode-go/deepseek-v4.1-flash', '--variant', 'max']);
+
+        await svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'custom/think', effort: 'thinking', title: 'OC Custom', brief: 'go' });
+        expect(f.herdrStarts.at(-1)?.args).toEqual(['--model', 'custom/think', '--variant', 'thinking']);
+
+        const startsBefore = f.herdrStarts.length;
+        await expect(
+            svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'opencode-go/deepseek-v4.1-flash', effort: 'medium', title: 'OC Bad', brief: 'go' })
+        ).rejects.toThrow(/low, high, max/);
+        expect(f.herdrStarts.length).toBe(startsBefore);
+
+        await expect(
+            svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'other/plain', effort: 'high', title: 'OC Plain', brief: 'go' })
+        ).rejects.toThrow(/--effort is not supported for opencode model other\/plain/);
+        expect(f.herdrStarts.length).toBe(startsBefore);
+
+        // Remote computer skips local model catalog and forwards --variant.
+        await svc.spawn({ lead: 'alma:lead1', agent: 'opencode', computer: 'mac1', model: 'other/plain', effort: 'max', title: 'OC Remote', brief: 'go' });
+        expect((f.sentRemote.at(-1) as { args?: string[] }).args).toEqual(['--model', 'other/plain', '--variant', 'max']);
+
+        // opencode_model error from herdr rejects with 400 instead of adopting an empty shell pane.
+        const ocErr = Object.assign(new Error('uncached/m has no variant max'), { code: 'opencode_model' });
+        f.setNextHerdrErr(ocErr, true);
+        await expect(
+            svc.spawn({ lead: 'alma:lead1', agent: 'opencode', model: 'uncached/m', effort: 'max', title: 'OC Cold', brief: 'go' })
+        ).rejects.toMatchObject({ status: 400, message: 'uncached/m has no variant max' });
     });
 
     it('supports --effort / reasoningEffort on lead send and lead handoff (Discord: youngw)', async () => {
@@ -451,8 +520,10 @@ describe('LeadService', () => {
         expect(f.herdrStarts.at(-1)?.args).toEqual(['--model', 'opus', '--effort', 'high']);
         await svc.handoff({ from: 'alma:lead1', to: { agent: 'codex', reasoningEffort: 'xhigh' }, note: 'go' });
         expect(f.herdrStarts.at(-1)?.args).toEqual(['-c', 'model_reasoning_effort=xhigh']);
-        await expect(svc.handoff({ from: 'alma:lead1', to: { agent: 'opencode', effort: 'high' }, note: 'go' })).rejects.toThrow(
-            /--effort is not supported for --agent opencode/
+        await svc.handoff({ from: 'alma:lead1', to: { agent: 'opencode', model: 'opencode-go/deepseek-v4.1-flash', effort: 'max' }, note: 'go' });
+        expect(f.herdrStarts.at(-1)?.args).toEqual(['--model', 'opencode-go/deepseek-v4.1-flash', '--variant', 'max']);
+        await expect(svc.handoff({ from: 'alma:lead1', to: { agent: 'amp', effort: 'high' }, note: 'go' })).rejects.toThrow(
+            /--effort is not supported for --agent amp/
         );
         await expect(svc.handoff({ from: 'alma:lead1', to: { agent: 'codex', effort: 'max' }, note: 'go' })).rejects.toThrow(/effort for codex is/);
     });

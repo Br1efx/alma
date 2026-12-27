@@ -841,6 +841,13 @@ func (h *leadHost) DefaultAgent(ctx context.Context) string {
 	return h.s.herdrSvc.DefaultAgent(ctx)
 }
 
+func (h *leadHost) ModelEfforts(_ context.Context, agent, model, cwd string) ([]string, bool) {
+	if h.s.herdrSvc == nil || agent != "opencode" {
+		return nil, false
+	}
+	return h.s.herdrSvc.OpencodeModelEfforts(cwd, model)
+}
+
 func (h *leadHost) Summarize(ctx context.Context, transcript string) (string, error) {
 	if h.gen == nil {
 		st := &providers.Streamer{DB: h.s.DB}

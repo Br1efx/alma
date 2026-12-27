@@ -396,3 +396,17 @@ func TestG159LeadHostInstalledAgentsUsesHerdrProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestG159LeadHostModelEfforts(t *testing.T) {
+	s := newG159Server(t)
+	h := &leadHost{s: s}
+	ctx := context.Background()
+	// Non-opencode agents return ok=false.
+	if got, ok := h.ModelEfforts(ctx, "claude", "opus", ""); ok || got != nil {
+		t.Fatalf("claude ModelEfforts = %v, %v; want nil, false", got, ok)
+	}
+	// Uncached opencode returns ok=false without blocking.
+	if got, ok := h.ModelEfforts(ctx, "opencode", "opencode-go/deepseek-v4.1-flash", ""); ok || got != nil {
+		t.Fatalf("uncached opencode ModelEfforts = %v, %v; want nil, false", got, ok)
+	}
+}

@@ -282,15 +282,19 @@ func (s *Service) Handoff(ctx context.Context, b *jsonx.Object) (*jsonx.Object, 
 	if effort == "" {
 		effort = trimmed(b.Val("reasoningEffort"))
 	}
-	herdrEffortArgs, err := resolveLeadEffort(agent, effort)
-	if err != nil {
-		return nil, err
-	}
 	note := ""
 	if n, ok := b.Val("note").(string); ok {
 		note = slice16(jsonx.TrimJS(n), 8000)
 	}
 	d := s.describeRef(ctx, fromP)
+	effortCwd := trimmed(to.Val("cwd"))
+	if effortCwd == "" && computer == nil && (fromP.Kind != "herdr" || fromP.ComputerID == "") {
+		effortCwd = d.cwd
+	}
+	herdrEffortArgs, err := s.resolveLeadEffort(ctx, agent, trimmed(to.Val("model")), effortCwd, effort, computer != nil)
+	if err != nil {
+		return nil, err
+	}
 	s.lock()
 	var fromComputer *Computer
 	if fromP.Kind == "herdr" && fromP.ComputerID != "" {

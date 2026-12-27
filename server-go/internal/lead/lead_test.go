@@ -210,24 +210,27 @@ type fakeThread struct {
 type sentAlma struct{ threadID, text, from string }
 
 type fake struct {
-	mu           sync.Mutex
-	threads      map[string]*fakeThread
-	panes        []Pane
+	mu              sync.Mutex
+	threads         map[string]*fakeThread
+	panes           []Pane
 	sent            []sentAlma
 	sentEfforts     []string
 	nextSendSteered bool
 	leadTurns       []sentAlma
-	notices      []sentAlma
-	herdrStarts  []*jsonx.Object
-	sentRemote   []*jsonx.Object
-	remoteAgents map[string]string // computerID -> raw JSON response for GET agents
-	remoteGets   []string          // computerID + ":" + path
-	computersFn  func() []ComputerState
-	nextID       int
-	leadBusy     bool
-	leadErr      error
-	orders       string
-	summarizeFn  func(context.Context, string) (string, error)
+	notices         []sentAlma
+	herdrStarts     []*jsonx.Object
+	sentRemote      []*jsonx.Object
+	remoteAgents    map[string]string // computerID -> raw JSON response for GET agents
+	remoteGets      []string          // computerID + ":" + path
+	computersFn     func() []ComputerState
+	modelEffortsFn  func(agent, model, cwd string) ([]string, bool)
+	nextHerdrErr    error
+	nextHerdrShell  bool
+	nextID          int
+	leadBusy        bool
+	leadErr         error
+	orders          string
+	summarizeFn     func(context.Context, string) (string, error)
 }
 
 func newFake() *fake { return &fake{threads: map[string]*fakeThread{}, nextID: 1} }
@@ -368,6 +371,13 @@ func (f *fake) Summarize(ctx context.Context, transcript string) (string, error)
 }
 func (f *fake) Changed([]string) {}
 
+func (f *fake) ModelEfforts(_ context.Context, agent, model, cwd string) ([]string, bool) {
+	if f.modelEffortsFn != nil {
+		return f.modelEffortsFn(agent, model, cwd)
+	}
+	return nil, false
+}
+
 func (f *fake) setPane(i int, status string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -411,6 +421,16 @@ func (h fakeHerdr) Start(_ context.Context, body *jsonx.Object) (string, error) 
 	agent := str(body.Val("agent"))
 	if agent == "" {
 		agent = "claude"
+	}
+	if f.nextHerdrErr != nil {
+		err := f.nextHerdrErr
+		f.nextHerdrErr = nil
+		if f.nextHerdrShell {
+			f.nextHerdrShell = false
+			f.nextID++
+			f.panes = append(f.panes, Pane{ID: "w1:p" + strconv.Itoa(f.nextID), Agent: "", AgentStatus: "idle"})
+		}
+		return "", err
 	}
 	if body.Val("title") == "Blocked" {
 		f.panes = append(f.panes, Pane{ID: "w1:p99", Agent: agent, AgentStatus: "blocked"})
@@ -1996,6 +2016,8 @@ func TestSpawnCodingAgentEffortForwardingAndValidation(t *testing.T) {
 		{"agy", "", "max", []string{"--effort", "max"}},
 		{"grok", "", "high", []string{"--reasoning-effort", "high"}},
 		{"codebuddy", "", "max", []string{"--effort", "max"}},
+		{"opencode", "opencode-go/deepseek-v4.1-flash", "max", []string{"--model", "opencode-go/deepseek-v4.1-flash", "--variant", "max"}},
+		{"opencode", "", "high", []string{"--variant", "high"}},
 	}
 	for _, tc := range cases {
 		sp := jsonx.NewObject()
@@ -2024,12 +2046,22 @@ func TestSpawnCodingAgentEffortForwardingAndValidation(t *testing.T) {
 
 	badAgent := jsonx.NewObject()
 	badAgent.Set("lead", "alma:lead1")
-	badAgent.Set("agent", "opencode")
+	badAgent.Set("agent", "amp")
 	badAgent.Set("effort", "high")
 	badAgent.Set("title", "Bad1")
 	badAgent.Set("brief", "x")
-	if _, err := svc.Spawn(ctx, badAgent); err == nil || !strings.Contains(err.Error(), "--effort is not supported for --agent opencode") {
-		t.Fatalf("expected unsupported agent error, got %v", err)
+	if _, err := svc.Spawn(ctx, badAgent); err == nil || !strings.Contains(err.Error(), "--effort is not supported for --agent amp") || !strings.Contains(err.Error(), "opencode") {
+		t.Fatalf("expected unsupported agent error mentioning opencode, got %v", err)
+	}
+
+	badOpencodeLevel := jsonx.NewObject()
+	badOpencodeLevel.Set("lead", "alma:lead1")
+	badOpencodeLevel.Set("agent", "opencode")
+	badOpencodeLevel.Set("effort", "bogus")
+	badOpencodeLevel.Set("title", "BadOpencode")
+	badOpencodeLevel.Set("brief", "x")
+	if _, err := svc.Spawn(ctx, badOpencodeLevel); err == nil || !strings.Contains(err.Error(), "effort for opencode is") {
+		t.Fatalf("expected unsupported opencode level error, got %v", err)
 	}
 
 	badLevel := jsonx.NewObject()
@@ -2040,6 +2072,128 @@ func TestSpawnCodingAgentEffortForwardingAndValidation(t *testing.T) {
 	badLevel.Set("brief", "x")
 	if _, err := svc.Spawn(ctx, badLevel); err == nil || !strings.Contains(err.Error(), "effort for codex is") {
 		t.Fatalf("expected unsupported level error, got %v", err)
+	}
+}
+
+func TestOpencodeModelAwareEffortValidation(t *testing.T) {
+	dir := t.TempDir()
+	f := newFake()
+	f.threads["lead1"] = &fakeThread{title: "Lead", projectID: "p1", cwd: "/code/app", state: "idle"}
+	f.modelEffortsFn = func(agent, model, cwd string) ([]string, bool) {
+		if agent != "opencode" {
+			return nil, false
+		}
+		switch model {
+		case "opencode-go/deepseek-v4.1-flash":
+			return []string{"low", "high", "max"}, true
+		case "custom/think":
+			return []string{"thinking"}, true
+		case "other/plain":
+			return []string{}, true
+		default:
+			return nil, false
+		}
+	}
+	svc := New(Options{File: filepath.Join(dir, "leads.json"), Host: f, Tick: time.Hour, NoHooks: true, Sleep: noSleep})
+	defer svc.Stop()
+	ctx := context.Background()
+
+	st := jsonx.NewObject()
+	st.Set("ref", "alma:lead1")
+	if _, err := svc.StartLead(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Supported model variant succeeds and forwards --variant.
+	spOK := jsonx.NewObject()
+	spOK.Set("lead", "alma:lead1")
+	spOK.Set("agent", "opencode")
+	spOK.Set("model", "opencode-go/deepseek-v4.1-flash")
+	spOK.Set("effort", "max")
+	spOK.Set("title", "OC OK")
+	spOK.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spOK); err != nil {
+		t.Fatalf("opencode max: %v", err)
+	}
+	if got := jsonx.MarshalString(f.herdrStarts[len(f.herdrStarts)-1].Val("args")); got != `["--model","opencode-go/deepseek-v4.1-flash","--variant","max"]` {
+		t.Fatalf("opencode max args = %s", got)
+	}
+
+	// Custom model-returned variant succeeds.
+	spCustom := jsonx.NewObject()
+	spCustom.Set("lead", "alma:lead1")
+	spCustom.Set("agent", "opencode")
+	spCustom.Set("model", "custom/think")
+	spCustom.Set("effort", "thinking")
+	spCustom.Set("title", "OC Custom")
+	spCustom.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spCustom); err != nil {
+		t.Fatalf("opencode custom variant: %v", err)
+	}
+	if got := jsonx.MarshalString(f.herdrStarts[len(f.herdrStarts)-1].Val("args")); got != `["--model","custom/think","--variant","thinking"]` {
+		t.Fatalf("opencode custom args = %s", got)
+	}
+
+	// Variant not supported by this model fails with 400 before calling herdr.Start.
+	startsBefore := len(f.herdrStarts)
+	spBadVariant := jsonx.NewObject()
+	spBadVariant.Set("lead", "alma:lead1")
+	spBadVariant.Set("agent", "opencode")
+	spBadVariant.Set("model", "opencode-go/deepseek-v4.1-flash")
+	spBadVariant.Set("effort", "medium")
+	spBadVariant.Set("title", "OC Bad Variant")
+	spBadVariant.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spBadVariant); status(err) != 400 || !strings.Contains(err.Error(), "low, high, max") {
+		t.Fatalf("expected 400 with model efforts, got %v", err)
+	}
+	if len(f.herdrStarts) != startsBefore {
+		t.Fatalf("herdr.Start should not be called on rejected variant")
+	}
+
+	// Non-thinking model (empty efforts) rejects --effort with 400 before calling herdr.Start.
+	spNoEffort := jsonx.NewObject()
+	spNoEffort.Set("lead", "alma:lead1")
+	spNoEffort.Set("agent", "opencode")
+	spNoEffort.Set("model", "other/plain")
+	spNoEffort.Set("effort", "high")
+	spNoEffort.Set("title", "OC Plain")
+	spNoEffort.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spNoEffort); status(err) != 400 || !strings.Contains(err.Error(), "other/plain") {
+		t.Fatalf("expected 400 for non-thinking opencode model, got %v", err)
+	}
+	if len(f.herdrStarts) != startsBefore {
+		t.Fatalf("herdr.Start should not be called on non-thinking model")
+	}
+
+	// Remote computer skips local ModelEfforts catalog and forwards --variant to remote.
+	spRemote := jsonx.NewObject()
+	spRemote.Set("lead", "alma:lead1")
+	spRemote.Set("agent", "opencode")
+	spRemote.Set("computer", "mac1")
+	spRemote.Set("model", "other/plain")
+	spRemote.Set("effort", "max")
+	spRemote.Set("title", "OC Remote")
+	spRemote.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spRemote); err != nil {
+		t.Fatalf("remote opencode: %v", err)
+	}
+	if got := jsonx.MarshalString(f.sentRemote[len(f.sentRemote)-1].Val("args")); got != `["--model","other/plain","--variant","max"]` {
+		t.Fatalf("remote opencode args = %s", got)
+	}
+
+	// When herdr returns an opencode_model RPCError (e.g. cold cache rejected at agent.start),
+	// startHerdr returns 400 instead of adopting the newly opened empty shell pane.
+	f.nextHerdrErr = &RPCError{Code: "opencode_model", Message: "uncached/m has no variant max"}
+	f.nextHerdrShell = true
+	spColdErr := jsonx.NewObject()
+	spColdErr.Set("lead", "alma:lead1")
+	spColdErr.Set("agent", "opencode")
+	spColdErr.Set("model", "uncached/m")
+	spColdErr.Set("effort", "max")
+	spColdErr.Set("title", "OC Cold Err")
+	spColdErr.Set("brief", "go")
+	if _, err := svc.Spawn(ctx, spColdErr); status(err) != 400 || !strings.Contains(err.Error(), "uncached/m has no variant max") {
+		t.Fatalf("expected 400 opencode_model error, got %v", err)
 	}
 }
 
@@ -2192,7 +2346,35 @@ func TestLeadSendAndHandoffEffort(t *testing.T) {
 		t.Fatalf("handoff claude args = %s", got)
 	}
 
+	// Handoff to opencode forwards --variant alongside --model.
+	hoOpencode := jsonx.NewObject()
+	hoOpencode.Set("from", "alma:lead1")
+	toOpencode := jsonx.NewObject()
+	toOpencode.Set("agent", "opencode")
+	toOpencode.Set("model", "opencode-go/deepseek-v4.1-flash")
+	toOpencode.Set("effort", "max")
+	hoOpencode.Set("to", toOpencode)
+	hoOpencode.Set("note", "go")
+	if _, err := svc.Handoff(ctx, hoOpencode); err != nil {
+		t.Fatal(err)
+	}
+	last = f.herdrStarts[len(f.herdrStarts)-1]
+	if got := jsonx.MarshalString(last.Val("args")); got != `["--model","opencode-go/deepseek-v4.1-flash","--variant","max"]` {
+		t.Fatalf("handoff opencode args = %s", got)
+	}
+
 	// Handoff rejects unsupported coding-agent effort / invalid level.
+	hoUnsupported := jsonx.NewObject()
+	hoUnsupported.Set("from", "alma:lead1")
+	toUnsupported := jsonx.NewObject()
+	toUnsupported.Set("agent", "amp")
+	toUnsupported.Set("effort", "high")
+	hoUnsupported.Set("to", toUnsupported)
+	hoUnsupported.Set("note", "go")
+	if _, err := svc.Handoff(ctx, hoUnsupported); err == nil || !strings.Contains(err.Error(), "--effort is not supported for --agent amp") {
+		t.Fatalf("expected handoff unsupported agent error, got %v", err)
+	}
+
 	hoBad := jsonx.NewObject()
 	hoBad.Set("from", "alma:lead1")
 	toBad := jsonx.NewObject()

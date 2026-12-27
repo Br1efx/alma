@@ -72,7 +72,8 @@ type herdrEffortSpec struct {
 	args    func(string) []string
 }
 
-// herdrAgentEfforts mirrors herdr/agent_models.go agentLaunches so `alma lead spawn --agent <coding> --effort <e>`
+// herdrAgentEfforts mirrors herdr/agent_models.go agentLaunches (plus opencode's
+// --variant from herdr/opencode_model.go) so `alma lead spawn --agent <coding> --effort <e>`
 // forwards each agent's native effort flag instead of silently dropping it (Discord: youngw).
 var herdrAgentEfforts = map[string]herdrEffortSpec{
 	"claude":    {[]string{"low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
@@ -82,11 +83,12 @@ var herdrAgentEfforts = map[string]herdrEffortSpec{
 	"agy":       {[]string{"low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
 	"grok":      {[]string{"low", "medium", "high", "xhigh"}, func(e string) []string { return []string{"--reasoning-effort", e} }},
 	"codebuddy": {[]string{"minimal", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
+	"opencode":  {[]string{"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--variant", e} }},
 }
 
-const herdrEffortSupportedList = "alma, claude, codex, pi, omp, agy, grok, codebuddy"
+const herdrEffortSupportedList = "alma, claude, codex, pi, omp, agy, grok, codebuddy, opencode"
 
-func resolveLeadEffort(agent, effort string) ([]string, error) {
+func (s *Service) resolveLeadEffort(ctx context.Context, agent, model, cwd, effort string, remote bool) ([]string, error) {
 	if effort == "" {
 		return nil, nil
 	}
@@ -99,6 +101,25 @@ func resolveLeadEffort(agent, effort string) ([]string, error) {
 	spec, ok := herdrAgentEfforts[agent]
 	if !ok {
 		return nil, errf(400, "--effort is not supported for --agent %s (supported: %s)", agent, herdrEffortSupportedList)
+	}
+	if agent == "opencode" && !remote {
+		if resolver, ok := s.host().(ModelEffortResolver); ok {
+			if modelEfforts, known := resolver.ModelEfforts(ctx, agent, model, cwd); known {
+				if len(modelEfforts) == 0 {
+					if model != "" {
+						return nil, errf(400, "--effort is not supported for opencode model %s", model)
+					}
+					return nil, errf(400, "--effort is not supported for --agent opencode")
+				}
+				if !containsStr(modelEfforts, effort) {
+					if model != "" {
+						return nil, errf(400, "effort for opencode (%s) is %s", model, strings.Join(modelEfforts, ", "))
+					}
+					return nil, errf(400, "effort for opencode is %s", strings.Join(modelEfforts, ", "))
+				}
+				return spec.args(effort), nil
+			}
+		}
 	}
 	if !containsStr(spec.efforts, effort) {
 		return nil, errf(400, "effort for %s is %s", agent, strings.Join(spec.efforts, ", "))
@@ -242,6 +263,15 @@ type FolderProjector interface {
 // with a cached reply.
 type AlmaStatusOpt interface {
 	AlmaStatusOpt(ctx context.Context, id string, includeReply bool) *AlmaStatus
+}
+
+// ModelEffortResolver is an optional Host extension that reports the thinking
+// effort levels a coding agent's model supports on this computer.
+// ok == false means the catalog is unavailable/unknown (fall back to the
+// agent's static list); ok == true with an empty slice means the model or
+// agent does not support thinking effort.
+type ModelEffortResolver interface {
+	ModelEfforts(ctx context.Context, agent, model, cwd string) (efforts []string, ok bool)
 }
 
 // Options is LeadServiceOptions.
@@ -1770,7 +1800,11 @@ func (s *Service) Spawn(ctx context.Context, b *jsonx.Object) (*jsonx.Object, er
 	if effort == "" {
 		effort = trimmed(b.Val("reasoningEffort"))
 	}
-	herdrEffortArgs, err := resolveLeadEffort(agent, effort)
+	effortCwd := cwd
+	if effortCwd == "" && workspace == "" && computer == nil && (leadP.Kind != "herdr" || leadP.ComputerID == "") {
+		effortCwd = leadDesc.cwd
+	}
+	herdrEffortArgs, err := s.resolveLeadEffort(ctx, agent, model, effortCwd, effort, computer != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1960,6 +1994,10 @@ func (s *Service) startHerdr(ctx context.Context, computer *Computer, body *json
 	pane, err := h.Start(ctx, body)
 	if err == nil {
 		return pane, nil
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == "opencode_model" {
+		return "", errf(400, "%s", rpcErr.Message)
 	}
 	msg := err.Error()
 	// A chat that opened but stopped at its trust or sign-in screen is

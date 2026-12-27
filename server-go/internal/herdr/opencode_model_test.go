@@ -467,3 +467,53 @@ func TestOpencodeSwitchesARunningChat(t *testing.T) {
 		t.Fatal(err, g.sent)
 	}
 }
+
+func TestOpencodeModelEfforts(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".config", "opencode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "opencode", "opencode.json"), []byte(`{"model":"fake/fake-a"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	none := ""
+	s := &Service{}
+	s.models.cachePath = func() string { return "" }
+	s.models.roots = func(cwd string) AgentConfigRoots {
+		return AgentConfigRoots{Env: map[string]string{}, Home: home, Cwd: cwd, Managed: &none}
+	}
+
+	// Uncached: returns ok=false.
+	if got, ok := s.OpencodeModelEfforts("", "fake/fake-a"); ok || got != nil {
+		t.Fatalf("uncached = %v, %v; want nil, false", got, ok)
+	}
+
+	// Seed OpenCode 2 models in cache.
+	s.models.cached = map[string]cachedModels{
+		"opencode models": {models: OpencodeListedModels(ocTwoList), at: time.Now()},
+	}
+	if got, ok := s.OpencodeModelEfforts("", "fake/fake-a"); !ok || !reflect.DeepEqual(got, []string{"low", "high"}) {
+		t.Fatalf("fake/fake-a = %v, %v; want [low high], true", got, ok)
+	}
+	// Empty model resolves against opencode.json default model.
+	if got, ok := s.OpencodeModelEfforts("", ""); !ok || !reflect.DeepEqual(got, []string{"low", "high"}) {
+		t.Fatalf("default model = %v, %v; want [low high], true", got, ok)
+	}
+	// Model with no variants returns empty slice, ok=true.
+	if got, ok := s.OpencodeModelEfforts("", "other/plain"); !ok || len(got) != 0 {
+		t.Fatalf("other/plain = %v, %v; want [], true", got, ok)
+	}
+	// Unknown model returns ok=false so caller can fall back to live opencodeStart lookup.
+	if got, ok := s.OpencodeModelEfforts("", "missing/model"); ok || got != nil {
+		t.Fatalf("missing/model = %v, %v; want nil, false", got, ok)
+	}
+
+	// OpenCode 1 (no variants): returns empty slice, ok=true.
+	s.models.cached = map[string]cachedModels{
+		"opencode models": {models: OpencodeListedModels("opencode/big-pickle\n"), at: time.Now()},
+	}
+	if got, ok := s.OpencodeModelEfforts("", "opencode/big-pickle"); !ok || len(got) != 0 {
+		t.Fatalf("opencode 1 = %v, %v; want [], true", got, ok)
+	}
+}
