@@ -374,6 +374,12 @@ func (a *App) rcForget(id string) {
 func (a *App) rcSync() {
 	if a.rc.parent != nil {
 		p := a.rc.parent
+		if p.win != nil {
+			a.win = p.win
+		}
+		if p.post != nil {
+			a.post = p.post
+		}
 		a.themeSetting = p.themeSetting
 		a.settingsTree = p.settingsTree
 		a.launchTree, a.launchTC, a.launchUI = p.launchTree, p.launchTC, p.launchUI

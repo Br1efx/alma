@@ -331,6 +331,9 @@ func New() *App {
 // Attach binds the window the app draws into.
 func (a *App) Attach(w *mygo.Window) {
 	a.win = w
+	for _, k := range a.rc.kids {
+		k.win = w
+	}
 	// Start the UI stall watchdog in all modes (including client-only, where
 	// fa6PowerStart never runs because there is no local backend).
 	uiStallWatchStart()

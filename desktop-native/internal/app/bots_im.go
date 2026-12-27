@@ -7,6 +7,7 @@ package app
 // list (chatview_list.go).
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -202,7 +203,7 @@ func botIMVisible(m *api.Message) bool {
 		m.Role() == "user" && msgMetaBool(m, "personalNudge") || recoveryInjected(m) || n4IsSilentReply(m, false) || y1IsHiddenDuplicateReply(m) {
 		return false
 	}
-	return botIMHasBubble(m) || len(botIMHerdrChats(m)) > 0 || len(botIMWidgets(m)) > 0
+	return botIMHasBubble(m) || botIMHasGenUI(m) || len(botIMHerdrChats(m)) > 0
 }
 
 // botIMWidgets returns the finished generative-UI widget parts carried by a
@@ -219,6 +220,56 @@ func botIMWidgets(m *api.Message) []*api.Part {
 		}
 	}
 	return out
+}
+
+// botIMGenUIPart reports whether pt is a generative UI tool call
+// (widgetRenderer, pieChart, barChart) that draws in the stream.
+func botIMGenUIPart(pt *api.Part) bool {
+	if !pt.IsTool() {
+		return false
+	}
+	name := msgToolName(pt)
+	if !bpgIsTool(name) {
+		return false
+	}
+	if name != "widgetRenderer" {
+		return true
+	}
+	if !bpgStreaming(pt) {
+		return true
+	}
+	raw := bytes.TrimSpace(pt.Input)
+	if len(raw) > 2 && !bytes.Equal(raw, []byte("null")) {
+		return true
+	}
+	return len(pt.Raw) > 0 && bytes.Contains(pt.Raw, []byte(`"args"`))
+}
+
+// botIMHasGenUI reports whether an assistant reply carries generative UI
+// parts (widgetRenderer, pieChart, barChart) to show under its bubble.
+func botIMHasGenUI(m *api.Message) bool {
+	if m == nil || m.Role() != "assistant" {
+		return false
+	}
+	for i := range m.Message.Parts {
+		if botIMGenUIPart(&m.Message.Parts[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// botIMGenUI draws an assistant message's generative UI parts (widgetRenderer,
+// pieChart, barChart) under its bubble, matching Alma's chat list
+// (GitHub: #646).
+func (a *App) botIMGenUI(c *ui.Context, p *theme.Palette, m *api.Message) {
+	for i := range m.Message.Parts {
+		pt := &m.Message.Parts[i]
+		if !botIMGenUIPart(pt) {
+			continue
+		}
+		a.bpGenUI(c, p, m, pt)
+	}
 }
 
 // botIMHerdrChats is the herdr chats a bot's reply carries cards for: the
@@ -521,8 +572,12 @@ func (a *App) botIMRowView(c *ui.Context, p *theme.Palette, ts *threadState, r *
 			if !r.s.self {
 				widgets = botIMWidgets(r.msg)
 			}
+			genUI := !r.s.self && botIMHasGenUI(r.msg)
 			named := r.head && !r.s.self && !r.dm && r.s.name != ""
-			if herdrChats || len(widgets) > 0 || named && r.s.ran != "" {
+			if genUI && len(widgets) == 0 {
+				col.Grow(1)
+			}
+			if herdrChats || genUI || named && r.s.ran != "" {
 				col.AlignItems(ui.Start) // the cards' or the name's width doesn't stretch a short bubble
 			}
 			col.Children(func() {
@@ -548,22 +603,26 @@ func (a *App) botIMRowView(c *ui.Context, p *theme.Palette, ts *threadState, r *
 					}
 					return 0
 				}()
-				if len(widgets) > 0 {
-					cardW := float32(600)
-					if avail > 0 {
-						w := avail * botIMBodyPct(r) / 100
-						if !r.dm {
-							w -= botIMAvatar + botIMAvatarGap
+				if genUI {
+					if len(widgets) > 0 {
+						cardW := float32(600)
+						if avail > 0 {
+							w := avail * botIMBodyPct(r) / 100
+							if !r.dm {
+								w -= botIMAvatar + botIMAvatarGap
+							}
+							if w > 0 {
+								cardW = min(w, 680)
+							}
 						}
-						if w > 0 {
-							cardW = min(w, 680)
-						}
+						ui.Column(c.Key("im-widgets")).Width(cardW).MaxWidthPercent(100).Margin(under, 0, 0, 0).Gap(chatBlock).Children(func() {
+							a.botIMGenUI(c, p, r.msg)
+						})
+					} else {
+						ui.Column(c.Key("im-genui")).AlignSelf(ui.Stretch).FillWidth().Margin(under, 0, 0, 0).Gap(chatBlock).Children(func() {
+							a.botIMGenUI(c, p, r.msg)
+						})
 					}
-					ui.Column(c.Key("im-widgets")).Width(cardW).MaxWidthPercent(100).Margin(under, 0, 0, 0).Gap(chatBlock).Children(func() {
-						for _, pt := range widgets {
-							a.bpGenUI(c, p, r.msg, pt)
-						}
-					})
 					under = chatBlock
 				}
 				// The herdr chats the reply handed work to or points at: their
@@ -762,6 +821,9 @@ func botIMBodyPct(r *botIMRow) float32 {
 	}
 	if len(botIMWidgets(r.msg)) > 0 {
 		return 92
+	}
+	if botIMHasGenUI(r.msg) {
+		return 100
 	}
 	for i := range r.msg.Message.Parts {
 		pt := &r.msg.Message.Parts[i]

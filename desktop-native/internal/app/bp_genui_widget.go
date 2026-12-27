@@ -12,6 +12,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -56,6 +57,7 @@ type bpgWidget struct {
 	prompt func(string)
 
 	view     *mygo.WebView
+	win      *mygo.Window // window view was created (or attempted) on
 	creating bool
 	gone     bool
 	pending  string // a document to load once the view exists
@@ -196,7 +198,12 @@ func bpgLoadingBox(c *ui.Context, p *theme.Palette, since time.Time) {
 func (w *bpgWidget) sync(p *theme.Palette, streaming bool) {
 	a, html := w.a, w.html
 	t := a.bpgTheme(p)
-	if a.win != nil && w.view == nil && !w.creating && html != "" {
+	// Recover if the host window was recreated (e.g. tray restore on Windows)
+	// or the embedded web view was destroyed with its old window.
+	if (w.view != nil && w.view.IsDestroyed()) || (w.win != nil && a.win != nil && w.win != a.win) {
+		w.resetView()
+	}
+	if a.win != nil && !a.win.IsDestroyed() && w.view == nil && !w.creating && w.win != a.win && html != "" {
 		w.create()
 	}
 	// The first streaming update loads the shell document.
@@ -257,12 +264,28 @@ func (w *bpgWidget) sync(p *theme.Palette, streaming bool) {
 	}
 }
 
+// resetView drops a destroyed or stale-window web view so sync recreates it on
+// the current live window. UI thread.
+func (w *bpgWidget) resetView() {
+	if w.view != nil {
+		v := w.view
+		w.view = nil
+		if !v.IsDestroyed() {
+			go v.Destroy()
+		}
+	}
+	if w.stop != nil {
+		close(w.stop)
+		w.stop = nil
+	}
+	w.q, w.win, w.creating = nil, nil, false
+	w.loaded, w.height, w.pending = false, 0, ""
+	w.fullHTML, w.shellInit, w.usedStreaming, w.scriptsRun, w.lastSent = "", false, false, false, ""
+}
+
 // load replaces the page (srcdoc = doc): not loaded, no height yet.
 func (w *bpgWidget) load(doc string) {
 	w.loaded, w.height = false, 0
-	if w.a.win == nil {
-		return
-	}
 	if w.view == nil {
 		w.pending = doc
 		return
@@ -300,6 +323,7 @@ func (w *bpgWidget) do(fn func()) {
 // in order and drains the outbox.
 func (w *bpgWidget) create() {
 	w.creating = true
+	w.win = w.a.win
 	w.q, w.stop = make(chan func(), 64), make(chan struct{})
 	a, win, q, stop := w.a, w.a.win, w.q, w.stop
 	go func() {
@@ -314,6 +338,12 @@ func (w *bpgWidget) create() {
 			ScrollToContainer: true,
 		})
 		if err != nil {
+			log.Printf("genui widget %s: NewWebView: %v", w.key, err)
+			a.update(func() {
+				if w.win == win {
+					w.creating = false
+				}
+			})
 			return
 		}
 		pg := v.Page()
@@ -340,10 +370,11 @@ func (w *bpgWidget) create() {
 			return nil
 		})
 		a.update(func() {
-			if w.gone {
+			if w.gone || w.win != win {
 				v.Destroy()
 				return
 			}
+			w.creating = false
 			w.view = v
 			if w.pending != "" {
 				doc := w.pending

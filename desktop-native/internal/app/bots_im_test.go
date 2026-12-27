@@ -1011,3 +1011,167 @@ func TestBotIMAttemptCompletion(t *testing.T) {
 		t.Errorf("silent sentinel leaked into Bot IM stream: %q", texts)
 	}
 }
+
+// TestBotIMGenerativeUI verifies that widgetRenderer, pieChart and barChart
+// tool parts render in Bot IM threads (Alma's default main conversation, bot
+// DMs and bot rooms), both locally and on remote chat Apps (GitHub: #646).
+func TestBotIMGenerativeUI(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const thread = "th_dm_genui"
+
+	withTextAndWidget := botIMMsgAt(t, "a1", "assistant", base.Add(10*time.Second),
+		map[string]any{"type": "text", "text": "Here is the interactive dashboard."},
+		map[string]any{
+			"type":       "tool-widgetRenderer",
+			"toolCallId": "call-w1",
+			"state":      "output-available",
+			"input": map[string]any{
+				"title":       "Cluster Load",
+				"description": "Live node utilization breakdown",
+				"html":        "<div><b>82%</b> CPU</div>",
+			},
+			"output": map[string]any{"rendered": true},
+		},
+	)
+	widgetOnly := botIMMsgAt(t, "a2", "assistant", base.Add(20*time.Second),
+		map[string]any{
+			"type":       "tool-widgetRenderer",
+			"toolCallId": "call-w2",
+			"state":      "output-available",
+			"input": map[string]any{
+				"title":       "Standalone Widget",
+				"description": "Rendered without accompanying text",
+				"html":        "<svg width=\"100\" height=\"40\"></svg>",
+			},
+			"output": map[string]any{"rendered": true},
+		},
+	)
+	withChart := botIMMsgAt(t, "a3", "assistant", base.Add(30*time.Second),
+		map[string]any{
+			"type":       "tool-pieChart",
+			"toolCallId": "call-p1",
+			"state":      "output-available",
+			"input": map[string]any{
+				"title":       "Traffic Split",
+				"description": "Requests by region",
+				"data": []any{
+					map[string]any{"label": "US-East", "value": 60},
+					map[string]any{"label": "EU-West", "value": 40},
+				},
+			},
+			"output": map[string]any{"rendered": true},
+		},
+	)
+	emptyWidget := botIMMsgAt(t, "a4", "assistant", base.Add(40*time.Second),
+		map[string]any{
+			"type":       "tool-widgetRenderer",
+			"toolCallId": "call-empty",
+			"state":      "input-streaming",
+			"input":      map[string]any{},
+		},
+	)
+	userWithTool := botIMMsgAt(t, "u2", "user", base.Add(50*time.Second),
+		map[string]any{
+			"type":       "tool-widgetRenderer",
+			"toolCallId": "call-user",
+			"state":      "output-available",
+			"input":      map[string]any{"title": "Never Shown", "html": "<p>no</p>"},
+		},
+	)
+
+	if !botIMVisible(&widgetOnly) {
+		t.Fatal("widget-only assistant reply was dropped by botIMVisible")
+	}
+	if !botIMVisible(&withChart) {
+		t.Fatal("chart-only assistant reply was dropped by botIMVisible")
+	}
+	if botIMVisible(&emptyWidget) {
+		t.Fatal("empty streaming widgetRenderer with no text should stay hidden")
+	}
+	if botIMVisible(&userWithTool) {
+		t.Fatal("user message with only a tool part should stay hidden")
+	}
+	if pct := botIMBodyPct(&botIMRow{msg: &withTextAndWidget}); pct != 92 {
+		t.Fatalf("message with widgetRenderer got body pct %v, want 92", pct)
+	}
+	if pct := botIMBodyPct(&botIMRow{msg: &withChart}); pct != 100 {
+		t.Fatalf("message with pieChart got body pct %v, want 100", pct)
+	}
+
+	// Verify both local Bot DM and a remote chat App (rc.parent != nil).
+	for _, remote := range []bool{false, true} {
+		name := "local"
+		if remote {
+			name = "remote"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := New()
+			t.Cleanup(a.Close)
+			if remote {
+				parent := New()
+				t.Cleanup(parent.Close)
+				a.rc.parent = parent
+				a.rc.host = "host-linux"
+			}
+			a.botsEnsureMaps()
+			a.bots.bots = []api.BotProfile{{ID: "alma", Slug: "alma", Name: "Alma", Color: "#d97757", IsDefault: true, DmThreadID: ptr(thread)}}
+			a.current = thread
+			if !a.botIMThread(thread) {
+				t.Fatal("expected default bot DM to use Bot IM stream")
+			}
+
+			ts := a.state(thread)
+			ts.data = &api.ThreadWithMessages{Thread: api.Thread{ID: thread, Title: "Alma"}}
+			ts.data.Messages = []api.Message{
+				botIMMsgAt(t, "u1", "user", base, map[string]any{"type": "text", "text": "show stats"}),
+				withTextAndWidget,
+				widgetOnly,
+				withChart,
+				emptyWidget,
+				userWithTool,
+			}
+
+			tt := botIMTester(t, a, ts, false, false, 1200)
+			botIMPump(tt)
+			texts := tt.Texts()
+
+			for _, want := range []string{
+				"Here is the interactive dashboard.",
+				"Cluster Load",
+				"Live node utilization breakdown",
+				"Standalone Widget",
+				"Rendered without accompanying text",
+				"Traffic Split",
+				"US-East",
+			} {
+				if !tt.HasText(want) {
+					t.Errorf("%s: expected %q in Bot IM stream, got: %q", name, want, texts)
+				}
+			}
+			if tt.HasText("Never Shown") {
+				t.Errorf("%s: user tool part should not render: %q", name, texts)
+			}
+			// Loading placeholder should be shown for both widgets while headless.
+			hasPhrase := false
+			for _, ph := range bpgPhrases {
+				if tt.HasText(ph) {
+					hasPhrase = true
+					break
+				}
+			}
+			if !hasPhrase {
+				t.Errorf("%s: expected widget loading placeholder in Bot IM stream, got: %q", name, texts)
+			}
+			// Widgets must be registered in bpg state for this App.
+			if got := len(a.bpg().widgets); got != 2 {
+				t.Errorf("%s: bpg widgets count = %d, want 2", name, got)
+			}
+			// Short text bubble above the widget must still hug its text width, not stretch to 100%.
+			if r, ok := tt.Find("Here is the interactive dashboard."); !ok {
+				t.Errorf("%s: missing text bubble", name)
+			} else if r.W > 500 {
+				t.Errorf("%s: short text bubble stretched too wide: %.0f", name, r.W)
+			}
+		})
+	}
+}

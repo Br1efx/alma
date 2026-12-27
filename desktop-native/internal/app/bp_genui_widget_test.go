@@ -54,3 +54,40 @@ func TestBpgPartKeyPerMessage(t *testing.T) {
 		t.Fatalf("key not stable: %q vs %q", k, again)
 	}
 }
+
+// TestBpgLoadKeepsPendingBeforeWindow verifies that loading a widget document
+// before a window is attached retains w.pending instead of dropping the HTML,
+// and that Attach / rcSync keep remote chat Apps pointing at the parent's
+// current window.
+func TestBpgLoadKeepsPendingBeforeWindow(t *testing.T) {
+	parent := New()
+	t.Cleanup(parent.Close)
+	kid := New()
+	t.Cleanup(kid.Close)
+	kid.rc.parent = parent
+	kid.rc.host = "host-1"
+	parent.rc.kids = map[string]*App{"host-1": kid}
+
+	// Simulate post function updated on parent; rcSync must mirror it.
+	called := false
+	parent.post = func(fn func()) { called = true; fn() }
+	kid.rcSync()
+	if kid.post == nil {
+		t.Fatal("rcSync did not sync parent post to remote kid")
+	}
+	kid.post(func() {})
+	if !called {
+		t.Fatal("remote kid post did not invoke parent post")
+	}
+
+	// Loading before a window exists must preserve w.pending so the document
+	// loads once the web view is created.
+	w := &bpgWidget{a: kid, key: "k-pending", html: "<div>hello</div>"}
+	w.sync(paletteLight, false)
+	if w.pending == "" {
+		t.Fatal("expected w.pending to hold full document when window is not yet attached")
+	}
+	if w.fullHTML != "<div>hello</div>" {
+		t.Fatalf("fullHTML = %q, want %q", w.fullHTML, "<div>hello</div>")
+	}
+}
