@@ -153,45 +153,6 @@ export function buildEffectiveMessages(rows: CompactionViewRow[]): UIMessage[] {
 }
 
 /**
- * True when a UIMessage part is a completed native agent compaction event
- * (e.g. Codex ACP's `Compact conversation` tool call in `output-available` state).
- */
-export function isCompletedNativeCompactionPart(part: unknown): boolean {
-    if (!part || typeof part !== 'object') return false;
-    const p = part as { type?: unknown; toolName?: unknown; state?: unknown };
-    if (p.state !== 'output-available' || typeof p.type !== 'string') return false;
-    let name = '';
-    if (p.type === 'dynamic-tool') {
-        name = typeof p.toolName === 'string' ? p.toolName : '';
-    } else if (p.type.startsWith('tool-')) {
-        name = typeof p.toolName === 'string' && p.toolName ? p.toolName : p.type.slice('tool-'.length);
-    } else {
-        return false;
-    }
-    return name.trim().toLowerCase() === 'compact conversation';
-}
-
-/**
- * Trim `effectiveMessages` to only the portion AFTER the latest completed
- * native agent compaction marker (for ACP fallback context-usage estimation).
- * Returns the input unchanged when no completed marker exists.
- */
-export function sliceAfterNativeCompaction(messages: UIMessage[]): UIMessage[] {
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const msg = messages[i];
-        if (msg.role !== 'assistant' || !Array.isArray(msg.parts)) continue;
-        for (let j = msg.parts.length - 1; j >= 0; j--) {
-            if (isCompletedNativeCompactionPart(msg.parts[j])) {
-                const tailParts = msg.parts.slice(j + 1);
-                const after = messages.slice(i + 1);
-                return tailParts.length > 0 ? [{ ...msg, parts: tailParts }, ...after] : after;
-            }
-        }
-    }
-    return messages;
-}
-
-/**
  * Which stored rows a compaction marks, as database ids: rows folded whole
  * into the summary get `isCompacted`, a row split inside its parts gets
  * `compactedPartsBefore`. `compactedDbIds` (both kinds, in row order of each

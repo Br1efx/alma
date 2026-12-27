@@ -592,66 +592,6 @@ func textTokens(s string) int {
 	return compaction.EstimateTokensFromText(s)
 }
 
-// isCompletedNativeCompactionPart mirrors compaction-view.ts
-// isCompletedNativeCompactionPart: a completed native agent compaction tool
-// part (e.g. Codex ACP's `Compact conversation` in `output-available` state).
-func isCompletedNativeCompactionPart(p any) bool {
-	o, ok := jsonx.AsObject(p)
-	if !ok {
-		return false
-	}
-	if state, _ := o.Val("state").(string); state != "output-available" {
-		return false
-	}
-	typ, ok := o.Val("type").(string)
-	if !ok {
-		return false
-	}
-	var name string
-	switch {
-	case typ == "dynamic-tool":
-		name, _ = o.Val("toolName").(string)
-	case strings.HasPrefix(typ, "tool-"):
-		if n, _ := o.Val("toolName").(string); n != "" {
-			name = n
-		} else {
-			name = typ[len("tool-"):]
-		}
-	default:
-		return false
-	}
-	return strings.EqualFold(jsonx.TrimJS(name), "compact conversation")
-}
-
-// sliceAfterNativeCompaction mirrors compaction-view.ts
-// sliceAfterNativeCompaction: drops messages and parts up to and including the
-// latest completed native agent compaction marker when estimating an ACP
-// session's fallback context usage.
-func sliceAfterNativeCompaction(messages []*effMsg) []*effMsg {
-	for i := len(messages) - 1; i >= 0; i-- {
-		m := messages[i]
-		if m.role != "assistant" || !m.hasParts {
-			continue
-		}
-		for j := len(m.parts) - 1; j >= 0; j-- {
-			if isCompletedNativeCompactionPart(m.parts[j]) {
-				tail := m.parts[j+1:]
-				after := messages[i+1:]
-				if len(tail) > 0 {
-					c := *m
-					c.parts = tail
-					out := make([]*effMsg, 0, 1+len(after))
-					out = append(out, &c)
-					out = append(out, after...)
-					return out
-				}
-				return after
-			}
-		}
-	}
-	return messages
-}
-
 // estimate is estimateTotalContextTokens("", messages).
 func estimate(messages []*effMsg) (int, error) {
 	total := 50
@@ -1084,26 +1024,19 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 			}
 		}
 	}
-	isAcp := false
-	if rawAcp, hasAcp := gauge.Get("isAcp"); hasAcp {
-		isAcp = jsonx.Truthy(rawAcp)
-	} else {
-		var ptype sql.NullString
-		if db.QueryRowContext(ctx, `SELECT type FROM providers WHERE id = ?`, providerID).Scan(&ptype) == nil && ptype.String == "acp" {
-			isAcp = true
-		}
-	}
-	estMessages := effective
-	if isAcp {
-		estMessages = sliceAfterNativeCompaction(effective)
-	}
 	// Node estimates only without usage, but the estimator's throws are
 	// read either way here: deferring more is safe, answering less is not.
-	est, err := estimate(estMessages)
+	est, err := estimate(effective)
 	if err != nil {
 		return err
 	}
 	if !found {
+		// An agent keeps its own context: what it compacted away is gone.
+		if rest, ok := sinceAgentCompaction(effective); ok && agentProvider(r.Context(), db, providerID) {
+			if est, err = estimate(rest); err != nil {
+				return err
+			}
+		}
 		total = jsRound((float64(est) + overhead) * ratio)
 	}
 	percent := 0.0

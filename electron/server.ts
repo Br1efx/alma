@@ -2,6 +2,7 @@
 // Patch ws.WebSocket for proxy support BEFORE discord.js loads (it captures ws.WebSocket at import time)
 import { gateTurnToolSet, turnCatalogForChosen, turnChosenToolKeys } from './turn-tool-set';
 import { afterActive, userWaitState } from './user-wait';
+import { messagesSinceAgentCompaction } from './agent-compaction';
 import { eventLoopBlockedMsSince, startEventLoopLagMonitor } from './eventLoopLag';
 import {
     DEFAULT_TOOL_EXECUTION_TIMEOUT_MS,
@@ -535,7 +536,7 @@ import {
     recordRejection,
     recordReportedContextWindow,
 } from './contextLimits';
-import { buildEffectiveMessages, planCompactionMarks, sliceAfterNativeCompaction } from './compaction-view';
+import { buildEffectiveMessages, planCompactionMarks } from './compaction-view';
 import { applyToolOutputsCleared } from './tool-output-clearing';
 import { memoryAnchorsFromMessages } from './memory-chronology';
 import {
@@ -19057,15 +19058,12 @@ Write it in the same language as the user's message (or the agent's reply if the
             // available. The rows are only part of the wire: add the system prompt
             // and tool definitions measured at this thread's last generation.
             if (totalTokens === undefined) {
-                // For an ACP session whose agent compacted natively mid-turn
-                // (e.g. Codex ACP `Compact conversation`), exclude pre-compaction
-                // messages and parts so an interrupted session without stored usage
-                // does not sum all compacted history into 500%+ readings.
-                const isAcp = databaseService.getProviderByIdFromDatabaseOnly(parsed.providerId)?.type === 'acp';
-                const messagesForEstimate = isAcp ? sliceAfterNativeCompaction(effectiveMessages) : effectiveMessages;
                 // Scaled by this thread's measured wire/estimate ratio, or a fresh
                 // summary reads 45% and the next real request lands at 90%.
-                totalTokens = Math.round((estimateTotalContextTokens('', messagesForEstimate) + this.fixedOverheadFor(threadId)) * this.wireRatioFor(threadId));
+                // An agent keeps its own context: what it compacted away is gone.
+                const counted =
+                    databaseService.getProviderByIdFromDatabaseOnly(parsed.providerId)?.type === 'acp' ? messagesSinceAgentCompaction(effectiveMessages) : effectiveMessages;
+                totalTokens = Math.round((estimateTotalContextTokens('', counted) + this.fixedOverheadFor(threadId)) * this.wireRatioFor(threadId));
             }
 
             const usagePercent = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
@@ -21747,7 +21745,6 @@ Write it in the same language as the user's message (or the agent's reply if the
                         const capabilities = await resolveModelCapabilities(providerId, modelId, { forApiResponse: false, threadId });
                         const contextWindow = effectiveContextWindow(contextLimitKey(providerId, modelId), capabilities.contextWindow);
                         const acpLive = acpSessionManager.getLiveContextUsage(threadId, providerId, modelId);
-                        const isAcp = databaseService.getProviderByIdFromDatabaseOnly(providerId)?.type === 'acp';
                         return res.json({
                             contextWindow,
                             compactWindow: this.acpCompactWindowFor(providerId, modelId, contextWindow, threadId),
@@ -21756,7 +21753,6 @@ Write it in the same language as the user's message (or the agent's reply if the
                             wireRatio: this.wireRatioFor(threadId),
                             hostZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
                             outputReserve: gaugeOutputReserve(capabilities.maxOutputTokens),
-                            isAcp,
                             ...(acpLive ? { acpContextUsed: acpLive.used, acpContextInflight: acpLive.inflight } : {}),
                         });
                     }
@@ -26310,23 +26306,25 @@ Write it in the same language as the user's message (or the agent's reply if the
             const sqlite = databaseService.getSqlite();
             if (!sqlite) return;
 
-            // Find messages with stuck tool, reasoning, or text streaming states.
-            // Use COALESCE(updated_at, created_at) so long-running turns created
-            // hours before a crash (still written seconds before exit) are caught,
-            // plus any thread still marked generating within the recovery window.
-            const cutoffTime = new Date(Date.now() - INTERRUPTED_TOOL_WINDOW_MS).toISOString();
-            const stuckCutoffTime = new Date(Date.now() - STUCK_GENERATION_WINDOW_MS).toISOString();
+            // Find messages with stuck tool, reasoning or text states: recent ones (within the last
+            // 30 minutes), and those of a thread still marked generating however old they are — a
+            // reply's row is created when its turn starts, and a turn can run for hours (#652).
+            // Same as the Go server's staleRowsSQL (server-go/internal/startup).
+            const cutoffTime = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+            const unfinishedPart = `(m.message LIKE '%"state":"input-available"%'
+                        OR m.message LIKE '%"state":"input-streaming"%'
+                        OR m.message LIKE '%"state":"streaming"%')`;
             const rows = sqlite
                 .prepare(
-                    `SELECT id, message FROM chat_messages
-                     WHERE (message LIKE '%"state":"input-available"%'
-                        OR message LIKE '%"state":"input-streaming"%'
-                        OR ((message LIKE '%"type":"reasoning"%' OR message LIKE '%"type":"text"%') AND message LIKE '%"state":"streaming"%'))
-                        AND (COALESCE(updated_at, created_at) > ?
-                             OR thread_id IN (SELECT id FROM chat_threads WHERE prompt_app_id IS NULL AND is_generating = 1 AND updated_at > ?))
-                     ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 100`
+                    `SELECT id, message FROM (
+                     SELECT m.id, m.message, m.created_at, 0 AS place FROM chat_threads t CROSS JOIN chat_messages m ON m.thread_id = t.id
+                        WHERE t.is_generating = 1 AND m.created_at <= ? AND ${unfinishedPart}
+                     UNION ALL
+                     SELECT m.id, m.message, m.created_at, 1 FROM chat_messages m
+                        WHERE m.created_at > ? AND ${unfinishedPart})
+                     ORDER BY place, created_at DESC LIMIT 100`
                 )
-                .all(cutoffTime, stuckCutoffTime) as Array<{ id: string; message: string }>;
+                .all(cutoffTime, cutoffTime) as Array<{ id: string; message: string }>;
 
             let fixed = 0;
             for (const row of rows) {

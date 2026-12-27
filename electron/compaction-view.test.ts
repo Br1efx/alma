@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { UIMessage } from 'ai';
-import { busyDispatchNote, buildEffectiveMessages, formatSentAtLocal, isCompletedNativeCompactionPart, sliceAfterNativeCompaction } from './compaction-view';
-import { estimateTotalContextTokens } from './token-counter';
+import { busyDispatchNote, buildEffectiveMessages, formatSentAtLocal } from './compaction-view';
 
 function row(id: string, role: UIMessage['role'], text: string, metadata?: Record<string, unknown>) {
     return {
@@ -347,50 +346,5 @@ describe('buildEffectiveMessages: a message sent mid-turn before its run is know
     it('says nothing once it was handed back to the main conversation', () => {
         const out = buildEffectiveMessages([row('u2', 'user', 'second thing', { steering: true, personalBusy: false })]);
         expect(out[0].parts).toHaveLength(1);
-    });
-});
-
-describe('sliceAfterNativeCompaction', () => {
-    it('recognizes completed native Compact conversation parts and ignores incomplete/failed ones', () => {
-        expect(isCompletedNativeCompactionPart({ type: 'dynamic-tool', toolName: 'Compact conversation', state: 'output-available' })).toBe(true);
-        expect(isCompletedNativeCompactionPart({ type: 'tool-Compact conversation', state: 'output-available' })).toBe(true);
-        expect(isCompletedNativeCompactionPart({ type: 'dynamic-tool', toolName: 'Compact conversation', state: 'input-available' })).toBe(false);
-        expect(isCompletedNativeCompactionPart({ type: 'dynamic-tool', toolName: 'Compact conversation', state: 'output-error' })).toBe(false);
-        expect(isCompletedNativeCompactionPart({ type: 'tool-Bash', toolName: 'Bash', state: 'output-available' })).toBe(false);
-    });
-
-    it('drops earlier messages and pre-compaction parts inside a multi-compaction ACP turn', () => {
-        const makeConversation = (preSize: number): UIMessage[] => [
-            { id: 'u0', role: 'user', parts: [{ type: 'text', text: 'earlier '.repeat(500) }] },
-            {
-                id: 'a1',
-                role: 'assistant',
-                parts: [
-                    { type: 'step-start' },
-                    { type: 'tool-Bash', toolCallId: 'c1', state: 'output-available', output: 'x'.repeat(preSize) },
-                    { type: 'dynamic-tool', toolName: 'Compact conversation', toolCallId: 'cmp1', state: 'output-available', output: 'ok' },
-                    { type: 'tool-Bash', toolCallId: 'c2', state: 'output-available', output: 'y'.repeat(preSize) },
-                    { type: 'tool-Compact conversation', toolCallId: 'cmp2', state: 'output-available', output: 'ok' },
-                    { type: 'tool-Bash', toolCallId: 'c3', state: 'output-available', output: 'z'.repeat(2_000) },
-                    { type: 'dynamic-tool', toolName: 'Compact conversation', toolCallId: 'cmp-err', state: 'output-error', errorText: 'failed' },
-                    { type: 'text', text: 'post-compaction tail' },
-                ] as unknown as UIMessage['parts'],
-            },
-            { id: 'u2', role: 'user', parts: [{ type: 'text', text: 'follow up' }] },
-        ];
-
-        const small = sliceAfterNativeCompaction(makeConversation(10_000));
-        const huge = sliceAfterNativeCompaction(makeConversation(400_000));
-        expect(small.map(m => m.id)).toEqual(['a1', 'u2']);
-        expect(small[0].parts).toHaveLength(3); // c3, failed cmp-err, post-compaction text
-        expect(estimateTotalContextTokens('', huge)).toBe(estimateTotalContextTokens('', small));
-    });
-
-    it('returns messages unchanged when no completed native compaction marker exists', () => {
-        const msgs: UIMessage[] = [
-            { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'hi' }] },
-            { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'hello' }] },
-        ];
-        expect(sliceAfterNativeCompaction(msgs)).toBe(msgs);
     });
 });
