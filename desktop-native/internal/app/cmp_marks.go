@@ -253,7 +253,14 @@ func hdcTokens(text string, builtins, own []herdr.SlashCommand, sigil string, me
 		if prev, _ := utf8.DecodeLastRuneInString(text[:st]); st > 0 && !unicode.IsSpace(prev) {
 			continue
 		}
-		name := strings.TrimRight(text[st+len(lead):en], ".,;:!?)，。；：！？、）")
+		name := text[st+len(lead) : en]
+		for name != "" && !has(mentions, name) {
+			r, w := utf8.DecodeLastRuneInString(name)
+			if !strings.ContainsRune(".,;:!?)，。；：！？、）", r) {
+				break
+			}
+			name = name[:len(name)-w]
+		}
 		if name != "" && has(mentions, name) {
 			out = append(out, [2]int{st, st + len(lead) + len(name)})
 			at = st + len(lead) + len(name)

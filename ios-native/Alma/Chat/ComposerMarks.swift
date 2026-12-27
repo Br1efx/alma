@@ -68,13 +68,27 @@ enum ComposerMarks {
         var from = text.startIndex
         while let at = text[from...].firstIndex(of: sigil) {
             let after = text.index(after: at)
-            from = text[after...].firstIndex { !($0.isASCII && ($0.isLetter || $0.isNumber || "_:.-".contains($0))) } ?? text.endIndex
-            guard at == text.startIndex || text[text.index(before: at)].isWhitespace else { continue }
-            // A sentence's own full stop or colon is none of the name's.
-            var end = from
-            while end > after, ".:".contains(text[text.index(before: end)]) { end = text.index(before: end) }
-            if mentions.contains(where: { AgentCommand.mentionText($0.name, sigil: sigil) == text[at..<end] }) {
-                out.append(badge(at..<end, in: text))
+            if sigil == "$" {
+                from = text[after...].firstIndex(where: \.isWhitespace) ?? text.endIndex
+                guard at == text.startIndex || text[text.index(before: at)].isWhitespace else { continue }
+                var end = from
+                while end > after, !mentions.contains(where: { AgentCommand.mentionText($0.name, sigil: sigil) == text[at..<end] }) {
+                    let prev = text.index(before: end)
+                    guard ".,;:!?)，。；：！？、）".contains(text[prev]) else { break }
+                    end = prev
+                }
+                if end > after, mentions.contains(where: { AgentCommand.mentionText($0.name, sigil: sigil) == text[at..<end] }) {
+                    out.append(badge(at..<end, in: text))
+                }
+            } else {
+                from = text[after...].firstIndex { !($0.isASCII && ($0.isLetter || $0.isNumber || "_:.-".contains($0))) } ?? text.endIndex
+                guard at == text.startIndex || text[text.index(before: at)].isWhitespace else { continue }
+                // A sentence's own full stop or colon is none of the name's.
+                var end = from
+                while end > after, ".:".contains(text[text.index(before: end)]) { end = text.index(before: end) }
+                if mentions.contains(where: { AgentCommand.mentionText($0.name, sigil: sigil) == text[at..<end] }) {
+                    out.append(badge(at..<end, in: text))
+                }
             }
         }
         return out

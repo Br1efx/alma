@@ -6,6 +6,8 @@ package herdr
 import (
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yetone/alma/desktop-native/internal/lazyre"
 )
@@ -279,6 +281,20 @@ func agentSlashCommands(agent string) []SlashCommand {
 
 var reCommandName = lazyre.New(`^[\w:.@-]+$`)
 
+// isSkillMentionName is a non-empty single-token skill name (no whitespace or
+// control characters), so Codex skills like "demo[one]" survive parsing.
+func isSkillMentionName(name string) bool {
+	if name == "" || !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseSlashCommands is parseSlashCommands, given the "commands" array.
 func ParseSlashCommands(v any) []SlashCommand {
 	list, _ := v.([]any)
@@ -288,16 +304,21 @@ func ParseSlashCommands(v any) []SlashCommand {
 		if !ok {
 			continue
 		}
+		source := "command"
+		if s, _ := m["source"].(string); s == "skill" || s == "prompt" || s == "agent" {
+			source = s
+		}
 		name, _ := m["name"].(string)
-		if !reCommandName.MatchString(name) {
+		if source == "skill" {
+			if !isSkillMentionName(name) {
+				continue
+			}
+		} else if !reCommandName.MatchString(name) {
 			continue
 		}
-		c := SlashCommand{Name: name, Source: "command"}
+		c := SlashCommand{Name: name, Source: source}
 		c.Description, _ = m["description"].(string)
 		c.Hint, _ = m["hint"].(string)
-		if s, _ := m["source"].(string); s == "skill" || s == "prompt" || s == "agent" {
-			c.Source = s
-		}
 		out = append(out, c)
 	}
 	return out
@@ -346,10 +367,34 @@ func MentionQuery(text string) (query string, at int, ok bool) {
 	return MentionQueryOf("$", text)
 }
 
-// MentionQueryOf is MentionQuery for sigil ("$" or "@"): an "@name" at the
-// end of text, after a space or at its start, as Claude Code's composer
-// lists its subagents on "@" (a mail address's "@" is not one).
+// MentionQueryOf is MentionQuery for sigil ("$" or "@"): a "$name" or "@name"
+// at the end of text, after whitespace or at its start (a mail address's "@"
+// or mid-word "$" is not one). Codex's "$" allows any non-whitespace query
+// characters so skill names like "demo[one]" do not close the picker.
 func MentionQueryOf(sigil, text string) (query string, at int, ok bool) {
+	if sigil == "$" {
+		if text == "" {
+			return "", 0, false
+		}
+		if r, _ := utf8.DecodeLastRuneInString(text); unicode.IsSpace(r) {
+			return "", 0, false
+		}
+		start := 0
+		if i := strings.LastIndexFunc(text, unicode.IsSpace); i >= 0 {
+			_, w := utf8.DecodeRuneInString(text[i:])
+			start = i + w
+		}
+		if start >= len(text) || text[start] != '$' {
+			return "", 0, false
+		}
+		q := text[start+1:]
+		for _, r := range q {
+			if unicode.IsControl(r) {
+				return "", 0, false
+			}
+		}
+		return q, start, true
+	}
 	re := reMentionQuery[sigil]
 	if re == nil {
 		return "", 0, false

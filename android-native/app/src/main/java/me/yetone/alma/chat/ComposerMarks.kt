@@ -107,13 +107,28 @@ object ComposerMarks {
         var i = text.indexOf(sigil)
         while (i >= 0) {
             var end = i + 1
-            while (end < text.length && nameChar(text[end])) end += 1
-            if (i == 0 || text[i - 1].isWhitespace()) {
-                // A sentence's own full stop or colon is none of the name's.
-                var last = end
-                while (last > i + 1 && text[last - 1] in ".:") last -= 1
-                val shown = text.substring(i, last)
-                if (mentions.any { AgentCommand.mentionText(it.name, sigil) == shown }) out.add(Mark(i, i, last))
+            if (sigil == '$') {
+                while (end < text.length && !text[end].isWhitespace()) end += 1
+                if (i == 0 || text[i - 1].isWhitespace()) {
+                    var last = end
+                    while (last > i + 1 && mentions.none { AgentCommand.mentionText(it.name, sigil) == text.substring(i, last) }) {
+                        if (text[last - 1] !in ".,;:!?)，。；：！？、）") break
+                        last -= 1
+                    }
+                    if (last > i + 1) {
+                        val shown = text.substring(i, last)
+                        if (mentions.any { AgentCommand.mentionText(it.name, sigil) == shown }) out.add(Mark(i, i, last))
+                    }
+                }
+            } else {
+                while (end < text.length && nameChar(text[end])) end += 1
+                if (i == 0 || text[i - 1].isWhitespace()) {
+                    // A sentence's own full stop or colon is none of the name's.
+                    var last = end
+                    while (last > i + 1 && text[last - 1] in ".:") last -= 1
+                    val shown = text.substring(i, last)
+                    if (mentions.any { AgentCommand.mentionText(it.name, sigil) == shown }) out.add(Mark(i, i, last))
+                }
             }
             i = text.indexOf(sigil, end)
         }

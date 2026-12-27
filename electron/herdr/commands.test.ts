@@ -71,6 +71,133 @@ describe('listAgentCommands', () => {
         expect(listAgentCommands('codex', { home, cwd: repo, codexHome }).map(c => c.name)).toEqual([]);
     });
 
+    it('discovers nested Codex skills, special-character names, enabled plugins, and filters disabled skills (#590)', () => {
+        const cxBase = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-codex-590-')));
+        try {
+            const cxHome = path.join(cxBase, 'home');
+            const codexHome = path.join(cxBase, 'codex-home');
+            const repo = path.join(cxBase, 'repo');
+            fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+
+            // Issue #590 repro: control, demo[one], group/sub/inner
+            write(path.join(repo, '.agents', 'skills', 'control', 'SKILL.md'), '---\nname: "control"\ndescription: Sample skill\n---\nSay hello.\n');
+            write(path.join(repo, '.agents', 'skills', 'demo[one]', 'SKILL.md'), '---\nname: "demo[one]"\ndescription: Sample skill\n---\nSay hello.\n');
+            write(
+                path.join(repo, '.agents', 'skills', 'group', 'sub', 'inner', 'SKILL.md'),
+                '---\nname: "inner"\ndescription: Nested skill\n---\nSay hello.\n'
+            );
+            // Frontmatter special characters even when folder name differs
+            write(path.join(repo, '.agents', 'skills', 'bracket-dir', 'SKILL.md'), '---\nname: "alt[two]"\ndescription: Alt bracket\n---\n');
+            // Too deep (> 6 levels) and hidden subfolder skipped
+            write(
+                path.join(repo, '.agents', 'skills', 'a', 'b', 'c', 'd', 'e', 'f', 'too-deep', 'SKILL.md'),
+                '---\nname: too-deep\ndescription: Too deep\n---\n'
+            );
+            write(path.join(repo, '.agents', 'skills', '.hidden', 'secret', 'SKILL.md'), '---\nname: secret\ndescription: Hidden\n---\n');
+
+            // Path-disabled repo skill falls back to user skill of same name; name-disabled skill hidden everywhere
+            const disabledRepoFile = path.join(repo, '.agents', 'skills', 'off-by-path', 'SKILL.md');
+            write(disabledRepoFile, '---\nname: shadowed\ndescription: Repo disabled\n---\n');
+            write(path.join(codexHome, 'skills', 'off-by-path', 'SKILL.md'), '---\nname: shadowed\ndescription: User fallback\n---\n');
+            write(path.join(repo, '.agents', 'skills', 'off-by-name', 'SKILL.md'), '---\nname: off-by-name\ndescription: Disabled by name\n---\n');
+            const reenabledFile = path.join(repo, '.agents', 'skills', 'reenabled', 'SKILL.md');
+            write(reenabledFile, '---\nname: reenabled\ndescription: Reenabled later\n---\n');
+
+            // Legacy Codex plugin (highest semver 1.10.0 > 1.2.0) + nested skill + migrated command skill
+            const legacyBase = path.join(codexHome, 'plugins', 'cache', 'mkt', 'pack');
+            write(path.join(legacyBase, '1.2.0', '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'pack' }));
+            write(path.join(legacyBase, '1.2.0', 'skills', 'old', 'SKILL.md'), '---\nname: old\ndescription: Old version\n---\n');
+            write(path.join(legacyBase, '1.10.0', '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'pack-ns', skills: './custom-skills' }));
+            write(path.join(legacyBase, '1.10.0', 'custom-skills', 'nested', 'search', 'SKILL.md'), '---\nname: search\ndescription: Plugin search\n---\n');
+            write(path.join(legacyBase, '1.10.0', 'custom-skills', 'muted', 'SKILL.md'), '---\nname: muted\ndescription: Muted plugin skill\n---\n');
+            write(
+                path.join(legacyBase, '1.10.0', '.codex-plugin', 'migrated-command-skills', 'cmd', 'SKILL.md'),
+                '---\nname: cmd\ndescription: Migrated\n---\n'
+            );
+
+            // Agent Plugin (root plugin.json with $schema): direct children only, "local" version wins
+            const agentBase = path.join(codexHome, 'plugins', 'cache', 'mkt', 'portable');
+            write(
+                path.join(agentBase, 'local', 'plugin.json'),
+                JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'portable' })
+            );
+            write(path.join(agentBase, 'local', 'skills', 'direct', 'SKILL.md'), '---\nname: direct\ndescription: Direct skill\n---\n');
+            write(
+                path.join(agentBase, 'local', 'skills', 'nested', 'deep', 'SKILL.md'),
+                '---\nname: deep\ndescription: Should be skipped for agent plugin\n---\n'
+            );
+
+            // Disabled plugin and unconfigured cached plugin must be omitted
+            const offPlugin = path.join(codexHome, 'plugins', 'cache', 'mkt', 'off-plugin', '1.0.0');
+            write(path.join(offPlugin, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'off-plugin' }));
+            write(path.join(offPlugin, 'skills', 'nope', 'SKILL.md'), '---\nname: nope\ndescription: Disabled plugin\n---\n');
+            const unconfigured = path.join(codexHome, 'plugins', 'cache', 'mkt', 'unconfigured', '1.0.0');
+            write(path.join(unconfigured, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'unconfigured' }));
+            write(path.join(unconfigured, 'skills', 'orphan', 'SKILL.md'), '---\nname: orphan\ndescription: Not in config\n---\n');
+
+            // Bundled .system skill (disabled via [skills.bundled] in second assertion)
+            write(path.join(codexHome, 'skills', '.system', 'bundled-one', 'SKILL.md'), '---\nname: bundled-one\ndescription: Bundled\n---\n');
+
+            write(
+                path.join(codexHome, 'config.toml'),
+                [
+                    '[plugins."pack@mkt"]',
+                    'enabled = true',
+                    '',
+                    '[plugins."portable@mkt"]',
+                    'enabled = true',
+                    '',
+                    '[plugins."off-plugin@mkt"]',
+                    'enabled = false',
+                    '',
+                    '[[skills.config]]',
+                    `path = ${JSON.stringify(disabledRepoFile)}`,
+                    'enabled = false',
+                    '',
+                    '[[skills.config]]',
+                    'name = "off-by-name"',
+                    'enabled = false',
+                    '',
+                    '[[skills.config]]',
+                    'name = "pack-ns:muted"',
+                    'enabled = false',
+                    '',
+                    '[[skills.config]]',
+                    'name = "reenabled"',
+                    'enabled = false',
+                    '',
+                    '[[skills.config]]',
+                    `path = ${JSON.stringify(reenabledFile)}`,
+                    'enabled = true',
+                ].join('\n')
+            );
+
+            const list = listCodexSkills({ home: cxHome, cwd: repo, codexHome });
+            expect(list.map(c => c.name)).toEqual([
+                'alt[two]',
+                'control',
+                'demo[one]',
+                'inner',
+                'reenabled',
+                'shadowed',
+                'pack-ns:search',
+                'pack-ns:cmd',
+                'portable:direct',
+                'bundled-one',
+            ]);
+            expect(list.find(c => c.name === 'shadowed')?.description).toBe('User fallback');
+
+            // Disabling bundled skills hides .system
+            write(
+                path.join(codexHome, 'config.toml'),
+                fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8') + '\n\n[skills.bundled]\nenabled = false\n'
+            );
+            expect(listCodexSkills({ home: cxHome, cwd: repo, codexHome }).map(c => c.name)).not.toContain('bundled-one');
+        } finally {
+            fs.rmSync(cxBase, { recursive: true, force: true });
+        }
+    });
+
     it("lists pi's prompts and skills as it names them", () => {
         expect(
             listAgentCommands('pi', { home, cwd: project })

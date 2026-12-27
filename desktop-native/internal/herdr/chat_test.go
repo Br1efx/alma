@@ -157,10 +157,33 @@ func TestModels(t *testing.T) {
 	eq([]any{mq, at, ok}, []any{"rev", 4, true})
 	mq, at, ok = MentionQuery("$")
 	eq([]any{mq, at, ok}, []any{"", 0, true})
+	mq, at, ok = MentionQuery("use $demo[")
+	eq([]any{mq, at, ok}, []any{"demo[", 4, true})
+	mq, at, ok = MentionQuery("$demo[one]")
+	eq([]any{mq, at, ok}, []any{"demo[one]", 0, true})
+	mq, at, ok = MentionQuery("use $a $pack:demo[one]")
+	eq([]any{mq, at, ok}, []any{"pack:demo[one]", 7, true})
+	_, _, ok = MentionQuery("use $demo[one] ")
+	eq(ok, false)
 	_, _, ok = MentionQuery("costs $5 now")
 	eq(ok, false)
 	_, _, ok = MentionQuery("echo a$b")
 	eq(ok, false)
+
+	// ParseSlashCommands keeps special-character Codex skill names (issue #590)
+	// while still rejecting whitespace and control characters.
+	parsed := ParseSlashCommands([]any{
+		map[string]any{"name": "demo[one]", "description": "Sample skill", "source": "skill"},
+		map[string]any{"name": "pack:demo[one]", "description": "Plugin skill", "source": "skill"},
+		map[string]any{"name": "bad name", "description": "Has space", "source": "skill"},
+		map[string]any{"name": "bad\nname", "description": "Has control", "source": "skill"},
+		map[string]any{"name": "demo[one]", "description": "Not a skill", "source": "command"},
+	})
+	eq(len(parsed), 2)
+	eq(parsed[0].Name, "demo[one]")
+	eq(parsed[1].Name, "pack:demo[one]")
+	eq(MatchMentions("$", parsed, "demo["), parsed)
+	eq(MentionText("$", "demo[one]"), "$demo[one]")
 }
 
 // Claude Code's "@" list: its subagents (X: @Michael25651150).

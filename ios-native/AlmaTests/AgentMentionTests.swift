@@ -25,6 +25,8 @@ final class AgentMentionTests: XCTestCase {
         XCTAssertEqual(AgentCommand.mentionQuery("@", sigil: "@")?.query, "")
         XCTAssertEqual(AgentCommand.mentionQuery("@agent-tools:te", sigil: "@")?.query, "agent-tools:te")
         XCTAssertEqual(AgentCommand.mentionQuery("use $rev", sigil: "$")?.query, "rev")
+        XCTAssertEqual(AgentCommand.mentionQuery("use $demo[", sigil: "$")?.query, "demo[")
+        XCTAssertEqual(AgentCommand.mentionQuery("$demo[one]", sigil: "$")?.query, "demo[one]")
     }
 
     func testNoQuery() {

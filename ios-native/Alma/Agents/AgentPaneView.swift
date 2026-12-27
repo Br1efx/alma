@@ -6051,8 +6051,17 @@ struct AgentCommand: Identifiable, Equatable {
 
     /// The "@name" (or "$name") being typed at the end of the text, at its
     /// start or after a space (a mail address's "@" is none): the name so
-    /// far, and where the sigil is.
+    /// far, and where the sigil is. Codex's "$" allows any non-whitespace
+    /// characters so skills like "demo[one]" keep the picker open.
     static func mentionQuery(_ text: String, sigil: Character) -> (query: String, start: String.Index)? {
+        if sigil == "$" {
+            guard !text.isEmpty, let last = text.last, !last.isWhitespace else { return nil }
+            let start = text.lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
+            guard start < text.endIndex, text[start] == sigil else { return nil }
+            let name = text[text.index(after: start)...]
+            guard !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+            return (String(name), start)
+        }
         guard let at = text.lastIndex(of: sigil) else { return nil }
         if at > text.startIndex, !text[text.index(before: at)].isWhitespace { return nil }
         let name = text[text.index(after: at)...]

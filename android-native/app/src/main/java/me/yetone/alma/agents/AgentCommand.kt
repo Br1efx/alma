@@ -287,8 +287,18 @@ data class AgentCommand(val name: String, val description: String, val hint: Str
 
         /** The "@name" (or "$name") being typed at the end of the text, at
          *  its start or after a space (a mail address's "@" is none): the
-         *  name so far, and the sigil's index. */
+         *  name so far, and the sigil's index. Codex's "$" allows any
+         *  non-whitespace characters so skills like "demo[one]" stay open. */
         fun mentionQuery(text: String, sigil: Char): Pair<String, Int>? {
+            if (sigil == '$') {
+                if (text.isEmpty() || text.last().isWhitespace()) return null
+                val ws = text.indexOfLast { it.isWhitespace() }
+                val start = if (ws >= 0) ws + 1 else 0
+                if (start >= text.length || text[start] != sigil) return null
+                val name = text.substring(start + 1)
+                if (name.any { it.isISOControl() }) return null
+                return name to start
+            }
             val at = text.lastIndexOf(sigil)
             if (at < 0) return null
             if (at > 0 && !text[at - 1].isWhitespace()) return null

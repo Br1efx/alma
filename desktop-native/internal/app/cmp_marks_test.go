@@ -48,7 +48,7 @@ func TestCmpLinks(t *testing.T) {
 func TestHdcTokens(t *testing.T) {
 	builtins := []herdr.SlashCommand{{Name: "compact"}}
 	own := []herdr.SlashCommand{{Name: "plugin:deploy"}}
-	names := []herdr.SlashCommand{{Name: "pdf"}, {Name: "reviewer"}}
+	names := []herdr.SlashCommand{{Name: "pdf"}, {Name: "reviewer"}, {Name: "demo[one]"}, {Name: "demo(one)"}}
 	for _, tc := range []struct {
 		text, sigil string
 		want        []string
@@ -60,6 +60,7 @@ func TestHdcTokens(t *testing.T) {
 		{"run /compact", "$", nil},
 		{"use $pdf, then $pdf。and $5 or a$pdf", "$", []string{"$pdf"}},
 		{"use $pdf, then $pdf", "$", []string{"$pdf", "$pdf"}},
+		{"use $demo[one], then $demo(one)!", "$", []string{"$demo[one]", "$demo(one)"}},
 		{"ask @agent-reviewer or @reviewer", "@", []string{"@agent-reviewer"}},
 	} {
 		var got []string

@@ -685,57 +685,6 @@ func listAgentCommands(agent string, roots commandRoots) ([]agentCommand, bool) 
 // etcCodexSkills is the machine's codex skills folder (a variable for tests).
 var etcCodexSkills = "/etc/codex/skills"
 
-// codexSkills is listCodexSkills: the "$" list of codex's TUI. The project's
-// .codex and .agents skills from the folder up to the repository's top,
-// then CODEX_HOME's, the user's .agents, codex's bundled .system ones and
-// the machine's; the first of a name wins. ok=false when Go would not give
-// Node's answer.
-func codexSkills(roots commandRoots) ([]agentCommand, bool) {
-	var found []agentCommand
-	seen := map[string]bool{}
-	ok := true
-	add := func(dir string) {
-		items, good := skillDirs(dir)
-		if !good {
-			ok = false
-		}
-		for _, it := range items {
-			if len(found) >= maxCommandEntries {
-				return
-			}
-			name, desc, _, fine := describeCommand(commandHead(it.file))
-			if !fine {
-				ok = false
-			}
-			if name == "" || !skillOwnName.MatchString(name) {
-				name = it.name
-			}
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			found = append(found, agentCommand{name: name, description: desc, source: "skill"})
-		}
-	}
-	if roots.cwd != "" {
-		for _, dir := range ancestorsToRepoTop(roots.cwd) {
-			add(filepath.Join(dir, ".codex", "skills"))
-			add(filepath.Join(dir, ".agents", "skills"))
-		}
-	}
-	h := roots.codexHome
-	if h == "" {
-		h = filepath.Join(roots.home, ".codex")
-	}
-	add(filepath.Join(h, "skills"))
-	add(filepath.Join(roots.home, ".agents", "skills"))
-	add(filepath.Join(h, "skills", ".system"))
-	if runtime.GOOS != "windows" {
-		add(etcCodexSkills)
-	}
-	return found, ok
-}
-
 // claudeBuiltinAgents is CLAUDE_BUILTIN_AGENTS: Claude Code's own
 // subagents, which its "@" lists after the user's.
 var claudeBuiltinAgents = []agentCommand{
