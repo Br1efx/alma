@@ -66,7 +66,7 @@ func testE2EHdsManyWorkspacesFoldAndDropdown(t *testing.T, dark bool) {
 	if !tt.HasText("+8") {
 		t.Fatalf("expected +8 overflow chip for 17 entries (All + 16 spaces): %q", tt.Texts())
 	}
-	if a.hds.barBottom > 220 {
+	if a.hds.barBottom > 400 {
 		t.Fatalf("folded chips bar too tall: barBottom=%.1f", a.hds.barBottom)
 	}
 	shot(t, tt, "hds-many-chips-folded-"+scheme)

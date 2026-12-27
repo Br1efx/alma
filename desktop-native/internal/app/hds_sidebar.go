@@ -1100,10 +1100,10 @@ func (a *App) hdsSpaces(c *ui.Context, p *theme.Palette, sel hdsSel, project *he
 	}
 }
 
-// hdsWorkspaceBar is WorkspaceBar: All and each space as chips, wrapped;
+// hdsWorkspaceBar is WorkspaceBar: All and each space stacked one per row;
 // the one chosen wears a pill that glides between them. Once a host holds more
 // than hdsWsChipsFolded entries, extra spaces fold into a quiet "+N ⌄"
-// overflow chip that opens the searchable workspace dropdown (Discord: arche).
+// overflow row that opens the searchable workspace dropdown (Discord: arche).
 func (a *App) hdsWorkspaceBar(c *ui.Context, p *theme.Palette, sel hdsSel, selected string) {
 	s := &a.hds
 	snap := sel.State.Snapshot
@@ -1132,7 +1132,7 @@ func (a *App) hdsWorkspaceBar(c *ui.Context, p *theme.Palette, sel hdsSel, selec
 			break
 		}
 	}
-	bar := ui.Row(c.Key("hds-chips")).Shrink(0).Wrap().Gap(w3Num(2, 6)).Padding(2, 0)
+	bar := ui.Column(c.Key("hds-chips")).Shrink(0).Gap(w3Num(2, 3)).Padding(2, 0)
 	if r := bar.LayoutBounds(); r.H > 0 { // last frame's; laid out once, it is where the header looks
 		s.barBottom, s.barIn = r.Y+r.H, true
 	}
@@ -1150,8 +1150,8 @@ func (a *App) hdsWorkspaceBar(c *ui.Context, p *theme.Palette, sel hdsSel, selec
 			retro := w3On()
 			radius := w3Num(mgRowRadius, 999)
 			tip := i18n.T("herdr.sidebar.wsMore", "{{count}} more", "count", strconv.Itoa(len(hidden)))
-			b := ui.ButtonBase(c.Key("chip-more")).Height(26).MinWidth(0).Shrink(0).Radius(radius).
-				Padding(0, w3Num(8, 10)).Gap(4).AlignItems(ui.Center).Label(tip)
+			b := ui.ButtonBase(c.Key("chip-more")).FillWidth().Height(26).MinWidth(0).Shrink(0).Radius(radius).
+				Padding(0, w3Num(9, 11)).Gap(4).AlignItems(ui.Center).Label(tip)
 			szTitleTip(c, p, b, tip)
 			hov := b.Hovered() || s.wsDropMenu
 			fg := p.Foreground.Alpha(0.65)
@@ -1206,7 +1206,10 @@ func (a *App) hdsChip(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.Wor
 	// Magpie: words in --ctl-fg on nothing, --fg on --pill hovered; the
 	// chosen one is the open page's card. Retro keeps the filled pills.
 	radius := w3Num(mgRowRadius, 999)
-	b := ui.ButtonBase(c.Key("chip:" + id)).Height(26).MinWidth(0).Shrink(1).Radius(radius).Label(title)
+	b := ui.ButtonBase(c.Key("chip:" + id)).FillWidth().Height(26).MinWidth(0).Shrink(0).Radius(radius).Label(title)
+	if ws != nil {
+		szTitleTip(c, p, b, title)
+	}
 	hov := b.Hovered()
 	fg := p.Foreground.Alpha(0.75)
 	switch {
@@ -1229,7 +1232,7 @@ func (a *App) hdsChip(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.Wor
 	fg = fadeColor(b, fgKey{}, fg, 150*time.Millisecond)
 	sc := float32(1)
 	if b.Pressed() {
-		sc = .96
+		sc = .985
 	}
 	if sc = fadeValue(b, scaleKey{}, sc, 150*time.Millisecond); sc != 1 {
 		b.TransformOrigin(.5, .5).Scale(sc, sc)

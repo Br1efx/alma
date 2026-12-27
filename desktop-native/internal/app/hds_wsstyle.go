@@ -1229,8 +1229,11 @@ func (a *App) hdsSpaceMenuBody(c *ui.Context, p *theme.Palette, sel hdsSel, pid,
 	}
 	_, winH := c.Size()
 	most := min(winH*0.55, 420)
-	if marks { // more of the menu is under it
+	switch look {
+	case hdsSpaceMarks: // more of the menu is under it
 		most = min(winH*0.42, 320)
+	case hdsSpaceOffer: // opens below the stacked chip rows, with Switch to dropdown under it
+		most = min(winH*0.36, 300)
 	}
 	ui.Scroll(c.Key(keyPrefix + "-menu")).FillWidth().MaxHeight(most).Role(ui.RoleMenu).Children(func() {
 		ui.Column(c).FillWidth().Children(func() {
