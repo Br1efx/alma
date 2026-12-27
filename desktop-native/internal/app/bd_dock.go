@@ -78,9 +78,7 @@ func (a *App) bdDockSt() *bdState {
 	}
 	cur := a.bd.cur
 	st := a.bdUse(herdr.LocalHostID)
-	if cur != nil {
-		a.bd.cur = cur
-	}
+	a.bd.cur = cur
 	return st
 }
 
@@ -134,6 +132,12 @@ func (a *App) artBoardTab(c *ui.Context, p *theme.Palette, s *artState) {
 		switch {
 		case !st.probed:
 			hdsEmpty(c, p, nil, true, i18n.T("herdr.empty.connecting", "Connecting…"), "")
+		case !st.avail && st.probeErr != "":
+			hdsEmpty(c, p, bdIKanban, false, i18n.T("board.unavailable", "Boards aren't available"), st.probeErr, func() {
+				if g4Btn(c.Key("bd-dock-retry"), p, g4B{v: g4Outline, label: i18n.T("common.retry", "Retry")}).Clicked() {
+					a.bdRetry(st)
+				}
+			})
 		case !st.avail:
 			hdsEmpty(c, p, bdIKanban, false, i18n.T("board.unavailable", "Boards aren't available"), "")
 		case len(st.boards) == 0:

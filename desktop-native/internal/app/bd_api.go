@@ -132,6 +132,8 @@ type bdState struct {
 	host            string         // the computer they live on (herdr.LocalHostID or a remembered one)
 	be              *herdr.Backend // its server, once known
 	probing, probed bool           // GET /api/boards asked / answered
+	probeErr        string         // why the last probe failed, "" when ok or unsupported
+	probeWait       time.Time      // when we started waiting for a nil backend
 	avail           bool           // it answered with boards: the entry shows
 	boards          []bdBoard
 	boardID         string // the board shown
@@ -221,11 +223,30 @@ type bdHosts struct {
 	by  map[string]*bdState
 }
 
-// bdSt is the boards of the computer the sidebar shows (this one until a
-// remembered computer is picked).
+// bdDefaultHost picks the computer whose boards to show before one is
+// picked explicitly: a remote chat's own host, then the host selected in
+// the registry or on the Alma side, else this computer.
+func (a *App) bdDefaultHost() string {
+	if a.rc.parent != nil && a.rc.host != "" {
+		return a.rc.host
+	}
+	r := a.rcRoot()
+	if r.hds.reg != nil {
+		if sel := r.hds.reg.State().Selected; sel != "" && sel != herdr.LocalHostID {
+			return sel
+		}
+	}
+	if sel := r.rc.sel; sel != "" && sel != herdr.LocalHostID {
+		return sel
+	}
+	return herdr.LocalHostID
+}
+
+// bdSt is the boards of the computer the sidebar shows (the active host
+// until one is picked explicitly).
 func (a *App) bdSt() *bdState {
 	if a.bd.cur == nil {
-		a.bdUse(herdr.LocalHostID)
+		a.bdUse(a.bdDefaultHost())
 	}
 	return a.bd.cur
 }
@@ -291,10 +312,11 @@ func (a *App) bdBackend(st *bdState) *herdr.Backend {
 		}
 		return st.be
 	}
-	if a.hds.reg == nil {
+	reg := a.rcRoot().hds.reg
+	if reg == nil {
 		return nil
 	}
-	if s := a.hds.reg.Store(herdr.LocalHostID); s != nil {
+	if s := reg.Store(herdr.LocalHostID); s != nil {
 		st.be = s.Backend
 	}
 	return st.be
@@ -370,14 +392,30 @@ func bdPath(parts ...string) string {
 	return s
 }
 
+// bdConnectTimeout bounds how long a board view spins waiting for a
+// backend before showing a connection error and Retry.
+var bdConnectTimeout = 10 * time.Second
+
 // bdProbe fetches the board list; a server without boards (an older
 // one: 404, or its web app) leaves the entry hidden.
 func (a *App) bdProbe() { a.bdProbeOf(a.bdSt()) }
 
 func (a *App) bdProbeOf(st *bdState) {
-	if st.probing || a.bdBackend(st) == nil {
+	if st.probing {
 		return
 	}
+	if a.bdBackend(st) == nil {
+		if st.probeWait.IsZero() {
+			st.probeWait = time.Now()
+		}
+		if bdConnectTimeout <= 0 || time.Since(st.probeWait) >= bdConnectTimeout {
+			st.probed = true
+			st.avail = false
+			st.probeErr = "not connected"
+		}
+		return
+	}
+	st.probeWait = time.Time{}
 	st.probing = true
 	go func() {
 		var out struct {
@@ -386,7 +424,13 @@ func (a *App) bdProbeOf(st *bdState) {
 		err := a.bdCall(st, http.MethodGet, bdPath(), nil, &out)
 		a.update(func() {
 			st.probing, st.probed = false, true
-			if err != nil || out.Boards == nil {
+			if err != nil {
+				st.avail = false
+				st.probeErr = err.Error()
+				return
+			}
+			st.probeErr = ""
+			if out.Boards == nil {
 				st.avail = false
 				return
 			}
@@ -395,6 +439,14 @@ func (a *App) bdProbeOf(st *bdState) {
 			a.bdPickBoardOf(st)
 		})
 	}()
+}
+
+// bdRetry clears the last probe failure and tries connecting again.
+func (a *App) bdRetry(st *bdState) {
+	st.probed = false
+	st.probeErr = ""
+	st.probeWait = time.Time{}
+	a.bdProbeOf(st)
 }
 
 // bdPickBoard keeps the shown board one that exists: the last one shown,
@@ -556,6 +608,7 @@ func (a *App) bdRefreshListOf(st *bdState) {
 				return
 			}
 			st.avail = true
+			st.probeErr = ""
 			st.boards = *out.Boards
 			a.bdPickBoardOf(st)
 		})

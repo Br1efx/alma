@@ -186,6 +186,12 @@ func (a *App) bdPage(c *ui.Context, p *theme.Palette) {
 		switch {
 		case !st.probed:
 			hdsEmpty(c, p, nil, true, i18n.T("herdr.empty.connecting", "Connecting…"), "")
+		case !st.avail && st.probeErr != "":
+			hdsEmpty(c, p, bdIKanban, false, i18n.T("board.unavailable", "Boards aren't available"), st.probeErr, func() {
+				if g4Btn(c.Key("bd-retry"), p, g4B{v: g4Outline, label: i18n.T("common.retry", "Retry")}).Clicked() {
+					a.bdRetry(st)
+				}
+			})
 		case !st.avail:
 			hdsEmpty(c, p, bdIKanban, false, i18n.T("board.unavailable", "Boards aren't available"), "")
 		case len(st.boards) == 0:
