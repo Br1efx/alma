@@ -549,10 +549,11 @@ func TestG162ReasoningEffort(t *testing.T) {
 	}
 
 	// Continuing an existing chat (--pane) omits reasoningEffort.
+	cont, _ := r.add(b, "title", "Cont", "reasoningEffort", "high")
 	r.herdr.mu.Lock()
 	r.herdr.panes = append(r.herdr.panes, &Pane{PaneID: "w1:p9", Agent: "codex", AgentStatus: "idle"})
 	r.herdr.mu.Unlock()
-	if _, err := r.svc.RunCard(cid, in("pane", "w1:p9"), From{}); err != nil {
+	if _, err := r.svc.RunCard(str(cont, "id"), in("pane", "w1:p9"), From{}); err != nil {
 		t.Fatal(err)
 	}
 	if r.herdr.last().Has("reasoningEffort") {
@@ -576,6 +577,105 @@ func TestG162ReasoningEffort(t *testing.T) {
 	wantErr(t, err, "reasoningEffort")
 	_, err = r.svc.UpdateCard(cid, in("reasoningEffort", 42), From{})
 	wantErr(t, err, "reasoningEffort")
+}
+
+func TestG162RunCardLiveChatGuard(t *testing.T) {
+	r := newRig(t, Options{})
+	b := r.board()
+	card, _ := r.add(b, "title", "Task")
+	cid := str(card, "id")
+
+	// Start via auto-run (enabling parallel), then call RunCard again.
+	if _, err := r.svc.UpdateBoard(b, in("parallel", 1)); err != nil {
+		t.Fatal(err)
+	}
+	r.svc.Wait()
+	eq(t, len(r.herdr.starts()), 1)
+
+	// Calling RunCard without pane or with the same pane is a no-op and keeps the live chat.
+	for _, body := range []*jsonx.Object{in(), in("pane", "w1:p1")} {
+		res, err := r.svc.RunCard(cid, body, From{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Has("error") {
+			t.Fatal(res)
+		}
+		got, _ := jsonx.AsObject(res.Val("card"))
+		chat, _ := jsonx.AsObject(got.Val("chat"))
+		eq(t, str(chat, "paneId"), "w1:p1")
+		eq(t, len(r.herdr.starts()), 1)
+	}
+
+	// Passing a different --pane while a live chat is running returns 409 busy without orphaning w1:p1.
+	r.herdr.mu.Lock()
+	r.herdr.panes = append(r.herdr.panes, &Pane{PaneID: "w1:p9", Agent: "claude", AgentStatus: "idle"})
+	r.herdr.mu.Unlock()
+	_, err := r.svc.RunCard(cid, in("pane", "w1:p9"), From{})
+	var se *Error
+	if !errors.As(err, &se) || se.Status != 409 || se.Code != "busy" || !strings.Contains(se.Message, "w1:p1") {
+		t.Fatalf("expected 409 busy referencing w1:p1, got %v", err)
+	}
+	eq(t, len(r.herdr.starts()), 1)
+	chat, _ := jsonx.AsObject(r.card(cid).Val("chat"))
+	eq(t, str(chat, "paneId"), "w1:p1")
+
+	// Once the chat is gone, RunCard starts a fresh chat cleanly.
+	r.herdr.remove("w1:p1")
+	res, err := r.svc.RunCard(cid, in(), From{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := jsonx.AsObject(res.Val("card"))
+	chat, _ = jsonx.AsObject(got.Val("chat"))
+	eq(t, str(chat, "paneId"), "w1:p2")
+	eq(t, len(r.herdr.starts()), 2)
+}
+
+type blockingHost struct {
+	*fakeHerdr
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHost) Start(body *jsonx.Object, followTask string) (Started, error) {
+	close(h.entered)
+	<-h.release
+	return h.fakeHerdr.Start(body, followTask)
+}
+
+func TestG162RunCardInFlightStartGuard(t *testing.T) {
+	r := newRig(t, Options{})
+	bh := &blockingHost{fakeHerdr: r.herdr, entered: make(chan struct{}), release: make(chan struct{})}
+	r.svc.o.Host = func() Host { return bh }
+	b := r.board()
+	card, _ := r.add(b, "title", "InFlight")
+	cid := str(card, "id")
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := r.svc.RunCard(cid, in(), From{})
+		firstDone <- err
+	}()
+	<-bh.entered
+
+	// Omitting pane while starting is a no-op; passing --pane returns 409 busy.
+	if res, err := r.svc.RunCard(cid, in(), From{}); err != nil || res.Has("error") {
+		t.Fatalf("expected clean no-op while starting, got res=%v err=%v", res, err)
+	}
+	_, err := r.svc.RunCard(cid, in("pane", "w1:p9"), From{})
+	var se *Error
+	if !errors.As(err, &se) || se.Status != 409 || se.Code != "busy" {
+		t.Fatalf("expected 409 busy while starting, got %v", err)
+	}
+
+	close(bh.release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	eq(t, len(r.herdr.starts()), 1)
+	chat, _ := jsonx.AsObject(r.card(cid).Val("chat"))
+	eq(t, str(chat, "paneId"), "w1:p1")
 }
 
 func TestG162FailedStart(t *testing.T) {
@@ -1208,6 +1308,16 @@ func TestG162Routes(t *testing.T) {
 	r.herdr.panes = append(r.herdr.panes, &Pane{PaneID: "w1:p7", Agent: "claude", AgentStatus: "idle"})
 	r.herdr.mu.Unlock()
 	if code, body, _ := do("POST", "/api/boards/cards/"+cid+"/run", js, []byte(`{"pane":"w1:p7"}`)); code != 200 || strings.Contains(body, "error") {
+		t.Fatal(code, body)
+	}
+	// RunCard does not spawn a second chat while one is already live.
+	r.herdr.mu.Lock()
+	r.herdr.panes = append(r.herdr.panes, &Pane{PaneID: "w1:p8", Agent: "claude", AgentStatus: "idle"})
+	r.herdr.mu.Unlock()
+	if code, body, _ := do("POST", "/api/boards/cards/"+cid+"/run", js, []byte(`{}`)); code != 200 || !strings.Contains(body, `"paneId":"w1:p7"`) {
+		t.Fatal(code, body)
+	}
+	if code, body, _ := do("POST", "/api/boards/cards/"+cid+"/run", js, []byte(`{"pane":"w1:p8"}`)); code != 409 || !strings.Contains(body, `"code":"busy"`) {
 		t.Fatal(code, body)
 	}
 	sendErr := &RPCError{Code: "pane_not_found", Message: "no pane"}

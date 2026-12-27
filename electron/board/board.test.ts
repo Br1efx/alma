@@ -183,6 +183,62 @@ describe('BoardService', () => {
         expect(herdr.started[0].text).not.toContain('model opus');
     });
 
+    it('does not spawn a second chat when runCard is called on a card with a live chat', async () => {
+        const b = board();
+        const card = (await svc.addCard(b.id, { title: 'Task' })).card;
+        svc.updateBoard(b.id, { parallel: 1 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(herdr.started).toHaveLength(1);
+
+        // Omitting pane or passing the existing live pane is a clean no-op.
+        for (const input of [{}, { pane: 'w1:p1' }]) {
+            const res = await svc.runCard(card.id, input);
+            expect(res.error).toBeUndefined();
+            expect(res.card.chat?.paneId).toBe('w1:p1');
+            expect(herdr.started).toHaveLength(1);
+        }
+
+        // Passing a different --pane while a live chat is running rejects with 409 busy.
+        herdr.panes.push({ pane_id: 'w1:p9', agent: 'claude', agent_status: 'idle' });
+        await expect(svc.runCard(card.id, { pane: 'w1:p9' })).rejects.toMatchObject({ status: 409, code: 'busy' });
+        expect(herdr.started).toHaveLength(1);
+        expect(svc.card(card.id).chat?.paneId).toBe('w1:p1');
+
+        // Once the live chat is gone, runCard starts a fresh chat.
+        const idx = herdr.panes.findIndex(p => p.pane_id === 'w1:p1');
+        herdr.panes.splice(idx, 1);
+        const restarted = await svc.runCard(card.id, {});
+        expect(restarted.error).toBeUndefined();
+        expect(restarted.card.chat?.paneId).toBe('w1:p2');
+        expect(herdr.started).toHaveLength(2);
+    });
+
+    it('guards runCard while a start is already in flight', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => {
+            release = resolve;
+        });
+        const origStart = herdr.host.start;
+        herdr.host.start = async (...args) => {
+            await gate;
+            return origStart(...args);
+        };
+        const b = board();
+        const card = (await svc.addCard(b.id, { title: 'InFlight' })).card;
+        const first = svc.runCard(card.id, {});
+        await Promise.resolve();
+
+        // Omitting pane while starting is a no-op; passing --pane rejects with 409 busy.
+        const noop = await svc.runCard(card.id, {});
+        expect(noop.error).toBeUndefined();
+        await expect(svc.runCard(card.id, { pane: 'w1:p9' })).rejects.toMatchObject({ status: 409, code: 'busy' });
+
+        release();
+        const done = await first;
+        expect(done.card.chat?.paneId).toBe('w1:p1');
+        expect(herdr.started).toHaveLength(1);
+    });
+
     it('stores, clears, persists and forwards optional reasoningEffort on cards', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alma-board-effort-'));
         const file = path.join(dir, 'boards.json');
@@ -213,8 +269,9 @@ describe('BoardService', () => {
             // Omitted when unset or when continuing an existing chat (--pane).
             await s1.runCard(plain.id, {});
             expect(herdr.started[1].reasoningEffort).toBeUndefined();
+            const cont = (await s1.addCard(b.id, { title: 'Cont', reasoningEffort: 'high' })).card;
             herdr.panes.push({ pane_id: 'w1:p9', agent: 'codex', agent_status: 'idle' });
-            await s1.runCard(deep.id, { pane: 'w1:p9' });
+            await s1.runCard(cont.id, { pane: 'w1:p9' });
             expect(herdr.started[2].reasoningEffort).toBeUndefined();
 
             // Updated, cleared with "" / null, and validated.

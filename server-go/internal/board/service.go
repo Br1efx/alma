@@ -1088,6 +1088,18 @@ func (s *Service) RunCard(id string, in *jsonx.Object, from From) (*jsonx.Object
 	if err != nil {
 		return nil, err
 	}
+	if s.starting[c.ID] {
+		if pane.v != "" {
+			return nil, &Error{409, "busy", c.ID + " is already starting a chat"}
+		}
+		return s.result(c, "")
+	}
+	if live := s.liveChat(c); live != nil {
+		if pane.v != "" && pane.v != live.PaneID {
+			return nil, &Error{409, "busy", c.ID + " already has a live chat (" + live.PaneID + ")"}
+		}
+		return s.result(c, "")
+	}
 	errMsg := s.startCard(c, pane.v, from)
 	s.autoRun(c.BoardID)
 	return s.result(c, errMsg)

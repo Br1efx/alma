@@ -1094,6 +1094,17 @@ export class BoardService {
         this.syncProjects();
         const card = this.findCard(id);
         const pane = optional(input.pane, 'pane') ?? undefined;
+        if (this.starting.has(card.id)) {
+            if (pane) throw new BoardError(409, 'busy', `${card.id} is already starting a chat`);
+            return { card: this.card(card.id) };
+        }
+        const live = this.liveChat(card);
+        if (live) {
+            if (pane && pane !== live.pane_id) {
+                throw new BoardError(409, 'busy', `${card.id} already has a live chat (${live.pane_id})`);
+            }
+            return { card: this.card(card.id) };
+        }
         const error = await this.startCard(card, { pane }, from);
         void this.autoRun(card.boardId);
         return { card: this.card(card.id), ...(error ? { error } : {}) };
