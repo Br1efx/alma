@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { StepPeakSpeedTracker, decodeWindowMs, toolBusyMs, turnPeakTokensPerSecond, turnTokensPerSecond } from './turnSpeed';
+import { StepPeakSpeedTracker, decodeWindowMs, toolBusyMs, turnPeakTokensPerSecond, turnTimeToFirstTokenMs, turnTokensPerSecond } from './turnSpeed';
 
 describe('turnTokensPerSecond (Discord: G)', () => {
     it('counts every step over model time, not the last step over the whole turn', () => {
@@ -88,5 +88,23 @@ describe('decode window (Discord: xinmm)', () => {
         expect(toolBusyMs(runs, 500, 10_000)).toBe(3500);
         // 569 tokens over 373.5 s, 360 s of it tools: 42.17 tok/s, not 1.52.
         expect(turnTokensPerSecond(undefined, { outputTokens: 569, streamingDurationMs: 373_493, toolBusyMs: 360_000 })).toBe(42.17);
+    });
+});
+
+describe('turnTimeToFirstTokenMs (#439)', () => {
+    it('averages streaming step TTFO and excludes non-streaming bursts', () => {
+        const steps = [
+            { performance: { responseTimeMs: 5000, timeToFirstOutputMs: 2100 } },
+            { performance: { responseTimeMs: 32000, timeToFirstOutputMs: 31950 } }, // non-streaming burst: excluded
+            { performance: { responseTimeMs: 10340, timeToFirstOutputMs: 3240 } },
+            { performance: { responseTimeMs: 4000 } }, // missing ttfo: excluded
+            { performance: { responseTimeMs: 6000, timeToFirstOutputMs: 2760 } },
+        ];
+        expect(turnTimeToFirstTokenMs(steps)).toBe(2700);
+    });
+
+    it('returns undefined when no step is streaming', () => {
+        expect(turnTimeToFirstTokenMs([{ performance: { responseTimeMs: 32000, timeToFirstOutputMs: 31900 } }])).toBeUndefined();
+        expect(turnTimeToFirstTokenMs(undefined)).toBeUndefined();
     });
 });

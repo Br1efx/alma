@@ -961,7 +961,7 @@ import { listImportableProfiles as listBrowserProfiles, listHistory as listBrows
 import { computerUseManager, ComputerUseError } from './tools/computerUseManager';
 import { previewServerManager } from './previewServerManager';
 import { getAssistantResponseText, getFinalResponseText, getRoutineCardParts, hasExecutedToolWork, routineReplyParts, hasUserVisibleAssistantOutput, isToolSelectionPayloadText } from './assistantOutput';
-import { StepPeakSpeedTracker, toolBusyMs, turnPeakTokensPerSecond, turnTokensPerSecond } from './turnSpeed';
+import { StepPeakSpeedTracker, toolBusyMs, turnPeakTokensPerSecond, turnTimeToFirstTokenMs, turnTokensPerSecond } from './turnSpeed';
 import { buildAnalysisInputText } from './analysis-input';
 import { repairUIMessageChunks } from './uiMessageChunkRepair';
 import { bunUnsupportedReason, resolveBunPath } from './bunPath';
@@ -31398,9 +31398,15 @@ ${memoryList}`;
             traceByGo,
         } = outcome;
 
-        const timeToFirstTokenMs = firstTokenTimestamp != null ? firstTokenTimestamp - generationRequestedAt : undefined;
         const overallDurationMs = lastStreamTimestamp != null ? lastStreamTimestamp - generationRequestedAt : undefined;
-        const streamingDurationMs = firstTokenTimestamp != null && lastStreamTimestamp != null ? lastStreamTimestamp - firstTokenTimestamp : overallDurationMs;
+        const stepTtftMs = turnTimeToFirstTokenMs(allSteps);
+        const timeToFirstTokenMs = stepTtftMs ?? (firstTokenTimestamp != null ? firstTokenTimestamp - generationRequestedAt : undefined);
+        const streamingDurationMs =
+            stepTtftMs != null && overallDurationMs != null
+                ? Math.max(0, overallDurationMs - stepTtftMs)
+                : firstTokenTimestamp != null && lastStreamTimestamp != null
+                  ? lastStreamTimestamp - firstTokenTimestamp
+                  : overallDurationMs;
         const toolRuns = [...toolTimingTracker.startTimes].map(([id, start]) => ({ start, durationMs: toolTimingTracker.durations.get(id) ?? 0 }));
         const toolBusy = firstTokenTimestamp != null && lastStreamTimestamp != null ? toolBusyMs(toolRuns, firstTokenTimestamp, lastStreamTimestamp) : 0;
         const tokensPerSecond = turnTokensPerSecond(allSteps, { outputTokens: totalUsage?.outputTokens, streamingDurationMs, toolBusyMs: toolBusy });

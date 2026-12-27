@@ -645,19 +645,33 @@ func (t *turn) postGenMetadata(o *nodebridge.TurnOutcome, resp *nodebridge.TurnF
 		last = &v
 	}
 	var ttft, overall, streaming *float64
-	if first != nil {
-		v := *first - g
-		ttft = &v
-	}
 	if last != nil {
 		v := *last - g
 		overall = &v
 	}
-	if first != nil && last != nil {
-		v := *last - *first
-		streaming = &v
+	if stepTtft, ok := stepsTimeToFirstTokenMs(o.AllSteps); ok {
+		ttft = &stepTtft
+		if overall != nil {
+			v := *overall - stepTtft
+			if v < 0 {
+				v = 0
+			}
+			streaming = &v
+		} else if first != nil && last != nil {
+			v := *last - *first
+			streaming = &v
+		}
 	} else {
-		streaming = overall
+		if first != nil {
+			v := *first - g
+			ttft = &v
+		}
+		if first != nil && last != nil {
+			v := *last - *first
+			streaming = &v
+		} else {
+			streaming = overall
+		}
 	}
 	var tps any
 	var tpsVal float64
@@ -807,6 +821,46 @@ func mathRound(x float64) float64 {
 		r++
 	}
 	return r
+}
+
+// stepsTimeToFirstTokenMs is turnTimeToFirstTokenMs (electron/turnSpeed.ts):
+// the average timeToFirstOutputMs across streaming steps in a turn. Steps
+// whose output arrived in a single burst (responseTimeMs - timeToFirstOutputMs
+// < 250ms) are excluded because non-streaming upstreams often report ttft ≈
+// total response time, which would skew the average.
+func stepsTimeToFirstTokenMs(raw json.RawMessage) (float64, bool) {
+	var steps []struct {
+		Performance *struct {
+			ResponseTimeMs      *float64 `json:"responseTimeMs"`
+			TimeToFirstOutputMs *float64 `json:"timeToFirstOutputMs"`
+		} `json:"performance"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &steps) != nil {
+		return 0, false
+	}
+	var sum float64
+	var count int
+	for _, s := range steps {
+		if s.Performance == nil || s.Performance.ResponseTimeMs == nil || s.Performance.TimeToFirstOutputMs == nil {
+			continue
+		}
+		rt, ttfo := *s.Performance.ResponseTimeMs, *s.Performance.TimeToFirstOutputMs
+		if math.IsNaN(rt) || math.IsInf(rt, 0) || rt <= 0 {
+			continue
+		}
+		if math.IsNaN(ttfo) || math.IsInf(ttfo, 0) || ttfo < 0 {
+			continue
+		}
+		if rt-ttfo < 250 {
+			continue
+		}
+		sum += ttfo
+		count++
+	}
+	if count == 0 {
+		return 0, false
+	}
+	return sum / float64(count), true
 }
 
 // stepsOutputTiming is turnTokensPerSecond's sums (electron/turnSpeed.ts):

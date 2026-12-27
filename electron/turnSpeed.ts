@@ -41,6 +41,29 @@ export function toolBusyMs(runs: ReadonlyArray<{ start: number; durationMs: numb
 }
 
 /**
+ * Average time-to-first-output (ms) across streaming model steps in a turn.
+ * Non-streaming / single-burst steps (where responseTimeMs - timeToFirstOutputMs
+ * < MIN_DECODE_WINDOW_MS) are excluded because upstreams often report ttft ≈
+ * total response time for non-streaming calls, which would skew the average.
+ * Mirrors server-go/internal/turns/finalize.go stepsTimeToFirstTokenMs.
+ */
+export function turnTimeToFirstTokenMs(steps: readonly unknown[] | undefined): number | undefined {
+    let sum = 0;
+    let count = 0;
+    for (const step of steps ?? []) {
+        const s = step as { performance?: { responseTimeMs?: unknown; timeToFirstOutputMs?: unknown } } | null;
+        const rt = s?.performance?.responseTimeMs;
+        const ttfo = s?.performance?.timeToFirstOutputMs;
+        if (typeof rt !== 'number' || !Number.isFinite(rt) || rt <= 0) continue;
+        if (typeof ttfo !== 'number' || !Number.isFinite(ttfo) || ttfo < 0) continue;
+        if (rt - ttfo < MIN_DECODE_WINDOW_MS) continue;
+        sum += ttfo;
+        count++;
+    }
+    return count > 0 ? sum / count : undefined;
+}
+
+/**
  * The usage popup's "Tokens / second" for a turn: every step's output tokens
  * (thinking included) over the time the model spent writing those steps
  * (each step's decode window, see decodeWindowMs), so tool runs between

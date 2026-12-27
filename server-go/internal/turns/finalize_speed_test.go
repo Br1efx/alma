@@ -7,6 +7,26 @@ import (
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
 
+func TestStepsTimeToFirstTokenMs(t *testing.T) {
+	raw := json.RawMessage(`[
+		{"performance":{"responseTimeMs":5000,"timeToFirstOutputMs":2100}},
+		{"performance":{"responseTimeMs":32000,"timeToFirstOutputMs":31950}},
+		{"performance":{"responseTimeMs":10340,"timeToFirstOutputMs":3240}},
+		{"performance":{"responseTimeMs":4000}},
+		{"performance":{"responseTimeMs":6000,"timeToFirstOutputMs":2760}}
+	]`)
+	got, ok := stepsTimeToFirstTokenMs(raw)
+	if !ok || got != 2700 {
+		t.Fatalf("got %v (ok=%v), want 2700 (ok=true)", got, ok)
+	}
+	if _, ok := stepsTimeToFirstTokenMs(json.RawMessage(`[{"performance":{"responseTimeMs":32000,"timeToFirstOutputMs":31900}}]`)); ok {
+		t.Fatal("non-streaming burst should be excluded")
+	}
+	if _, ok := stepsTimeToFirstTokenMs(nil); ok {
+		t.Fatal("nil steps should return ok=false")
+	}
+}
+
 // Tokens / second sums every step over model time (Discord: G); mirrors
 // electron/turnSpeed.test.ts.
 func TestStepsOutputTiming(t *testing.T) {
