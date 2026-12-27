@@ -85,16 +85,48 @@ func (s *Server) leadMutePrefs(ctx context.Context) leadMutePrefs {
 }
 
 // isLeadChildRef: id is a push's thread id, an Alma chat's or
-// "herdr:<pane>" for a terminal agent on this computer.
+// "herdr:<pane>" for a terminal agent on this computer. For herdr panes this
+// covers Lead children as well as panes managed by a followed board or
+// TaskWatches, matching desktop-native/internal/app/lead_mute.go.
 func (s *Server) isLeadChildRef(ctx context.Context, id string) bool {
 	if strings.HasPrefix(id, "herdr:") {
 		if s.leads != nil {
-			return s.leads.IsChild(id)
+			if s.leads.IsChild(id) {
+				return true
+			}
+		} else if lead.IsChildInFile(s.leadsFile(), id) {
+			return true
 		}
-		return lead.IsChildInFile(s.leadsFile(), id)
+		if p := lead.ParseRef(id); p != nil && p.Kind == "herdr" && p.ComputerID == "" {
+			return s.isFollowedBoardPane(p.Pane) || s.isWatchedHerdrPane(p.Pane)
+		}
+		return false
 	}
 	if s.leads == nil && lead.IsChildInFile(s.leadsFile(), lead.AlmaRef(id)) {
 		return true
 	}
 	return s.isLeadChildThread(ctx, s.DB(), id)
+}
+
+func (s *Server) isFollowedBoardPane(paneID string) bool {
+	if s.boards == nil || paneID == "" {
+		return false
+	}
+	res := s.boards.ByPane(paneID)
+	if res == nil {
+		return false
+	}
+	b, ok := jsonx.AsObject(res.Val("board"))
+	return ok && jsonx.Truthy(b.Val("follow"))
+}
+
+func (s *Server) isWatchedHerdrPane(paneID string) bool {
+	if paneID == "" {
+		return false
+	}
+	rt := s.herdrRT
+	if rt == nil && s.herdrSvc != nil {
+		rt = s.herdrSvc.Runtime
+	}
+	return rt != nil && rt.Watches != nil && rt.Watches.Get(paneID) != nil
 }

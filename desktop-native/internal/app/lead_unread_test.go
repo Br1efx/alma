@@ -251,3 +251,58 @@ func TestLeadThreadSetsFollowChanges(t *testing.T) {
 	a.mergeThreadMeta(api.Thread{ID: "gone"})
 	count(2, "after a thread came back")
 }
+
+func TestSuppressPersonalBackgroundUnread(t *testing.T) {
+	a := &App{
+		unread: map[string]bool{
+			"main":     true,
+			"bg-run":   true,
+			"cron-run": true,
+			"regular":  true,
+		},
+		generating:   map[string]bool{},
+		settingsTree: map[string]any{"ui": map[string]any{"showLeadChildrenInUnread": true}},
+		threads: []api.Thread{
+			{ID: "main", Title: "Alma"},
+			{ID: "bg-run", Title: "Dispatch", Metadata: json.RawMessage(`{"personalRun":{"runId":"r1","kind":"dispatch"}}`)},
+			{ID: "cron-run", Title: "Cron", Metadata: json.RawMessage(`{"isCron":true}`)},
+			{ID: "regular", Title: "Regular"},
+		},
+		threadsReady: true,
+	}
+	a.sb.pers.id = "main"
+
+	// personalRun & isCron are suppressed from unread dots & counters even when
+	// showLeadChildrenInUnread is explicitly turned on.
+	if !a.threadUnread("main") || !a.threadUnread("regular") {
+		t.Fatal("main and regular threads should remain unread")
+	}
+	if a.threadUnread("bg-run") {
+		t.Fatal("personalRun thread should be suppressed from unread")
+	}
+	if a.threadUnread("cron-run") {
+		t.Fatal("isCron thread should be suppressed from unread")
+	}
+	if got := a.hdsAlmaUnread(); got != 2 {
+		t.Fatalf("hdsAlmaUnread = %d, want 2 (main + regular)", got)
+	}
+
+	// Manual Mark as Unread still overrides suppression.
+	a.ux36SetUnread([]string{"bg-run"}, true)
+	if !a.threadUnread("bg-run") {
+		t.Fatal("manual Mark as Unread on personalRun thread should be respected")
+	}
+	a.ux36SetUnread([]string{"bg-run"}, false)
+
+	// pruneLeadChildUnread removes stale background-thread unread marks even
+	// when showLeadChildrenInUnread is true.
+	a.unread["bg-run"] = true
+	a.unread["cron-run"] = true
+	a.pruneLeadChildUnread()
+	if a.unread["bg-run"] || a.unread["cron-run"] {
+		t.Fatalf("pruneLeadChildUnread did not prune personalRun/isCron entries: %+v", a.unread)
+	}
+	if !a.unread["main"] || !a.unread["regular"] {
+		t.Fatalf("pruneLeadChildUnread dropped non-background threads: %+v", a.unread)
+	}
+}

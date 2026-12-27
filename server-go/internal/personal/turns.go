@@ -1276,6 +1276,7 @@ func (a *Agent) Stop(ctx context.Context, runID string, all bool) ([]any, error)
 	for _, r := range runs {
 		// Ended first, so the generation_stopped that follows finds it over.
 		a.dropApprovalsLocked(ctx, r)
+		r.Delete("pendingFollowUpTask")
 		r.Set("stopped", true)
 		a.finishRunLocked(ctx, r, "failed", nil, sp("Stopped"), false)
 		out = append(out, r.Clone())
@@ -1377,7 +1378,9 @@ func (a *Agent) followUpRunLocked(ctx context.Context, w HerdrWatch, main string
 }
 
 // followUpAgainLocked looks at the next stop of a followed chat in the thread
-// that looked at the last one.
+// that looked at the last one. If that follow-up run is still active or its
+// thread is mid-turn, queue the brief on the run instead of calling StartTurn
+// (which would steer into a closing turn and can be swallowed by "(no output)").
 func (a *Agent) followUpAgainLocked(ctx context.Context, r *jsonx.Object, task string) (*jsonx.Object, error) {
 	host, err := a.need()
 	if err != nil {
@@ -1391,6 +1394,20 @@ func (a *Agent) followUpAgainLocked(ctx context.Context, r *jsonx.Object, task s
 	if model == "" {
 		return nil, perr(400, "No model configured")
 	}
+	if host.IsGenerating(ctx, threadID) {
+		merged := task
+		if prev := sv(r, "pendingFollowUpTask"); prev != "" {
+			merged = prev + "\n\n" + task
+		}
+		r.Set("pendingFollowUpTask", merged)
+		a.save()
+		a.changedLocked()
+		return r, nil
+	}
+	return a.startFollowUpTurnLocked(ctx, r, threadID, model, task)
+}
+
+func (a *Agent) startFollowUpTurnLocked(ctx context.Context, r *jsonx.Object, threadID, model, task string) (*jsonx.Object, error) {
 	if !liveRun(r) {
 		r.Set("status", "running")
 		r.Set("resumed", true)
@@ -1409,9 +1426,56 @@ func (a *Agent) followUpAgainLocked(ctx context.Context, r *jsonx.Object, task s
 	if source == "" {
 		source = "dispatch"
 	}
-	a.startTurnAsync(threadID, model, task, source, obj("personalRunId", r.Val("id")), r, true, "")
+	meta := obj("personalRunId", r.Val("id"))
+	go func() {
+		a.whenIdle(context.Background(), threadID, 2*time.Second)
+		err := a.host.StartTurn(context.Background(), threadID, model, task, source, meta, "")
+		if err == nil {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if jsonx.Truthy(r.Val("stopped")) {
+			return
+		}
+		a.finishRunLocked(context.Background(), r, "failed", nil, sp(err.Error()), true)
+	}()
 	a.changedLocked()
 	return r, nil
+}
+
+// drainPendingFollowUpLocked starts a clean follow-up turn for stop briefs that
+// arrived while the prior follow-up turn on threadID was still running.
+func (a *Agent) drainPendingFollowUpLocked(ctx context.Context, threadID string) {
+	run := a.runForThreadLocked(threadID)
+	if run == nil || liveRun(run) || jsonx.Truthy(run.Val("stopped")) {
+		return
+	}
+	pending := sv(run, "pendingFollowUpTask")
+	if pending == "" {
+		return
+	}
+	host, err := a.need()
+	if err != nil {
+		return
+	}
+	if !host.ThreadExists(ctx, threadID) {
+		run.Delete("pendingFollowUpTask")
+		a.save()
+		return
+	}
+	model := host.ThreadModel(ctx, threadID)
+	if model == "" {
+		model = host.DefaultModel(ctx)
+	}
+	if model == "" {
+		log.Printf("[Personal] queued follow-up on %s skipped: no model configured", threadID)
+		run.Delete("pendingFollowUpTask")
+		a.save()
+		return
+	}
+	run.Delete("pendingFollowUpTask")
+	_, _ = a.startFollowUpTurnLocked(ctx, run, threadID, model, pending)
 }
 
 // ── side replies and the "on it" ack ───────────────────────────────────
@@ -1839,6 +1903,7 @@ func (a *Agent) ThreadEvent(ctx context.Context, typ string, data *jsonx.Object)
 	switch typ {
 	case "generation_completed":
 		a.onCompletedLocked(ctx, data)
+		a.drainPendingFollowUpLocked(ctx, threadID)
 		if a.hideIfRepeatLocked(ctx, data) {
 			return
 		}
@@ -1851,11 +1916,13 @@ func (a *Agent) ThreadEvent(ctx context.Context, typ string, data *jsonx.Object)
 		}()
 	case "generation_error":
 		a.onErrorLocked(ctx, data)
+		a.drainPendingFollowUpLocked(ctx, threadID)
 	case "generation_stopped":
 		run := a.runForThreadLocked(threadID)
 		if run == nil || (run.Val("status") != "running" && run.Val("status") != "waiting") || (run.Val("kind") == "routine" && !jsonx.Truthy(run.Val("resumed"))) {
 			return
 		}
+		run.Delete("pendingFollowUpTask")
 		a.finishRunLocked(ctx, run, "failed", nil, sp("Stopped"), false)
 	}
 }

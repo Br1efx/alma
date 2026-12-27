@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/yetone/alma/server-go/internal/board"
+	"github.com/yetone/alma/server-go/internal/herdr"
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lead"
 	"github.com/yetone/alma/server-go/internal/mobilepush"
 	"github.com/yetone/alma/server-go/internal/settings"
@@ -155,4 +158,96 @@ func TestLeadIsChildInFile(t *testing.T) {
 			t.Errorf("IsChildInFile(%q) = %v, want %v", ref, got, want)
 		}
 	}
+}
+
+func TestManagedBoardAndWatchPushMuted(t *testing.T) {
+	schema := g37bSchema + `
+CREATE TABLE app_settings (id TEXT PRIMARY KEY, settings_data TEXT NOT NULL, updated_at TEXT);
+ALTER TABLE chat_threads ADD COLUMN metadata TEXT;
+`
+	s, db, sent := pushServerWith(t, schema)
+	s.Settings = &settings.Service{DB: s.DB}
+	s.Push.Mute = s.leadChildPushMuted
+	ctx := context.Background()
+	t.Setenv("ALMA_MOBILE_PUSH_IGNORE_IDLE", "1")
+
+	dir := t.TempDir()
+	boardsJSON := `{
+  "boards": [
+    {"id":"b_follow","name":"Followed","parallel":1,"follow":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},
+    {"id":"b_plain","name":"Plain","parallel":1,"follow":false,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+  ],
+  "cards": [
+    {"id":"c_follow","boardId":"b_follow","title":"Followed card","column":"doing","order":0,"chat":{"paneId":"p-board-follow","workspaceId":"w1","workspace":"app","agent":"agy"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","startedAt":"2026-01-01T00:01:00Z"},
+    {"id":"c_plain","boardId":"b_plain","title":"Plain card","column":"doing","order":0,"chat":{"paneId":"p-board-plain","workspaceId":"w1","workspace":"app","agent":"agy"},"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","startedAt":"2026-01-01T00:01:00Z"}
+  ]
+}`
+	boardsFile := filepath.Join(dir, "boards.json")
+	if err := os.WriteFile(boardsFile, []byte(boardsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.boards = board.New(board.Options{File: boardsFile})
+
+	watches := herdr.NewTaskWatches(filepath.Join(dir, "watches.json"), func() float64 { return 1000 }, nil)
+	wObj := jsonx.NewObject()
+	wObj.Set("paneId", "p-watched")
+	wObj.Set("threadId", "main")
+	wObj.Set("task", "run tests")
+	watches.Watch(wObj)
+	s.herdrRT = &herdr.Runtime{Watches: watches}
+
+	setUI := func(ui string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT OR REPLACE INTO app_settings (id, settings_data, updated_at) VALUES ('default', ?, '2026-01-01T00:00:00.000Z')`, `{"ui":`+ui+`}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := func(pane, actions string) {
+		t.Helper()
+		c := mobilepush.Content{ThreadID: "herdr:" + pane, Title: pane, Body: "body", Kind: "agent"}
+		if actions != "" {
+			c.Category = "herdr." + actions
+		}
+		if _, err := s.Push.Notify(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(step string, want ...string) {
+		t.Helper()
+		if len(*sent) != len(want) {
+			t.Fatalf("%s: sent %q, want %q", step, *sent, want)
+		}
+		for i := range want {
+			if (*sent)[i] != want[i] {
+				t.Fatalf("%s: sent %q, want %q", step, *sent, want)
+			}
+		}
+		*sent = nil
+	}
+
+	// Default: followed board card & TaskWatches pane are muted on normal done;
+	// unfollowed board card and unmanaged panes still push.
+	agent("p-board-follow", "done")
+	agent("p-watched", "done")
+	agent("p-board-plain", "done")
+	agent("p-free", "done")
+	expect("done pushes", "agent|p-board-plain|body", "agent|p-free|body")
+
+	// NeedsYou (blocked) still notifies by default.
+	agent("p-board-follow", "blocked")
+	agent("p-watched", "blocked")
+	expect("needs you pushes", "agent|p-board-follow|body", "agent|p-watched|body")
+
+	// Turning notifyLeadChildNeedsYou off mutes blocked pushes on managed panes too.
+	setUI(`{"notifyLeadChildNeedsYou":false}`)
+	agent("p-board-follow", "blocked")
+	agent("p-watched", "blocked")
+	agent("p-board-plain", "blocked")
+	expect("needs you off", "agent|p-board-plain|body")
+
+	// Turning muteLeadChildNotifications off restores all managed pushes.
+	setUI(`{"muteLeadChildNotifications":false,"notifyLeadChildNeedsYou":false}`)
+	agent("p-board-follow", "done")
+	agent("p-watched", "done")
+	expect("mute off", "agent|p-board-follow|body", "agent|p-watched|body")
 }

@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -221,6 +222,7 @@ func (s *Service) ObserveThreadEvent(frame []byte) {
 	case "generation_completed", "generation_error", "generation_stopped":
 		if id, _ := data.Val("threadId").(string); id != "" {
 			s.WakeThread(id, false)
+			s.wakePendingLead(id)
 		}
 	case "thread_deleted":
 		if id, _ := data.Val("id").(string); id != "" {
@@ -599,7 +601,71 @@ func (s *Service) anyWorking(l *leadRec) bool {
 	return false
 }
 
+// deliverInFlight serializes deliverReports per Service without adding fields
+// to Service: entries are always removed on return, and a wake that arrives
+// mid-delivery sets again so one more pass runs immediately afterward.
+var deliverInFlight struct {
+	mu     sync.Mutex
+	active map[*Service]bool
+	again  map[*Service]bool
+}
+
+// wakePendingLead delivers queued child reports right away when an Alma lead's
+// own turn ends, without waiting for the next sweep tick or a stale failure
+// backoff window.
+func (s *Service) wakePendingLead(threadID string) {
+	if s == nil || threadID == "" {
+		return
+	}
+	leadRef := AlmaRef(threadID)
+	s.lock()
+	pend := s.pending[leadRef]
+	l := s.leads[leadRef]
+	shouldDeliver := pend != nil && (l == nil || !l.Held) && s.o.Host != nil
+	if shouldDeliver {
+		delete(s.failed, leadRef)
+	}
+	s.mu.Unlock()
+	if shouldDeliver {
+		go s.deliverReports(context.Background())
+	}
+}
+
 func (s *Service) deliverReports(ctx context.Context) {
+	if s == nil || s.host() == nil {
+		return
+	}
+	deliverInFlight.mu.Lock()
+	if deliverInFlight.active == nil {
+		deliverInFlight.active = map[*Service]bool{}
+		deliverInFlight.again = map[*Service]bool{}
+	}
+	if deliverInFlight.active[s] {
+		deliverInFlight.again[s] = true
+		deliverInFlight.mu.Unlock()
+		return
+	}
+	deliverInFlight.active[s] = true
+	deliverInFlight.mu.Unlock()
+	defer func() {
+		deliverInFlight.mu.Lock()
+		delete(deliverInFlight.active, s)
+		delete(deliverInFlight.again, s)
+		deliverInFlight.mu.Unlock()
+	}()
+	for {
+		s.deliverReportsOnce(ctx)
+		deliverInFlight.mu.Lock()
+		if !deliverInFlight.again[s] {
+			deliverInFlight.mu.Unlock()
+			return
+		}
+		delete(deliverInFlight.again, s)
+		deliverInFlight.mu.Unlock()
+	}
+}
+
+func (s *Service) deliverReportsOnce(ctx context.Context) {
 	dirty := false
 	s.lock()
 	keys := append([]string(nil), s.pendOrder...)
@@ -773,6 +839,23 @@ func (s *Service) TellRef(ctx context.Context, ref, text string) bool {
 	return s.tellLead(ctx, ref, text)
 }
 
+// almaLeadBusy reports whether an Alma lead thread is currently running a
+// turn. Busy turns are never counted as start failures or dropped after
+// failGiveMs.
+func (s *Service) almaLeadBusy(ctx context.Context, threadID string) bool {
+	h := s.host()
+	if h == nil || threadID == "" {
+		return false
+	}
+	var st *AlmaStatus
+	if q, quick := h.(AlmaStatusOpt); quick {
+		st = q.AlmaStatusOpt(ctx, threadID, false)
+	} else {
+		st = h.AlmaStatus(ctx, threadID)
+	}
+	return st != nil && st.State == "running"
+}
+
 func (s *Service) tellLead(ctx context.Context, ref, text string) bool {
 	p := ParseRef(ref)
 	if p == nil {
@@ -791,13 +874,19 @@ func (s *Service) tellLead(ctx context.Context, ref, text string) bool {
 			log.Printf("[lead] tell %s: %v", ref, err)
 			r = "failed"
 		}
+		if r == "busy" || (r == "failed" && s.almaLeadBusy(ctx, p.ThreadID)) {
+			s.lock()
+			delete(s.failed, ref)
+			s.mu.Unlock()
+			return false
+		}
 		if r == "failed" {
 			return s.gaveUp(ref)
 		}
 		s.lock()
 		delete(s.failed, ref)
 		s.mu.Unlock()
-		return r != "busy"
+		return true
 	}
 	if p.ComputerID != "" {
 		return true

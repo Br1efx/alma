@@ -322,6 +322,8 @@ type hdsState struct {
 	swarms map[string]*hdsSwarmHost
 	// Another computer's own leads, by host (hds_remote_leads.go).
 	leadHosts map[string]*hdsLeadHost
+	// Cached followed-board and TaskWatches panes for managed alert muting (lead_mute.go).
+	managed hdsManagedCache
 
 	// Finding a chat in a long list (hds_timeline.go, hds_scrub.go):
 	// the settled chats' time sections fold each (Today's is settledFolded);
@@ -390,15 +392,22 @@ func (a *App) hdsConnectClientOnly() {
 // hdsAlert shows a desktop alert: one key once in 5s, none for the agent
 // the focused window shows; a click focuses the window and opens it.
 func (a *App) hdsAlert(al herdr.Alert) {
-	focused := ""
-	if a.win != nil && a.win.IsFocused() {
-		focused = a.cvRoute()
-	}
 	if !a.hdsHerdrOn() || !a.d1HerdrNotificationsEnabled() { // hds_off.go + d1_herdr_notify.go: Alma-only or Herdr notifications off (Discord: royce)
 		return
 	}
-	if a.leadMutesHerdr(al.HostID, al.PaneID, al.NeedsYou) { // lead_mute.go: a Lead child's
+	if a.leadMutesHerdr(al.HostID, al.PaneID, al.NeedsYou) { // lead_mute.go: Lead child, followed board card, or watched pane
 		return
+	}
+	if a.hdsProbeManagedAlert(al) {
+		return
+	}
+	a.hdsDeliverAlert(al)
+}
+
+func (a *App) hdsDeliverAlert(al herdr.Alert) {
+	focused := ""
+	if a.win != nil && a.win.IsFocused() {
+		focused = a.cvRoute()
 	}
 	if !a.hds.gate.Allow(al, focused) {
 		return

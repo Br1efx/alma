@@ -50,6 +50,9 @@ func (a *App) qwNtOnEvent(ev api.Event) {
 		if t := a.threadByID(d.ThreadID); t != nil && ux28Snoozed(t, time.Now()) {
 			return
 		}
+		if a.isPersonalBackgroundThread(d.ThreadID) { // lead_mute.go: mirrors server personal.Agent.OwnsNotification
+			return
+		}
 		if a.leadMutesThread(d.ThreadID, false) { // lead_mute.go: a Lead child's finished round
 			return
 		}
@@ -385,6 +388,9 @@ func (a *App) qwNtReplyNotification(threadID, messageID, overview string) {
 	go func() {
 		th, err := a.client.Thread(a.ctx, threadID)
 		if err != nil || th == nil {
+			return
+		}
+		if isPersonalBackgroundMeta(&th.Thread) && !a.persThread(threadID) {
 			return
 		}
 		var msg *api.Message

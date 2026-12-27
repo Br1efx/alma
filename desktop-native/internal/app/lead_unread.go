@@ -111,14 +111,21 @@ func (a *App) threadSets() *leadThreadSets {
 }
 
 // suppressLeadChildUnread reports whether id's unread state should be hidden:
-// true only for Lead child threads when showLeadChildrenInUnread is off and the
-// user did not manually mark it unread. A failed run counts as finished here:
-// its lead is told and takes it from there.
+// true for personal-agent background/cron threads (which report back to the
+// main conversation) and for Lead child threads when showLeadChildrenInUnread
+// is off, unless the user manually marked it unread. A failed run counts as
+// finished here: its lead is told and takes it from there.
 func (a *App) suppressLeadChildUnread(id string) bool {
-	if id == "" || a.showLeadChildrenInUnread() {
+	if id == "" {
 		return false
 	}
 	if st := w8States[a]; st != nil && st.manualUnread[id] {
+		return false
+	}
+	if a.isPersonalBackgroundThread(id) {
+		return true
+	}
+	if a.showLeadChildrenInUnread() {
 		return false
 	}
 	return a.isLeadChildThread(id)
@@ -142,11 +149,12 @@ func (a *App) hasAnyUnread() bool {
 	return false
 }
 
-// pruneLeadChildUnread removes suppressed Lead child IDs from a.unread (which
-// w8Unread then persists to alma.unreadThreadIds, cleaning up stale entries
-// from earlier versions as well as live changes when the setting is off).
+// pruneLeadChildUnread removes suppressed Lead child and personal-agent
+// background thread IDs from a.unread (which w8Unread then persists to
+// alma.unreadThreadIds, cleaning up stale entries from earlier versions as
+// well as live changes when the setting is off).
 func (a *App) pruneLeadChildUnread() {
-	if a.showLeadChildrenInUnread() || len(a.unread) == 0 {
+	if len(a.unread) == 0 {
 		return
 	}
 	for id, on := range a.unread {

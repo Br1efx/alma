@@ -974,3 +974,121 @@ func TestReportGoesToTheAskingThread(t *testing.T) {
 		t.Fatal(jsonx.MarshalString(got), h.notices)
 	}
 }
+
+func TestPendingFollowUpNotSteered(t *testing.T) {
+	ctx := context.Background()
+	w := HerdrWatch{ThreadID: "main", PaneID: "p1", WorkspaceID: "w1", Workspace: "app", StartedAt: 1}
+
+	t.Run("queues stops while busy and runs clean turn after quiet completion", func(t *testing.T) {
+		a, h, _ := newTurnAgent(t, `{"settings":{"threadId":"main","reportResults":true},"runs":[]}`)
+		// Simulate a prior turn finishing quietly with "(no output)" — a steered
+		// stop brief would have been swallowed by that closing turn.
+		a.host = quietTextHost{h}
+
+		run := a.HerdrStopped(ctx, "First stop brief", w, "")
+		if run == nil {
+			t.Fatal("expected initial follow-up run")
+		}
+		waitFor(t, h, func() bool { return len(h.turns) == 1 })
+		runThread := sv(run, "threadId")
+
+		// While the first follow-up turn is still active, two more stops arrive.
+		h.mu.Lock()
+		h.generating = 2
+		h.mu.Unlock()
+		if r2 := a.HerdrStopped(ctx, "Second stop brief", w, ""); r2 == nil {
+			t.Fatal("expected queued follow-up run")
+		}
+		if r3 := a.HerdrStopped(ctx, "Third stop brief", w, ""); r3 == nil {
+			t.Fatal("expected merged queued follow-up run")
+		}
+		// Give any erroneous async StartTurn a moment to show up.
+		time.Sleep(25 * time.Millisecond)
+		h.mu.Lock()
+		turnsWhileBusy := len(h.turns)
+		h.mu.Unlock()
+		if turnsWhileBusy != 1 {
+			t.Fatalf("second stop was sent/steered while follow-up run was busy: turns=%d", turnsWhileBusy)
+		}
+		got := a.GetRun(sv(run, "id"))
+		queued := sv(got, "pendingFollowUpTask")
+		if !strings.Contains(queued, "Second stop brief") || !strings.Contains(queued, "Third stop brief") {
+			t.Fatalf("expected merged pendingFollowUpTask, got %q", queued)
+		}
+
+		// Turn 1 ends quietly; queued briefs must immediately launch turn 2 cleanly.
+		a.ThreadEvent(ctx, "generation_completed", obj("threadId", runThread, "source", "dispatch", "assistantMessageId", "m1"))
+		waitFor(t, h, func() bool { return len(h.turns) == 2 })
+		h.mu.Lock()
+		turn2 := h.turns[1]
+		h.mu.Unlock()
+		if !strings.HasPrefix(turn2, runThread+"|") || !strings.Contains(turn2, "Second stop brief") || !strings.Contains(turn2, "Third stop brief") {
+			t.Fatalf("unexpected follow-up turn 2: %q", turn2)
+		}
+		got = a.GetRun(sv(run, "id"))
+		if sv(got, "pendingFollowUpTask") != "" {
+			t.Fatalf("pendingFollowUpTask was not cleared after drain: %q", sv(got, "pendingFollowUpTask"))
+		}
+		if got.Val("status") != "running" {
+			t.Fatalf("expected run status running for drained turn, got %v", got.Val("status"))
+		}
+	})
+
+	t.Run("drains queued stop after generation_error", func(t *testing.T) {
+		a, h, _ := newTurnAgent(t, `{"settings":{"threadId":"main","reportResults":true},"runs":[]}`)
+		run := a.HerdrStopped(ctx, "First stop", w, "")
+		waitFor(t, h, func() bool { return len(h.turns) == 1 })
+		runThread := sv(run, "threadId")
+
+		h.mu.Lock()
+		h.generating = 1
+		h.mu.Unlock()
+		a.HerdrStopped(ctx, "Queued after error", w, "")
+		time.Sleep(25 * time.Millisecond)
+		h.mu.Lock()
+		turnsWhileBusy := len(h.turns)
+		h.mu.Unlock()
+		if turnsWhileBusy != 1 {
+			t.Fatalf("second stop was sent while generating: turns=%d", turnsWhileBusy)
+		}
+		a.ThreadEvent(ctx, "generation_error", obj("threadId", runThread, "error", "boom"))
+		waitFor(t, h, func() bool { return len(h.turns) == 2 })
+		h.mu.Lock()
+		turn2 := h.turns[1]
+		h.mu.Unlock()
+		if !strings.Contains(turn2, "Queued after error") {
+			t.Fatalf("expected queued brief after error, got %q", turn2)
+		}
+	})
+
+	t.Run("Stop clears pendingFollowUpTask so stopped run does not restart", func(t *testing.T) {
+		a, h, _ := newTurnAgent(t, `{"settings":{"threadId":"main","reportResults":true},"runs":[]}`)
+		run := a.HerdrStopped(ctx, "First stop", w, "")
+		waitFor(t, h, func() bool { return len(h.turns) == 1 })
+		runID := sv(run, "id")
+		runThread := sv(run, "threadId")
+
+		h.mu.Lock()
+		h.generating = 1
+		h.mu.Unlock()
+		a.HerdrStopped(ctx, "Should cancel", w, "")
+		if _, err := a.Stop(ctx, runID, false); err != nil {
+			t.Fatal(err)
+		}
+		a.ThreadEvent(ctx, "generation_completed", obj("threadId", runThread, "source", "dispatch", "assistantMessageId", "m1"))
+		time.Sleep(25 * time.Millisecond)
+		h.mu.Lock()
+		n := len(h.turns)
+		h.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("stopped run restarted queued follow-up: turns=%d", n)
+		}
+		if sv(a.GetRun(runID), "pendingFollowUpTask") != "" {
+			t.Fatal("Stop did not clear pendingFollowUpTask")
+		}
+	})
+}
+
+type quietTextHost struct{ *fakeHost }
+
+func (quietTextHost) MessageText(context.Context, string) string { return "(no output)" }
