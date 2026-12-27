@@ -69,6 +69,31 @@ function addressList(a: AddressObject | AddressObject[] | undefined): string[] {
     return out;
 }
 
+/**
+ * Keep every attachment in one message on its own disk filename: when a name
+ * is already taken (checked case-insensitively so Windows and macOS never
+ * overwrite an earlier part), insert `-2`, `-3`, ... before the extension.
+ */
+export function uniqueAttachmentName(name: string, used: Set<string>): string {
+    const key = name.toLowerCase();
+    if (!used.has(key)) {
+        used.add(key);
+        return name;
+    }
+    const dot = name.lastIndexOf('.');
+    const hasExt = dot > 0 && dot < name.length - 1;
+    const stem = hasExt ? name.slice(0, dot) : name;
+    const ext = hasExt ? name.slice(dot) : '';
+    for (let n = 2; ; n++) {
+        const cand = `${stem}-${n}${ext}`;
+        const k = cand.toLowerCase();
+        if (!used.has(k)) {
+            used.add(k);
+            return cand;
+        }
+    }
+}
+
 class EmailAccountRunner {
     private client: ImapFlow | null = null;
     private stopped = false;
@@ -306,8 +331,10 @@ class EmailAccountRunner {
         if (parsed.attachments?.length) {
             const dir = path.join(app.getPath('userData'), 'email-attachments', account.id, opt.dir || String(uid));
             await fs.promises.mkdir(dir, { recursive: true });
+            const used = new Set<string>();
             for (const [i, att] of parsed.attachments.entries()) {
-                const safeName = (att.filename || `attachment-${i + 1}`).replace(/[/\\]/g, '_');
+                const baseName = (att.filename || `attachment-${i + 1}`).replace(/[/\\]/g, '_');
+                const safeName = uniqueAttachmentName(baseName, used);
                 const filePath = path.join(dir, safeName);
                 await fs.promises.writeFile(filePath, att.content);
                 attachments.push({

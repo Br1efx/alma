@@ -366,6 +366,29 @@ func strList(v []string) []any {
 	return out
 }
 
+// uniqueAttachmentName returns name when no attachment in the message has
+// claimed it yet, otherwise inserts "-2", "-3", ... before the extension
+// (case-insensitively so Windows and macOS never overwrite an earlier part).
+func uniqueAttachmentName(name string, used map[string]struct{}) string {
+	key := strings.ToLower(name)
+	if _, exists := used[key]; !exists {
+		used[key] = struct{}{}
+		return name
+	}
+	stem, ext := name, ""
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 && dot < len(name)-1 {
+		stem, ext = name[:dot], name[dot:]
+	}
+	for n := 2; ; n++ {
+		cand := stem + "-" + strconv.Itoa(n) + ext
+		k := strings.ToLower(cand)
+		if _, exists := used[k]; !exists {
+			used[k] = struct{}{}
+			return cand
+		}
+	}
+}
+
 // store is EmailAccountRunner.storeMessage: the new-mail entry of the
 // batch ({from, subject}), or nil when the message is already in.
 // storeOpt is how a message came in: dir names its attachment folder (the
@@ -417,12 +440,14 @@ func (m *Manager) store(ctx context.Context, acct *account, uid uint32, raw []by
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
+		used := make(map[string]struct{}, len(pm.Attachments))
 		for i, a := range pm.Attachments {
 			name := "attachment-" + strconv.Itoa(i+1)
 			if a.Filename != nil && *a.Filename != "" {
 				name = *a.Filename
 			}
 			name = strings.NewReplacer("/", "_", `\`, "_").Replace(name)
+			name = uniqueAttachmentName(name, used)
 			p := filepath.Join(dir, name)
 			if err := os.WriteFile(p, a.Content, 0o644); err != nil {
 				return nil, err

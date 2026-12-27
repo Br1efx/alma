@@ -591,3 +591,204 @@ func TestJSStrings(t *testing.T) {
 		t.Errorf("collapse: %q", got)
 	}
 }
+
+func TestUniqueAttachmentName(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "duplicates with extension",
+			in:   []string{"report.txt", "report.txt", "report.txt"},
+			want: []string{"report.txt", "report-2.txt", "report-3.txt"},
+		},
+		{
+			name: "skips pre-existing suffixed name",
+			in:   []string{"report.txt", "report-2.txt", "report.txt"},
+			want: []string{"report.txt", "report-2.txt", "report-3.txt"},
+		},
+		{
+			name: "explicit name colliding with generated suffix",
+			in:   []string{"report.txt", "report.txt", "report-2.txt"},
+			want: []string{"report.txt", "report-2.txt", "report-2-2.txt"},
+		},
+		{
+			name: "case-insensitive collision",
+			in:   []string{"Report.txt", "report.txt", "REPORT.TXT"},
+			want: []string{"Report.txt", "report-2.txt", "REPORT-3.TXT"},
+		},
+		{
+			name: "no extension",
+			in:   []string{"README", "README"},
+			want: []string{"README", "README-2"},
+		},
+		{
+			name: "dotfile",
+			in:   []string{".env", ".env"},
+			want: []string{".env", ".env-2"},
+		},
+		{
+			name: "multi-dot extension",
+			in:   []string{"archive.tar.gz", "archive.tar.gz"},
+			want: []string{"archive.tar.gz", "archive.tar-2.gz"},
+		},
+		{
+			name: "trailing dot",
+			in:   []string{"foo.", "foo."},
+			want: []string{"foo.", "foo.-2"},
+		},
+		{
+			name: "non-ascii",
+			in:   []string{"报告.txt", "报告.txt"},
+			want: []string{"报告.txt", "报告-2.txt"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			used := map[string]struct{}{}
+			got := make([]string, len(tc.in))
+			for i, name := range tc.in {
+				got[i] = uniqueAttachmentName(name, used)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreDuplicateAttachmentNames(t *testing.T) {
+	h := newMailHarness(t, true)
+	h.addAccount(t, "em_dup", false, mockPass)
+	acct, err := h.mgr.account(context.Background(), "em_dup")
+	if err != nil || acct == nil {
+		t.Fatalf("account: %v %v", acct, err)
+	}
+
+	// Go in-process parser path: two report.txt parts plus a case-variant Report.txt.
+	raw := crlf(strings.Join([]string{
+		"From: alice@example.invalid",
+		"To: bob@example.invalid",
+		"Subject: Duplicate reports",
+		"Message-ID: <dup-report@example.invalid>",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="b"`,
+		"",
+		"--b",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"See attached",
+		"--b",
+		"Content-Type: text/csv",
+		`Content-Disposition: attachment; filename="report.txt"`,
+		"",
+		"first",
+		"--b",
+		"Content-Type: text/csv",
+		`Content-Disposition: attachment; filename="report.txt"`,
+		"",
+		"second",
+		"--b",
+		"Content-Type: text/csv",
+		`Content-Disposition: attachment; filename="Report.txt"`,
+		"",
+		"third",
+		"--b--",
+		"",
+	}, "\n"))
+	if pm, ok := parseMail(raw); !ok || len(pm.Attachments) != 3 {
+		t.Fatalf("parseMail: ok=%v len=%d", ok, len(pm.Attachments))
+	}
+	if _, err := h.mgr.store(context.Background(), acct, 101, raw, storeOpt{}); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	var attsJSON string
+	if err := h.db.QueryRow(`SELECT attachments FROM inbox_items WHERE account_id = 'em_dup' AND message_id = '<dup-report@example.invalid>'`).Scan(&attsJSON); err != nil {
+		t.Fatal(err)
+	}
+	var atts []struct {
+		Filename string `json:"filename"`
+		Path     string `json:"path"`
+		Size     int64  `json:"size"`
+		Mime     string `json:"mime"`
+	}
+	if err := json.Unmarshal([]byte(attsJSON), &atts); err != nil {
+		t.Fatalf("unmarshal attachments: %v", err)
+	}
+	dir := filepath.Join(h.mgr.DataDir, "email-attachments", "em_dup", "101")
+	wantGo := []struct {
+		filename, content string
+	}{
+		{"report.txt", "first"},
+		{"report-2.txt", "second"},
+		{"Report-3.txt", "third"},
+	}
+	if len(atts) != len(wantGo) {
+		t.Fatalf("got %d attachments, want %d: %s", len(atts), len(wantGo), attsJSON)
+	}
+	for i, w := range wantGo {
+		wantPath := filepath.Join(dir, w.filename)
+		if atts[i].Filename != w.filename || atts[i].Path != wantPath || atts[i].Size != int64(len(w.content)) || atts[i].Mime != "text/csv" {
+			t.Fatalf("att[%d] = %+v, want filename=%q path=%q size=%d", i, atts[i], w.filename, wantPath, len(w.content))
+		}
+		b, err := os.ReadFile(atts[i].Path)
+		if err != nil || string(b) != w.content {
+			t.Fatalf("read att[%d] (%s): %q %v, want %q", i, atts[i].Path, string(b), err, w.content)
+		}
+	}
+
+	// Node fallback parser path: sanitization collisions (a/b.txt vs a\b.txt)
+	// and an explicit name colliding with a fallback attachment-N name.
+	h.parseFn = func(string) (json.RawMessage, error) {
+		return json.RawMessage(`{
+			"messageId":"<dup-node@example.invalid>",
+			"subject":"Node dup",
+			"from":["alice@example.invalid"],
+			"to":[],
+			"cc":[],
+			"date":null,
+			"text":"body",
+			"html":null,
+			"attachments":[
+				{"filename":"a/b.txt","contentType":"text/plain","size":5,"content":"c2xhc2g="},
+				{"filename":"a\\b.txt","contentType":"text/plain","size":9,"content":"YmFja3NsYXNo"},
+				{"filename":"attachment-4","contentType":"text/plain","size":8,"content":"ZXhwbGljaXQ="},
+				{"filename":null,"contentType":"text/plain","size":8,"content":"ZmFsbGJhY2s="}
+			]
+		}`), nil
+	}
+	gb := crlf("From: a@x\nSubject: gb\nMessage-ID: <dup-node@example.invalid>\nContent-Type: text/plain; charset=gb2312\n\nhi\n")
+	if _, err := h.mgr.store(context.Background(), acct, 102, gb, storeOpt{}); err != nil {
+		t.Fatalf("store node: %v", err)
+	}
+	if err := h.db.QueryRow(`SELECT attachments FROM inbox_items WHERE account_id = 'em_dup' AND message_id = '<dup-node@example.invalid>'`).Scan(&attsJSON); err != nil {
+		t.Fatal(err)
+	}
+	atts = nil
+	if err := json.Unmarshal([]byte(attsJSON), &atts); err != nil {
+		t.Fatalf("unmarshal node attachments: %v", err)
+	}
+	nodeDir := filepath.Join(h.mgr.DataDir, "email-attachments", "em_dup", "102")
+	wantNode := []struct {
+		filename, content string
+	}{
+		{"a_b.txt", "slash"},
+		{"a_b-2.txt", "backslash"},
+		{"attachment-4", "explicit"},
+		{"attachment-4-2", "fallback"},
+	}
+	if len(atts) != len(wantNode) {
+		t.Fatalf("got %d node attachments, want %d: %s", len(atts), len(wantNode), attsJSON)
+	}
+	for i, w := range wantNode {
+		wantPath := filepath.Join(nodeDir, w.filename)
+		if atts[i].Filename != w.filename || atts[i].Path != wantPath {
+			t.Fatalf("node att[%d] = %+v, want filename=%q path=%q", i, atts[i], w.filename, wantPath)
+		}
+		b, err := os.ReadFile(atts[i].Path)
+		if err != nil || string(b) != w.content {
+			t.Fatalf("read node att[%d] (%s): %q %v, want %q", i, atts[i].Path, string(b), err, w.content)
+		}
+	}
+}
