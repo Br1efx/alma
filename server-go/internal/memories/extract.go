@@ -794,18 +794,30 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 	meta.Set("originAnchors", anchors)
 	// With screen activity's memories kept out of chats, one of them must
 	// not stand in for what this chat learned.
-	emb, candidates, err := r.find(ctx, trimmed, 5, 0.3, !activityInChats(r.db))
+	emb, candidates, err := r.find(ctx, trimmed, 10, 0.3, !activityInChats(r.db))
 	if err != nil {
 		return err
 	}
+	contentToInsert := trimmed
 	if len(candidates) > 0 {
+		normNew := strings.ToLower(normalizeMemoryContent(trimmed))
+		for _, m := range candidates {
+			if strings.ToLower(normalizeMemoryContent(m.content)) == normNew {
+				log.Printf("[Memory] Skipping exact duplicate of %s", m.id)
+				return nil
+			}
+		}
 		lines := make([]string, len(candidates))
 		for i, m := range candidates {
 			tag, err := durabilityTag(m)
 			if err != nil {
 				return err
 			}
-			lines[i] = strconv.Itoa(i+1) + ". " + tag + " " + m.content + " " + memoryTemporalContext(m)
+			sourceTag := ""
+			if o, ok := jsonx.AsObject(m.metadata); ok && o.Val("source") == "manual" {
+				sourceTag = "[manual] "
+			}
+			lines[i] = strconv.Itoa(i+1) + ". " + sourceTag + tag + " " + m.content + " " + memoryTemporalContext(m)
 		}
 		self := &sleepMemory{createdAt: dbrow.Now(), metadata: meta}
 		prompt := memoryTimeRules + "\n\nNew memory to add: \"" + trimmed + "\" " + memoryTemporalContext(self) + "\n\nExisting memories in the database:\n" + strings.Join(lines, "\n") + dedupTail
@@ -816,9 +828,14 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 			v, err := jsonx.Parse([]byte(span))
 			if err != nil {
 				log.Print("[Memory] Failed to parse dedup response, proceeding with add")
-			} else if o, ok := jsonx.AsObject(v); ok && o.Val("isDuplicate") == true {
-				log.Print("[Memory] Skipping duplicate")
-				return nil
+			} else if o, ok := jsonx.AsObject(v); ok {
+				if o.Val("isDuplicate") == true {
+					log.Print("[Memory] Skipping duplicate")
+					return nil
+				}
+				if c, ok := o.Val("content").(string); ok && jsonx.TrimJS(c) != "" {
+					contentToInsert = jsonx.TrimJS(c)
+				}
 			}
 		}
 	}
@@ -827,7 +844,7 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 		if r.botID != "" {
 			meta.Set("botId", r.botID)
 		}
-		row, err = insertMemory(tx, trimmed, emb, addOpts{threadID: r.in.ThreadID, messageID: r.in.MessageID, userID: r.userID, metadata: meta})
+		row, err = insertMemory(tx, contentToInsert, emb, addOpts{threadID: r.in.ThreadID, messageID: r.in.MessageID, userID: r.userID, metadata: meta})
 		return err
 	})
 	if err != nil {
@@ -846,12 +863,15 @@ Is the new memory essentially a duplicate of any existing memory? Consider it a 
 - It carries the same core fact (even if worded differently).
 - It is a subset of an existing memory (the existing one already implies it) — adding it would be redundant.
 - It is a vaguer or noisier restatement of an existing, cleaner memory.
+- An existing memory marked [manual] is user-confirmed: keep that version and treat a paraphrased restatement as a duplicate.
 
 It is NOT a duplicate if it adds a materially new fact, constraint, or detail not present in any existing memory.
 
+When writing any kept memory content, preserve exact identifiers (CLI commands, subcommands, tool names, flags, model IDs, file paths, code identifiers) verbatim.
+
 Respond with ONLY a JSON object:
 - If duplicate: {"isDuplicate": true, "reason": "brief explanation", "duplicateOf": <number>}
-- If not duplicate: {"isDuplicate": false}
+- If not duplicate: {"isDuplicate": false} (or include "content" with ONLY the materially new incremental fact when an existing memory already covers the rest)
 
 Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`
 

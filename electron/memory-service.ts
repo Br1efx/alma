@@ -16,7 +16,7 @@ import {
 } from './database-schema';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { and, eq, desc, sql } from 'drizzle-orm';
-import { normalizeMemoryContent, survivorRank } from './memory-sleep-helpers';
+import { cosineSimilarity, normalizeMemoryContent, survivorRank } from './memory-sleep-helpers';
 import { MEMORY_TIME_RULES, memoryTemporalContext, temporalDuplicateIdentity } from './memory-chronology';
 import { networkFetch } from './network';
 import { app } from './headless/electron-shim';
@@ -727,12 +727,26 @@ export class MemoryService {
         }
 
         const candidates = await this.searchMemories(embedding, {
-            limit: options?.candidateLimit ?? 5,
+            limit: options?.candidateLimit ?? 10,
             threshold: options?.candidateThreshold ?? 0.3,
             userIds: options?.userIds,
         });
 
+        let contentToInsert = trimmed;
         if (candidates.length > 0) {
+            const normalizedNew = normalizeMemoryContent(trimmed).toLowerCase();
+            const exactDup = candidates.find(m => normalizeMemoryContent(m.content).toLowerCase() === normalizedNew);
+            if (exactDup) {
+                const reason = `exact duplicate of existing memory ${exactDup.id}`;
+                console.log(`[Memory] Skipping exact duplicate — ${reason}`);
+                return {
+                    memory: null,
+                    skipped: true,
+                    reason,
+                    duplicateOf: { id: exactDup.id, content: exactDup.content, score: exactDup.score },
+                };
+            }
+
             console.log(`[Memory] Dedup: ${candidates.length} similar candidate(s)`);
             candidates.forEach((m, i) => {
                 console.log(`[Memory]   ${i + 1}. score=${m.score.toFixed(3)}: "${m.content.substring(0, 60)}..."`);
@@ -742,7 +756,8 @@ export class MemoryService {
                 .map((m, i) => {
                     const meta = m.metadata as MemoryMetadata;
                     const durability = meta.durability === 'temporary' ? '[temporary]' : '[permanent]';
-                    return `${i + 1}. ${durability} ${m.content} ${memoryTemporalContext(m)}`;
+                    const source = meta.source === 'manual' ? '[manual] ' : '';
+                    return `${i + 1}. ${source}${durability} ${m.content} ${memoryTemporalContext(m)}`;
                 })
                 .join('\n');
 
@@ -755,12 +770,15 @@ Is the new memory essentially a duplicate of any existing memory? Consider it a 
 - It carries the same core fact (even if worded differently).
 - It is a subset of an existing memory (the existing one already implies it) — adding it would be redundant.
 - It is a vaguer or noisier restatement of an existing, cleaner memory.
+- An existing memory marked [manual] is user-confirmed: keep that version and treat a paraphrased restatement as a duplicate.
 
 It is NOT a duplicate if it adds a materially new fact, constraint, or detail not present in any existing memory.
 
+When writing any kept memory content, preserve exact identifiers (CLI commands, subcommands, tool names, flags, model IDs, file paths, code identifiers) verbatim.
+
 Respond with ONLY a JSON object:
 - If duplicate: {"isDuplicate": true, "reason": "brief explanation", "duplicateOf": <number>}
-- If not duplicate: {"isDuplicate": false}
+- If not duplicate: {"isDuplicate": false} (or include "content" with ONLY the materially new incremental fact when an existing memory already covers the rest)
 
 Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`;
 
@@ -774,7 +792,7 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                 const jsonMatch = dedupResult.text.match(/\{[\s\S]*\}/);
                 if (jsonMatch) {
                     try {
-                        const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number };
+                        const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number; content?: string };
                         if (parsed.isDuplicate === true) {
                             const idx = typeof parsed.duplicateOf === 'number' ? parsed.duplicateOf - 1 : -1;
                             const dup = idx >= 0 ? candidates[idx] : undefined;
@@ -787,6 +805,9 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                                 duplicateOf: dup ? { id: dup.id, content: dup.content, score: dup.score } : undefined,
                             };
                         }
+                        if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
+                            contentToInsert = parsed.content.trim();
+                        }
                     } catch {
                         console.log('[Memory] Failed to parse dedup response, proceeding with add');
                     }
@@ -796,7 +817,7 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
             }
         }
 
-        const memory = await this.addMemory(trimmed, embedding, options);
+        const memory = await this.addMemory(contentToInsert, embedding, options);
         return { memory, skipped: false };
     }
 
@@ -930,6 +951,21 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
         }
 
         return results;
+    }
+
+    // Fetch stored embeddings for a specific set of memory IDs.
+    getMemoryEmbeddingsByIds(ids: string[]): Map<string, Float32Array> {
+        const result = new Map<string, Float32Array>();
+        if (!this.sqlite || ids.length === 0) return result;
+        const placeholders = ids.map(() => '?').join(', ');
+        const rows = this.sqlite
+            .prepare(`SELECT memory_id, embedding FROM memory_embeddings WHERE memory_id IN (${placeholders})`)
+            .all(...ids) as Array<{ memory_id: string; embedding: Buffer | string }>;
+        for (const row of rows) {
+            const vec = parseEmbedding(row.embedding);
+            if (vec) result.set(row.memory_id, vec);
+        }
+        return result;
     }
 
     // Get all memories with optional filters
@@ -1402,6 +1438,56 @@ function parseEmbedding(value: Buffer | string | number[] | unknown): Float32Arr
     return null;
 }
 
+export const MEMORY_RECALL_DEDUP_THRESHOLD = 0.88;
+
+// Collapse near-duplicate memories before injecting them into chat context so
+// a manual entry and a paraphrased auto summary don't consume multiple slots.
+// When two memories match (normalized text equality or high cosine similarity),
+// a manual (user-confirmed) entry wins over an auto entry; otherwise the higher-
+// scored entry is kept.
+export function dedupeRetrievedMemories<T extends { id: string; content: string; score: number; metadata?: unknown }>(
+    items: T[],
+    limit: number,
+    embeddingsById?: Map<string, Float32Array>,
+    simThreshold = MEMORY_RECALL_DEDUP_THRESHOLD
+): T[] {
+    if (items.length <= 1 || limit <= 0) return items.slice(0, Math.max(limit, 0));
+    const isManual = (m: T) => (m.metadata as { source?: string } | null | undefined)?.source === 'manual';
+    const kept: T[] = [];
+    const keptNorms: string[] = [];
+
+    for (const candidate of items) {
+        const norm = normalizeMemoryContent(candidate.content).toLowerCase();
+        const vec = embeddingsById?.get(candidate.id);
+        let dupIndex = -1;
+        for (let i = 0; i < kept.length; i++) {
+            if (norm === keptNorms[i]) {
+                dupIndex = i;
+                break;
+            }
+            const keptVec = embeddingsById?.get(kept[i].id);
+            if (
+                !(isManual(candidate) && isManual(kept[i])) &&
+                vec &&
+                keptVec &&
+                vec.length === keptVec.length &&
+                cosineSimilarity(vec, keptVec) >= simThreshold
+            ) {
+                dupIndex = i;
+                break;
+            }
+        }
+        if (dupIndex === -1) {
+            kept.push(candidate);
+            keptNorms.push(norm);
+        } else if (isManual(candidate) && !isManual(kept[dupIndex])) {
+            kept[dupIndex] = candidate;
+            keptNorms[dupIndex] = norm;
+        }
+    }
+    return kept.slice(0, limit);
+}
+
 // Re-export the pure cosine helper from memory-sleep-helpers so existing
 // imports of `cosineSimilarity` from './memory-service' keep working.
 export { cosineSimilarity } from './memory-sleep-helpers';
@@ -1555,6 +1641,7 @@ ONLY extract information that:
 - Transient states: "User seems frustrated", "User is in a hurry"
 - AI actions: "Generating image with parameters...", "Currently helping with..."
 - One-off requests that won't recur
+- Facts or preferences that were already manually saved via memory management commands (e.g., \`alma memory add\`) in this conversation
 
 ## Guidelines
 
@@ -1566,7 +1653,7 @@ ONLY extract information that:
 
 ## Language
 
-Write each memory's content in the language the user writes in: when the user writes Chinese, the memory is in Chinese; when Japanese, in Japanese. Keep names, code, file paths and product names as they are. Only the JSON keys and the "durability" values stay in English. The examples below are in English only for illustration.
+Write each memory's content in the language the user writes in: when the user writes Chinese, the memory is in Chinese; when Japanese, in Japanese. Keep names, code, file paths and product names as they are. Copy exact identifiers (CLI commands, subcommands, tool names, flags, model IDs, file paths, code identifiers) verbatim from the conversation — never guess, abbreviate, or substitute a similar name. Only the JSON keys and the "durability" values stay in English. The examples below are in English only for illustration.
 
 ## Response Format
 

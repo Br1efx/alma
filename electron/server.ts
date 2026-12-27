@@ -227,6 +227,7 @@ import { saveReferenceAudio } from './tts/mlx/voice';
 import {
     memoryService,
     type EmbeddingProvider,
+    dedupeRetrievedMemories,
     formatMemoriesForContext,
     MEMORY_SUMMARIZATION_PROMPT,
     memoryLanguage,
@@ -26760,12 +26761,20 @@ One line, in the language of the user's message. Match the storage format. No qu
 
             const queryEmbedding = await memoryService.generateEmbedding(searchQuery, embeddingProvider);
             const linkedIds = userId ? linkedUserIds(userId) : undefined;
-            const relevantMemories = await memoryService.searchMemories(queryEmbedding, {
-                limit: memorySettings.maxRetrievedMemories,
+            const rawMemories = await memoryService.searchMemories(queryEmbedding, {
+                limit: memorySettings.maxRetrievedMemories * 2,
                 threshold: memorySettings.similarityThreshold,
                 userIds: linkedIds,
                 skipActivity: !memorySettings.activityInChats,
             });
+            const relevantMemories =
+                rawMemories.length > 1
+                    ? dedupeRetrievedMemories(
+                          rawMemories,
+                          memorySettings.maxRetrievedMemories,
+                          memoryService.getMemoryEmbeddingsByIds(rawMemories.map(m => m.id))
+                      )
+                    : rawMemories.slice(0, memorySettings.maxRetrievedMemories);
 
             if (relevantMemories.length > 0) {
                 console.log(`Retrieved ${relevantMemories.length} relevant memories for context`);
