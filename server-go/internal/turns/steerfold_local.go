@@ -25,6 +25,7 @@ import (
 	"errors"
 	"log"
 	"path/filepath"
+	"strings"
 
 	"github.com/yetone/alma/server-go/ai"
 	"github.com/yetone/alma/server-go/internal/dbrow"
@@ -67,15 +68,31 @@ func (t *turn) settleSteeredLocal(ctx context.Context, db *sql.DB, id string) st
 	case err != nil:
 		return "settle read: " + err.Error()
 	}
-	if !settleFinishedStepParts(row.parts) {
+	partsChanged := settleFinishedStepParts(row.parts)
+	alreadySteered := row.metadata != nil && row.metadata.Val("steered") == true
+	needsSteered := !alreadySteered && (partsChanged || hasTrailingReasoningParts(row.parts))
+	if !partsChanged && !needsSteered {
 		return ""
 	}
-	stored, images := t.rowPlan(jsonx.Marshal(row.message))
-	switch {
-	case stored == nil:
-		return "settle: a row Node writes"
-	case images:
-		return "settle: images"
+	meta := row.metadata
+	if meta == nil {
+		meta = jsonx.NewObject()
+	}
+	if needsSteered {
+		meta.Set("steered", true)
+	}
+	metaStr := string(jsonx.Marshal(meta))
+
+	var stored []byte
+	if partsChanged {
+		var images bool
+		stored, images = t.rowPlan(jsonx.Marshal(row.message))
+		switch {
+		case stored == nil:
+			return "settle: a row Node writes"
+		case images:
+			return "settle: images"
+		}
 	}
 	err = func() error {
 		tx, err := db.BeginTx(ctx, nil)
@@ -83,16 +100,23 @@ func (t *turn) settleSteeredLocal(ctx context.Context, db *sql.DB, id string) st
 			return err
 		}
 		defer tx.Rollback()
-		res, err := tx.ExecContext(ctx, `UPDATE chat_messages SET message = ?, updated_at = ? WHERE id = ?`, string(stored), dbrow.Now(), id)
+		var res sql.Result
+		if partsChanged {
+			res, err = tx.ExecContext(ctx, `UPDATE chat_messages SET message = ?, metadata = ?, updated_at = ? WHERE id = ?`, string(stored), metaStr, dbrow.Now(), id)
+		} else {
+			res, err = tx.ExecContext(ctx, `UPDATE chat_messages SET metadata = ?, updated_at = ? WHERE id = ?`, metaStr, dbrow.Now(), id)
+		}
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return sql.ErrNoRows
 		}
-		// syncGalleryImagesForMessage of a row with no images.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM gallery_images WHERE message_id = ?`, id); err != nil {
-			return err
+		if partsChanged {
+			// syncGalleryImagesForMessage of a row with no images.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM gallery_images WHERE message_id = ?`, id); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}()
@@ -115,6 +139,24 @@ func (t *turn) settleSteeredLocal(ctx context.Context, db *sql.DB, id string) st
 		}
 	}
 	return ""
+}
+
+// hasTrailingReasoningParts reports whether parts' last non-step-start,
+// non-blank-text item is a non-empty reasoning block.
+func hasTrailingReasoningParts(parts []any) bool {
+	for i := len(parts) - 1; i >= 0; i-- {
+		po, ok := jsonx.AsObject(parts[i])
+		if !ok {
+			return false
+		}
+		typ, _ := po.Val("type").(string)
+		txt, _ := po.Val("text").(string)
+		if typ == "step-start" || (typ == "text" && strings.TrimSpace(txt) == "") {
+			continue
+		}
+		return typ == "reasoning" && strings.TrimSpace(txt) != ""
+	}
+	return false
 }
 
 // settleFinishedStepParts sets every reasoning / text part still

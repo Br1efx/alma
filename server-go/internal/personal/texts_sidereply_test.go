@@ -40,3 +40,17 @@ func TestSideReplyPromptKeepsRequestsOutOfChat(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSideReplyStripsThinkAndClampsParagraph(t *testing.T) {
+	r, ok := ParseSideReply("<think>User feels sleepy; no tool work needed.</think>\nCHAT\n先去睡会儿吧\n\nExtra reasoning paragraph that must not leak.")
+	if !ok || r.Work || r.Same || r.Reply != "先去睡会儿吧" {
+		t.Fatalf("leading think + trailing paragraph: got %+v ok=%v", r, ok)
+	}
+	r, ok = ParseSideReply("<THINKING>İstanbul check</THINKING><thought>short answer</thought>\nWORK\n\"好嘞，我看下构建进度\"\n\nExtra trailing explanation")
+	if !ok || !r.Work || r.Same || r.Reply != "好嘞，我看下构建进度" {
+		t.Fatalf("chained think + quotes: got %+v ok=%v", r, ok)
+	}
+	if _, ok := ParseSideReply("<think>unfinished reasoning without close tag\nCHAT\n好"); ok {
+		t.Fatal("unclosed leading <think> must be rejected")
+	}
+}

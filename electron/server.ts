@@ -32,7 +32,7 @@ import { titleLanguageHint } from './title-language';
 import { unquoteTitle } from './title-quotes';
 import { wellFormedJsonStringify } from './well-formed-json';
 import { stripAlmaNotificationFromParts } from './alma-notification-channel';
-import { buildReplyNotificationPreview } from './reply-notification-preview';
+import { buildReplyNotificationPreview, stripInlineThinkTags } from './reply-notification-preview';
 import { isChannelSource, isSilentNotificationOnlyTurn } from './channels/silent-reply';
 import { withResponsesMessageType } from './responses-message-type';
 import { isStreamTerminationError } from './stream-termination';
@@ -10306,10 +10306,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                     if (!toolModelResult.model) return null;
                     const parsed = parseModelString(toolModelResult.model);
                     if (!parsed) return null;
-                    const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId);
+                    const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId, { minimalReasoning: true });
                     if (!aiModel) return null;
                     const result = await generateText({ model: aiModel, system, prompt, abortSignal: AbortSignal.timeout(toolModelTimeoutMs(30000)) });
-                    return result.text?.trim() || null;
+                    return stripInlineThinkTags(result.text ?? '').trim() || null;
                 } catch (err) {
                     console.warn('[ThreadBrief] small-model call failed:', err instanceof Error ? err.message : err);
                     return null;
@@ -26199,14 +26199,34 @@ Write it in the same language as the user's message (or the agent's reply if the
      */
     /**
      * A bubble left behind by a steering fold: its step finished, so any
-     * reasoning/text part still marked `streaming` is complete, not cut off.
+     * reasoning/text part still marked `streaming` is complete, and the row is
+     * marked `steered` so cut-off trailing reasoning stays folded in its
+     * thinking box rather than promoting to reply text.
      */
     private settleSteeredBubble(messageStorageId: string): void {
         try {
             const row = databaseService.getMessageById(messageStorageId);
-            const parts = settleFinishedStepParts(row?.message.parts as UIPart[] | undefined);
-            if (!row || !parts) return;
-            const updated = databaseService.updateMessageContent(messageStorageId, { ...row.message, parts } as UIMessage);
+            if (!row) return;
+            const rawParts = row.message.parts as UIPart[] | undefined;
+            const parts = settleFinishedStepParts(rawParts);
+            let hasTrailingReasoning = false;
+            if (Array.isArray(rawParts)) {
+                for (let i = rawParts.length - 1; i >= 0; i--) {
+                    const p = rawParts[i] as { type?: string; text?: string } | undefined;
+                    if (!p) break;
+                    if (p.type === 'step-start' || (p.type === 'text' && !(p.text ?? '').trim())) continue;
+                    hasTrailingReasoning = p.type === 'reasoning' && Boolean((p.text ?? '').trim());
+                    break;
+                }
+            }
+            const needsSteered = (row.metadata as Record<string, unknown> | undefined)?.steered !== true && (Boolean(parts) || hasTrailingReasoning);
+            if (!parts && !needsSteered) return;
+            if (needsSteered) {
+                databaseService.updateMessageMetadata(messageStorageId, { steered: true } as Record<string, unknown>);
+            }
+            const updated = parts
+                ? databaseService.updateMessageContent(messageStorageId, { ...row.message, parts } as UIMessage)
+                : databaseService.getMessageById(messageStorageId);
             if (updated) this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(this.extractAndPersistImages(updated)));
         } catch (err) {
             console.warn('[Steering] failed to settle the steered bubble:', err);
@@ -45056,10 +45076,10 @@ ${result.logs}
                     if (!chosen) return null;
                     const parsed = parseModelString(chosen);
                     if (!parsed) return null;
-                    const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId);
+                    const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId, { minimalReasoning: true });
                     if (!aiModel) return null;
                     const result = await generateText({ model: aiModel, system, prompt, abortSignal: AbortSignal.timeout(toolModelTimeoutMs(30000)) });
-                    return result.text?.trim() || null;
+                    return stripInlineThinkTags(result.text ?? '').trim() || null;
                 } catch (err) {
                     console.warn('[Personal] triage model failed:', err instanceof Error ? err.message : err);
                     return null;

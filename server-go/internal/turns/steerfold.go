@@ -230,8 +230,10 @@ func steerHasFilePart(body json.RawMessage) bool {
 	return false
 }
 
-// bubbleNeedsSettle: settleFinishedStepParts of the row's parts is not null
-// (a reasoning or text part still `streaming`). No row: nothing to settle.
+// bubbleNeedsSettle reports whether the bubble left behind by a steering fold
+// needs a settle write: either a reasoning/text part is still `streaming`, or
+// the bubble ends on a trailing reasoning part (e.g. already marked `done` by
+// ACP soft cancel) without metadata.steered yet. No row: nothing to settle.
 func bubbleNeedsSettle(ctx context.Context, db *sql.DB, id string) (bool, error) {
 	var raw sql.NullString
 	err := db.QueryRowContext(ctx, `SELECT message FROM chat_messages WHERE id = ?`, id).Scan(&raw)
@@ -244,6 +246,7 @@ func bubbleNeedsSettle(ctx context.Context, db *sql.DB, id string) (bool, error)
 	var m struct {
 		Parts []struct {
 			Type  string `json:"type"`
+			Text  string `json:"text"`
 			State any    `json:"state"`
 		} `json:"parts"`
 	}
@@ -254,6 +257,27 @@ func bubbleNeedsSettle(ctx context.Context, db *sql.DB, id string) (bool, error)
 		if (p.Type == "reasoning" || p.Type == "text") && p.State == "streaming" {
 			return true, nil
 		}
+	}
+	last := -1
+	for i := len(m.Parts) - 1; i >= 0; i-- {
+		p := m.Parts[i]
+		if p.Type == "step-start" || (p.Type == "text" && strings.TrimSpace(p.Text) == "") {
+			continue
+		}
+		last = i
+		break
+	}
+	if last >= 0 && m.Parts[last].Type == "reasoning" && strings.TrimSpace(m.Parts[last].Text) != "" {
+		var metaRaw sql.NullString
+		if db.QueryRowContext(ctx, `SELECT metadata FROM chat_messages WHERE id = ?`, id).Scan(&metaRaw) == nil && metaRaw.Valid && metaRaw.String != "" {
+			var meta struct {
+				Steered bool `json:"steered"`
+			}
+			if json.Unmarshal([]byte(metaRaw.String), &meta) == nil && meta.Steered {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	return false, nil
 }

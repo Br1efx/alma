@@ -874,6 +874,16 @@ describe('PersonalAgent', () => {
         });
         expect(await backup.agent.sideReply('是不是没上传啊？', '')).toEqual({ reply: '有可能，我看下 TestFlight 那边', work: true });
         expect(models).toEqual([undefined, 'main:model']);
+
+        // Strips leading <think> blocks, rejects unclosed <think>, and clamps multi-paragraph explanations.
+        const thinkWrapped = setup({
+            smallText: async () => '<think>İstanbul user is tired, classify as CHAT.</think>\nCHAT\n先去睡会儿吧\n\n(Explanation: no tools needed.)',
+        });
+        expect(await thinkWrapped.agent.sideReply('我好困', '')).toEqual({ reply: '先去睡会儿吧', work: false });
+        const unclosedThink = setup({
+            smallText: async () => '<think>still thinking when cut off...',
+        });
+        expect(await unclosedThink.agent.sideReply('我好困', '')).toBeNull();
     });
 
     it('keeps its word: a reply that promises work gets a follow-up turn', async () => {

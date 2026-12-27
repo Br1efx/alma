@@ -172,7 +172,7 @@ func (s *Service) TextMax(ctx context.Context, providerID, modelID, instructions
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	return res.Text(), true, nil
+	return StripLeadingThink(res.Text()), true, nil
 }
 
 // TextRetries is Text with generateText's maxRetries.
@@ -181,7 +181,7 @@ func (s *Service) TextRetries(ctx context.Context, providerID, modelID, instruct
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	return res.Text(), true, nil
+	return StripLeadingThink(res.Text()), true, nil
 }
 
 // TextUsage is Text plus the result's usage (inputTokens / outputTokens,
@@ -191,7 +191,7 @@ func (s *Service) TextUsage(ctx context.Context, providerID, modelID, instructio
 	if err != nil || !ok {
 		return "", nil, nil, ok, err
 	}
-	return res.Text(), res.TotalUsage.InputTokens, res.TotalUsage.OutputTokens, true, nil
+	return StripLeadingThink(res.Text()), res.TotalUsage.InputTokens, res.TotalUsage.OutputTokens, true, nil
 }
 
 // Result is Text's whole generateText result (text, content, usage), for
@@ -213,7 +213,7 @@ func (s *Service) TextHeaders(ctx context.Context, providerID, modelID, instruct
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	return res.Text(), true, nil
+	return StripLeadingThink(res.Text()), true, nil
 }
 
 // Prompt is generateText({model, messages: [{role: 'user', content:
@@ -235,7 +235,7 @@ func (s *Service) Prompt(ctx context.Context, providerID, modelID, prompt string
 		}
 		return "", true, err
 	}
-	return res.Text(), true, nil
+	return StripLeadingThink(res.Text()), true, nil
 }
 
 func (s *Service) generate(ctx context.Context, providerID, modelID, instructions, prompt string, maxOutputTokens, maxRetries *int, u Usage, ready func()) (*ai.GenerateTextResult, bool, error) {
@@ -254,7 +254,92 @@ func (s *Service) TextParts(ctx context.Context, providerID, modelID, instructio
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	return res.Text(), true, nil
+	return StripLeadingThink(res.Text()), true, nil
+}
+
+var leadingThinkPairs = [][2]string{
+	{"<thinking>", "</thinking>"},
+	{"<think>", "</think>"},
+	{"<thought>", "</thought>"},
+}
+
+func asciiFoldPrefix(s, lower string) bool {
+	if len(s) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiFoldIndex(s, lower string) int {
+	if len(s) < len(lower) {
+		return -1
+	}
+	first := lower[0]
+	limit := len(s) - len(lower)
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == first && asciiFoldPrefix(s[i:], lower) {
+			return i
+		}
+	}
+	return -1
+}
+
+// StripLeadingThink strips one or more leading <think>…</think>,
+// <thinking>…</thinking> or <thought>…</thought> blocks (case-insensitive)
+// emitted by gateways that inline reasoning into text. An unclosed leading
+// block returns "" so unfinished reasoning never leaks into answers; strings
+// that do not begin with a think block are returned unchanged.
+func StripLeadingThink(s string) string {
+	if s == "" {
+		return ""
+	}
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
+	}
+	if i >= len(s) || s[i] != '<' {
+		return s
+	}
+	matchedAny := false
+	cur := s[i:]
+	for cur != "" {
+		closeTag := ""
+		openLen := 0
+		for _, pair := range leadingThinkPairs {
+			if asciiFoldPrefix(cur, pair[0]) {
+				openLen = len(pair[0])
+				closeTag = pair[1]
+				break
+			}
+		}
+		if closeTag == "" {
+			break
+		}
+		matchedAny = true
+		rest := cur[openLen:]
+		end := asciiFoldIndex(rest, closeTag)
+		if end < 0 {
+			return ""
+		}
+		cur = strings.TrimLeft(rest[end+len(closeTag):], " \t\r\n")
+	}
+	if !matchedAny {
+		return s
+	}
+	return cur
 }
 
 func (s *Service) generateMsg(ctx context.Context, providerID, modelID, instructions string, msg ai.ModelMessage, maxOutputTokens, maxRetries *int, headers map[string]string, u Usage, ready func()) (*ai.GenerateTextResult, bool, error) {

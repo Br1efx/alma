@@ -194,20 +194,97 @@ type SideReply struct {
 
 var (
 	sideReplyRE    = lazyre.New(`(?is)^\s*\**\s*(CHAT|WORK|SAME)\b[\s*:：.-]*(.*)$`)
+	sideParaSplit  = lazyre.New(`\r?\n[ \t]*\r?\n`)
 	sideQuoteStart = lazyre.New(`^["“'「『]+`)
 	sideQuoteEnd   = lazyre.New(`["”'」』]+$`)
 )
 
+func stripSideLeadingThink(s string) string {
+	cur := strings.TrimLeft(s, " \t\r\n")
+	if !strings.HasPrefix(cur, "<") {
+		return s
+	}
+	pairs := [][2]string{
+		{"<thinking>", "</thinking>"},
+		{"<think>", "</think>"},
+		{"<thought>", "</thought>"},
+	}
+	matched := false
+	for cur != "" {
+		closeTag := ""
+		openLen := 0
+		for _, p := range pairs {
+			if len(cur) >= len(p[0]) {
+				ok := true
+				for k := 0; k < len(p[0]); k++ {
+					c := cur[k]
+					if c >= 'A' && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					if c != p[0][k] {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					openLen = len(p[0])
+					closeTag = p[1]
+					break
+				}
+			}
+		}
+		if closeTag == "" {
+			break
+		}
+		matched = true
+		rest := cur[openLen:]
+		// ASCII tag search directly on lower is byte-aligned only if ASCII;
+		// scan rest byte-by-byte with ASCII fold for UTF-8 safety.
+		end := -1
+		for i := 0; i+len(closeTag) <= len(rest); i++ {
+			ok := true
+			for j := 0; j < len(closeTag); j++ {
+				c := rest[i+j]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				if c != closeTag[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			return ""
+		}
+		cur = strings.TrimLeft(rest[end+len(closeTag):], " \t\r\n")
+	}
+	if !matched {
+		return s
+	}
+	return cur
+}
+
 // ParseSideReply is parseSideReply; ok false is null.
 func ParseSideReply(out string) (SideReply, bool) {
-	m := sideReplyRE.FindStringSubmatch(out)
+	cleaned := stripSideLeadingThink(out)
+	m := sideReplyRE.FindStringSubmatch(cleaned)
 	if m == nil {
 		return SideReply{}, false
 	}
-	reply := jsonx.TrimJS(m[2])
+	reply := stripSideLeadingThink(jsonx.TrimJS(m[2]))
+	if parts := sideParaSplit.Split(reply, 2); len(parts) > 0 {
+		reply = parts[0]
+	}
+	reply = jsonx.TrimJS(reply)
 	reply = sideQuoteEnd.ReplaceAllString(sideQuoteStart.ReplaceAllString(reply, ""), "")
 	reply = jsonx.TrimJS(reply)
-	if reply == "" || len(utf16.Encode([]rune(reply))) > 600 {
+	lowerReply := strings.ToLower(reply)
+	if reply == "" || len(utf16.Encode([]rune(reply))) > 600 || strings.HasPrefix(lowerReply, "<think") || strings.HasPrefix(lowerReply, "<thought") {
 		return SideReply{}, false
 	}
 	if strings.EqualFold(m[1], "SAME") {

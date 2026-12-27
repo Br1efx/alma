@@ -83,12 +83,15 @@ func TestSteerFoldLocal(t *testing.T) {
 	if err := json.Unmarshal(f.insert, &ins); err != nil || ins["parentId"] != "th--a" || ins["depth"] != 2.0 || ins["appendToActivePath"] != true {
 		t.Fatalf("insert options %s", f.insert)
 	}
-	var msg, at string
-	if err := db.QueryRow(`SELECT message, updated_at FROM chat_messages WHERE id = 'th--a'`).Scan(&msg, &at); err != nil {
+	var msg, meta, at string
+	if err := db.QueryRow(`SELECT message, ifnull(metadata, ''), updated_at FROM chat_messages WHERE id = 'th--a'`).Scan(&msg, &meta, &at); err != nil {
 		t.Fatal(err)
 	}
 	if want := `{"id":"a","role":"assistant","parts":[{"type":"reasoning","text":"r","state":"done"},{"type":"text","text":"x","state":"done"},{"type":"tool-y","state":"output-available"}]}`; msg != want || at == "old" {
 		t.Fatalf("settled row %s (%s)", msg, at)
+	}
+	if !strings.Contains(meta, `"steered":true`) {
+		t.Fatalf("settled metadata %s missing steered:true", meta)
 	}
 	var n int
 	db.QueryRow(`SELECT COUNT(*) FROM gallery_images WHERE message_id = 'th--a'`).Scan(&n)
@@ -133,5 +136,41 @@ func TestSteerFoldLocalNoSettle(t *testing.T) {
 	tr.r.SteerTake = nil
 	if f, why := tr.foldSteersInGo(); f != nil || why != "no local take" {
 		t.Fatalf("no take: %v %q", f, why)
+	}
+}
+
+// TestSteerFoldLocalMarksSteeredOnSettledTrailingReasoning: when an ACP soft
+// session/cancel already settled the interrupted bubble's trailing reasoning
+// part to state:"done" before foldSteersInGo runs, the fold still stamps
+// metadata.steered=true and broadcasts message_updated so the cut-off
+// reasoning never promotes to reply prose after reload.
+func TestSteerFoldLocalMarksSteeredOnSettledTrailingReasoning(t *testing.T) {
+	tr, th, db, reindexed, taken := localFoldTurn(t,
+		`{"id":"a","role":"assistant","parts":[{"type":"step-start"},{"type":"reasoning","text":"Let me inspect the files...","state":"done"}]}`)
+	f, why := tr.foldSteersInGo()
+	if f == nil {
+		t.Fatalf("fold refused: %s", why)
+	}
+	if len(*taken) != 1 {
+		t.Fatalf("taken %v", *taken)
+	}
+	var meta, at string
+	if err := db.QueryRow(`SELECT ifnull(metadata, ''), updated_at FROM chat_messages WHERE id = 'th--a'`).Scan(&meta, &at); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(meta, `"steered":true`) || at == "old" {
+		t.Fatalf("metadata=%s updated_at=%s, want steered:true", meta, at)
+	}
+	// Existing gallery rows untouched when only metadata needed steered:true.
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM gallery_images WHERE message_id = 'th--a'`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("gallery rows = %d, want 1", n)
+	}
+	if !reflect.DeepEqual(*reindexed, []string{"th--a"}) {
+		t.Fatalf("reindexed %v", *reindexed)
+	}
+	if len(th.sent) != 1 || th.sent[0].typ != "message_updated" {
+		t.Fatalf("broadcasts %+v", th.sent)
 	}
 }

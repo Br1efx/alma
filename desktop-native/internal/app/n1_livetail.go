@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -14,16 +15,32 @@ func n1IsSteeringRow(m *api.Message) bool {
 	return m.Message.Role == "user" && msgMetaBool(m, "steering")
 }
 
+// n1IsPostedWhole mirrors iOS MessageRow.swift and Android PersonalNoticeBar.kt
+// isPostedWhole: an assistant row posted in one piece by the personal agent
+// (e.g. a side reply or run notice), not streamed by the turn in progress.
+func n1IsPostedWhole(m *api.Message) bool {
+	if m.Message.Role != "assistant" {
+		return false
+	}
+	raw, ok := msgMetaRaw(m, "personal")
+	if !ok {
+		return false
+	}
+	t := bytes.TrimSpace(raw)
+	return len(t) > 0 && !bytes.Equal(t, []byte("null"))
+}
+
 // n1LiveTailIndex is findLiveTailIndex: the row that is the live reply,
 // passing over compaction indicators and, while generating, pending
-// steers. Scans from the end, so it stops after a row or two.
+// steers and posted-whole personal side replies. Scans from the end, so it
+// stops after a row or two.
 func n1LiveTailIndex(msgs []api.Message, generating bool) int {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := &msgs[i]
 		if msgMetaBool(m, "isCompactionIndicator") {
 			continue
 		}
-		if generating && n1IsSteeringRow(m) {
+		if generating && (n1IsSteeringRow(m) || n1IsPostedWhole(m)) {
 			continue
 		}
 		return i
@@ -69,7 +86,7 @@ func n1SteerDeliveryState(msgs []api.Message, i int, generating bool) string {
 	}
 	hasAssistantAfter := false
 	for j := i + 1; j < len(msgs); j++ {
-		if msgs[j].Role() == "assistant" {
+		if msgs[j].Role() == "assistant" && !n1IsPostedWhole(&msgs[j]) {
 			hasAssistantAfter = true
 			break
 		}

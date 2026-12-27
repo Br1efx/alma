@@ -183,7 +183,7 @@ func (a *App) msgDerive(m *api.Message, streaming bool) *msgDerived {
 	cut := cpCut(m) // cp_inline.go: a mid-turn compaction splits the rail there
 	// Asked more than once a frame for every reply in sight: written into
 	// one kept buffer, and a string only when it is new.
-	b := append(msgSignature(s.sig[:0], m, streaming), n1MsgSigExtra(m)...)
+	b := append(msgSignature(s.sig[:0], m, streaming), a.n1MsgSigExtraOf(m)...)
 	b = strconv.AppendInt(append(b, "|cp"...), int64(cut), 10)
 	s.sig = b
 	if d, ok := s.derived[m.ID]; ok && d.sig == string(b) {
@@ -203,7 +203,7 @@ func (a *App) msgDerive(m *api.Message, streaming bool) *msgDerived {
 		}
 	}
 	// n1: b00389e4 trailing reasoning stands as the answer
-	promote := n1PromoteIndex(m, streaming)
+	promote := a.n1PromoteIndexOf(m, streaming)
 	for i := range parts {
 		pt := &parts[i]
 		if i == cut {

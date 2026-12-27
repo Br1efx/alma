@@ -509,14 +509,35 @@ export interface SideReply {
     same?: boolean;
 }
 
+function stripLeadingThinkBlocks(raw: string): string {
+    let cur = raw.trimStart();
+    if (!cur.startsWith('<')) return raw;
+    let matched = false;
+    while (cur) {
+        const closed = /^<(thinking|think|thought)>([\s\S]*?)<\/\1>\s*/i.exec(cur);
+        if (closed) {
+            matched = true;
+            cur = cur.slice(closed[0].length);
+            continue;
+        }
+        if (/^<(?:thinking|think|thought)>/i.test(cur)) {
+            return '';
+        }
+        break;
+    }
+    return matched ? cur : raw;
+}
+
 export function parseSideReply(out: string | null | undefined): SideReply | null {
-    const m = /^\s*\**\s*(CHAT|WORK|SAME)\b[\s*:：.-]*([\s\S]*)$/i.exec(out ?? '');
+    const cleaned = stripLeadingThinkBlocks(out ?? '');
+    const m = /^\s*\**\s*(CHAT|WORK|SAME)\b[\s*:：.-]*([\s\S]*)$/i.exec(cleaned);
     if (!m) return null;
-    const reply = m[2]
+    const firstPara = stripLeadingThinkBlocks(m[2].trim()).split(/\r?\n[ \t]*\r?\n/, 1)[0] ?? '';
+    const reply = firstPara
         .trim()
         .replace(/^["“'「『]+|["”'」』]+$/g, '')
         .trim();
-    if (!reply || reply.length > 600) return null;
+    if (!reply || reply.length > 600 || /^<(?:think|thought)\b/i.test(reply)) return null;
     const kind = m[1].toUpperCase();
     return kind === 'SAME' ? { reply, work: false, same: true } : { reply, work: kind === 'WORK' };
 }

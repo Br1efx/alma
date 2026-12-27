@@ -170,3 +170,17 @@ func TestStoredReasoningCapabilities(t *testing.T) {
 		t.Error("c", models[2])
 	}
 }
+
+func TestStripLeadingThink(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"  rewritten  ", "  rewritten  "},
+		{"<think>plan</think>\nCHAT\n去睡会儿吧", "CHAT\n去睡会儿吧"},
+		{"  <THINKING>İstanbul plan</THINKING>\n<thought>second</thought>  WORK\n我看下", "WORK\n我看下"},
+		{"<think>unclosed draft without closing tag", ""},
+		{"Use `<think>` tags in prose.", "Use `<think>` tags in prose."},
+	} {
+		if got := StripLeadingThink(c.in); got != c.want {
+			t.Errorf("StripLeadingThink(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
