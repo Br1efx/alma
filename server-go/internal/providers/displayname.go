@@ -1,6 +1,12 @@
 package providers
 
-import "strings"
+import (
+	"context"
+	"database/sql"
+	"strings"
+
+	"github.com/yetone/alma/server-go/internal/jsonx"
+)
 
 // modelDisplayName is electron/model-display-name.ts modelDisplayName: the
 // name GET /api/models gives a stored model. Magpie writes each model's
@@ -32,6 +38,55 @@ func modelDisplayName(name any, id string) string {
 
 // ModelDisplayName is modelDisplayName for the other packages.
 func ModelDisplayName(name any, id string) string { return modelDisplayName(name, id) }
+
+// ModelDisplayNameFromRow resolves modelID's display name from a provider row's
+// availableModels list, falling back to ModelDisplayName("", modelID).
+func ModelDisplayNameFromRow(row *jsonx.Object, modelID string) string {
+	if modelID == "" {
+		return ""
+	}
+	if row != nil {
+		if list, ok := row.Val("availableModels").([]any); ok {
+			for _, item := range list {
+				m, ok := jsonx.AsObject(item)
+				if !ok {
+					continue
+				}
+				if id, _ := m.Val("id").(string); id == modelID {
+					return ModelDisplayName(m.Val("name"), modelID)
+				}
+			}
+		}
+	}
+	return ModelDisplayName("", modelID)
+}
+
+// ModelDisplayNameFromDB resolves modelID's display name from the providers
+// table when only providerID and modelID are available.
+func ModelDisplayNameFromDB(ctx context.Context, db *sql.DB, providerID, modelID string) string {
+	if modelID == "" {
+		return ""
+	}
+	if db != nil && providerID != "" {
+		var raw sql.NullString
+		if err := db.QueryRowContext(ctx, `SELECT available_models FROM providers WHERE id = ?`, providerID).Scan(&raw); err == nil && raw.Valid && raw.String != "" {
+			if v, err := jsonx.Parse([]byte(raw.String)); err == nil {
+				if list, ok := v.([]any); ok {
+					for _, item := range list {
+						m, ok := jsonx.AsObject(item)
+						if !ok {
+							continue
+						}
+						if id, _ := m.Val("id").(string); id == modelID {
+							return ModelDisplayName(m.Val("name"), modelID)
+						}
+					}
+				}
+			}
+		}
+	}
+	return ModelDisplayName("", modelID)
+}
 
 // shortModelName takes the resource path off a name: Fireworks lists its models
 // as "accounts/fireworks/models/<name>" and its routers as

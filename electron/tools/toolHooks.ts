@@ -22,6 +22,12 @@ export interface ToolExecutionContext {
     messageId: string;
     sessionId?: string;
     source?: string;
+    /** Full model reference ("providerId:modelId") that originated this turn, carried across approvals. */
+    model?: string;
+    /** Calling model ID as known to Alma when the turn started. */
+    modelId?: string;
+    /** Calling model display name as known to Alma when the turn started. */
+    modelName?: string;
     /** The user message this turn answers, when the turn saved a new one. */
     userMessageId?: string;
     /** The turn's tool catalog (Object.keys(selectedTools)): ToolSearch offers no built-in outside it. */
@@ -122,6 +128,18 @@ class ToolHooksContextManager {
 }
 
 export const toolHooksContext = new ToolHooksContextManager();
+
+/**
+ * Originating model identity for the current tool call, captured from the turn
+ * that initiated the request (never read from a mutable global or DB selection).
+ */
+export function currentToolCallModel(): { modelId: string; modelName: string } | undefined {
+    const ctx = toolHooksContext.getContext();
+    const modelId = typeof ctx?.modelId === 'string' ? ctx.modelId.trim() : '';
+    if (!modelId) return undefined;
+    const modelName = typeof ctx?.modelName === 'string' && ctx.modelName.trim() ? ctx.modelName.trim() : modelId;
+    return { modelId, modelName };
+}
 
 /**
  * The single gate every image-producing tool must pass before emitting an
@@ -414,7 +432,13 @@ function wrapToolExecute(toolName: string, originalExecute: (...args: unknown[])
                 // bounded by a per-tool wall-clock timeout. On timeout we RETURN a
                 // model-readable error result (never throw/hang) so the agentic loop
                 // continues and the model can re-plan — mirroring Claude Code's executor.
-                const raced = await runWithToolTimeout(toolName, effectiveInput, toolOptions, options => originalExecute(effectiveInput, options), capturedContext.threadId);
+                const raced = await runWithToolTimeout(
+                    toolName,
+                    effectiveInput,
+                    toolOptions,
+                    options => toolHooksContext.runWithContext(capturedContext, () => originalExecute(effectiveInput, options)),
+                    capturedContext.threadId
+                );
                 if (raced === TOOL_TIMEOUT_SENTINEL) {
                     const timeoutMs = resolveToolTimeoutMs(toolName, effectiveInput);
                     const duration = performance.now() - startTime;

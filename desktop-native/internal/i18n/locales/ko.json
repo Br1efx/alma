@@ -2878,6 +2878,8 @@
             "requiredFieldsError": "이름과 명령/URL은 필수예요",
             "fromClipboard": "클립보드에서 가져오기",
             "invalidClipboardJson": "클립보드의 MCP 서버 JSON이 올바르지 않아요",
+            "sendModelMetadata": "모델 메타데이터 전송",
+            "sendModelMetadataHint": "MCP 툴콜 메타데이터에 호출한 모델 ID와 표시 이름을 포함해요",
             "oauth": {
                 "autoDetect": "OAuth 2.1 지원",
                 "autoDetectHint": "서버에 OAuth 인증이 필요하면 연결할 때 자동으로 감지돼요.",

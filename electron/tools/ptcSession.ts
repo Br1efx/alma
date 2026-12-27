@@ -29,6 +29,10 @@ export interface PtcSessionContext {
     threadId: string;
     messageId: string;
     source?: string;
+    /** Originating model captured before run_script approval so inner MCP calls keep it. */
+    model?: string;
+    modelId?: string;
+    modelName?: string;
     /** toolCallId of the run_script tool part — lets live inner-call events attach to it. */
     parentToolCallId?: string;
 }

@@ -155,6 +155,7 @@ export interface GoSubagentRequest {
     threadId: string;
     providerId: string;
     modelId: string;
+    modelName?: string;
     provider: Record<string, unknown>;
     effectiveProviderType?: string;
     /** google: wrap the model's fetch as getRawAIModel does (goSubagentModelFlags). */

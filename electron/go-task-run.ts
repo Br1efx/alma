@@ -54,6 +54,8 @@ import { databaseService } from './database-sqlite';
 import { agentTracingService } from './services/agentTracingService';
 import { getManagedAgentCatalogPrompt, getManagedAgentSystemPrompt, getManagedAgentsSettings, resolveSubagentMaxSteps } from './tools/managedAgents';
 import { parseModelString } from './model-utils';
+import { modelDisplayName } from './model-display-name';
+import type { StoredProviderModel } from './database-schema';
 import { getAIModelByProviderId, getStatelessResponsesProviderOptions } from './ai-model';
 import { recordAuxUsage } from './usage-tracking';
 import { getReasoningProviderOptions, mergeProviderOptions } from './reasoning-provider-options';
@@ -206,11 +208,17 @@ export async function goTaskRunSetup(body: Body): Promise<Body> {
     if (Object.values(tools).some(t => (t as { type?: string } | undefined)?.type === 'provider')) return { fallback: true };
 
     const subagentVisionInput = await resolveSubagentVisionInput(executionModelString, savedContext?.visionInput);
+    const execProviderRow = databaseService.getProviderByIdFromDatabaseOnly(parsedExec.providerId);
+    const execModel = (execProviderRow?.availableModels as StoredProviderModel[] | undefined)?.find(m => m.id === parsedExec.modelId);
+    const execModelName = modelDisplayName(execModel?.name, parsedExec.modelId);
     const subCtx: ToolExecutionContext = {
         threadId: threadId ?? savedContext?.threadId ?? '',
         messageId: context?.subagentMessageId ?? parentMessageId ?? savedContext?.messageId ?? '',
         sessionId: `subagent:${task.id}`,
         source: savedContext?.source,
+        model: executionModelString,
+        modelId: parsedExec.modelId,
+        modelName: execModelName,
         visionInput: subagentVisionInput,
     };
     const statelessResponsesOptions = await getStatelessResponsesProviderOptions(executionModelString);
@@ -273,6 +281,7 @@ export async function goTaskRunSetup(body: Body): Promise<Body> {
         threadId: traceThreadId,
         providerId: parsedExec.providerId,
         modelId: parsedExec.modelId,
+        modelName: execModelName,
         provider: resolved.provider,
         ...(await goSubagentModelFlags(resolved.providerType, parsedExec.modelId, preferredModel !== null)),
         ...goSubagentSession(preferredModel !== null, parentModelContext?.threadId),

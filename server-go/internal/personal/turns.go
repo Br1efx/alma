@@ -348,6 +348,28 @@ func (a *Agent) isBackgroundThreadLocked(ctx context.Context, threadID string) b
 
 // ── the gate ───────────────────────────────────────────────────────────
 
+type gateModelKey struct{}
+
+// WithGateModel attaches the originating model ("providerId:modelId") of the
+// turn requesting a gated tool call so DecideApproval resumes with that model
+// even if the user later changes the thread's selected model.
+func WithGateModel(ctx context.Context, model string) context.Context {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, gateModelKey{}, model)
+}
+
+// GateModelFromContext returns the originating model on ctx, if any.
+func GateModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(gateModelKey{}).(string)
+	return s
+}
+
 // Gate is gate(): a message for the model when the call must not run, "" when it may.
 func (a *Agent) Gate(ctx context.Context, toolName string, input any, threadID, source string) string {
 	a.mu.Lock()
@@ -446,6 +468,9 @@ func (a *Agent) requestApprovalLocked(ctx context.Context, threadID, category, a
 	}
 	ap := obj("id", shortID(), "runId", runID, "threadId", threadID, "category", category, "action", action,
 		"summary", summary, "status", "pending", "createdAt", a.iso())
+	if model := GateModelFromContext(ctx); model != "" {
+		ap.Set("model", model)
+	}
 	a.st.approvals = append(a.st.approvals, ap)
 	if run != nil && run.Val("status") == "running" {
 		run.Set("status", "waiting")

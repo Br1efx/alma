@@ -15322,6 +15322,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                 threadId: str(p.threadId),
                 messageId: str(p.messageId),
                 source: str(p.source) || undefined,
+                model: str(p.model) || undefined,
+                modelId: str(p.modelId) || undefined,
+                modelName: str(p.modelName) || undefined,
                 parentToolCallId: str(p.parentToolCallId) || undefined,
             },
             tools: state ? (ptcSessionTools(state as PtcExecutorState) as Record<string, any>) : {},
@@ -15341,7 +15344,11 @@ Write it in the same language as the user's message (or the agent's reply if the
             }
 
             let tools: Record<string, any>;
-            let ctx = { threadId: 'cli', messageId: 'cli', source: 'ptc-cli' as string | undefined };
+            let ctx: { threadId: string; messageId: string; source?: string; model?: string; modelId?: string; modelName?: string } = {
+                threadId: 'cli',
+                messageId: 'cli',
+                source: 'ptc-cli',
+            };
             let parentToolCallId: string | undefined;
             const goPtc = this.goPtcSession(req);
             // A Go-held session's record goes back to Go with the answer.
@@ -15352,13 +15359,27 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             if (goPtc) {
                 tools = goPtc.tools;
-                ctx = { threadId: goPtc.context.threadId, messageId: goPtc.context.messageId, source: goPtc.context.source };
+                ctx = {
+                    threadId: goPtc.context.threadId,
+                    messageId: goPtc.context.messageId,
+                    source: goPtc.context.source,
+                    model: goPtc.context.model,
+                    modelId: goPtc.context.modelId,
+                    modelName: goPtc.context.modelName,
+                };
                 parentToolCallId = goPtc.context.parentToolCallId;
             } else if (sessionId || token) {
                 const sess = ptcSessionManager.verify(sessionId, token);
                 if (!sess) return res.status(401).json({ error: 'Invalid PTC session or token' });
                 tools = sess.tools as Record<string, any>;
-                ctx = { threadId: sess.context.threadId, messageId: sess.context.messageId, source: sess.context.source };
+                ctx = {
+                    threadId: sess.context.threadId,
+                    messageId: sess.context.messageId,
+                    source: sess.context.source,
+                    model: sess.context.model,
+                    modelId: sess.context.modelId,
+                    modelName: sess.context.modelName,
+                };
                 parentToolCallId = sess.context.parentToolCallId;
             } else {
                 // Ad-hoc mode: an optional `context` (e.g. from the claude-subscription MCP
@@ -15481,8 +15502,17 @@ Write it in the same language as the user's message (or the agent's reply if the
                     // context — the tool-hooks wrapper must hand back the full result
                     // (secrets still redacted), never a '[alma compacted]' version
                     // that corrupts JSON the caller's code needs to parse.
-                    toolHooksContext.runWithContext({ threadId: ctx.threadId, messageId: ctx.messageId, source: ctx.source, rawToolResults: true }, () =>
-                        toolObj.execute(effectiveArgs, { toolCallId: innerCallId, abortSignal: innerAbort.signal })
+                    toolHooksContext.runWithContext(
+                        {
+                            threadId: ctx.threadId,
+                            messageId: ctx.messageId,
+                            source: ctx.source,
+                            ...(ctx.model ? { model: ctx.model } : {}),
+                            ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+                            ...(ctx.modelName ? { modelName: ctx.modelName } : {}),
+                            rawToolResults: true,
+                        },
+                        () => toolObj.execute(effectiveArgs, { toolCallId: innerCallId, abortSignal: innerAbort.signal })
                     );
                 result = invokeWorkspacePath ? await runWithWorkspaceAsync(invokeWorkspacePath, runTool) : await runTool();
             } catch (execErr) {
@@ -15795,9 +15825,16 @@ Write it in the same language as the user's message (or the agent's reply if the
         };
         // Lead mode (docs/lead.md): as prepareTurn gates it.
         const leadGated = toolSet.keys ? leadToolGate(req.threadId, toolSet.selectedTools, toolSet.keys) : { tools: toolSet.selectedTools, effectiveToolKeys: [], initialActiveTools: undefined };
+        let shellModelName = req.modelName;
+        if (!shellModelName && parsed?.modelId) {
+            const shellProvider = parsed.providerId ? databaseService.getProviderByIdFromDatabaseOnly(parsed.providerId) : null;
+            const shellModel = (shellProvider?.availableModels as StoredProviderModel[] | undefined)?.find(m => m.id === parsed.modelId);
+            shellModelName = modelDisplayName(shellModel?.name, parsed.modelId);
+        }
         const prepared = {
             providerId: parsed?.providerId ?? '',
             modelId: parsed?.modelId ?? '',
+            modelName: shellModelName,
             selectedTools: leadGated.tools,
             initialActiveTools: leadGated.initialActiveTools,
             effectiveToolKeys: leadGated.effectiveToolKeys,
@@ -19958,6 +19995,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                             threadId: turn.threadId,
                             messageId: attempt.messageStorageId ?? '',
                             source: typeof turn.opts?.source === 'string' ? turn.opts.source : undefined,
+                            model: turn.model,
+                            modelId: prepared?.modelId,
+                            modelName: prepared?.modelName,
                             userMessageId: turn.savedUserMessageId,
                             visionInput: prepared?.turnVisionInput,
                             toolCatalog: prepared?.selectedTools ? Object.keys(prepared.selectedTools) : undefined,
@@ -29143,6 +29183,17 @@ ${memoryList}`;
             enabledModel = availableModels.find(m => m.id === modelId) ?? null;
         }
 
+        let resolvedModelName = modelDisplayName(enabledModel?.name, modelId);
+        if (isPluginProvider) {
+            try {
+                const pluginModels = await providerRegistry.getModels(providerId);
+                const pluginModel = pluginModels.find(m => m.id === modelId);
+                resolvedModelName = modelDisplayName(pluginModel?.name, modelId);
+            } catch {
+                // Fall back to modelDisplayName(undefined, modelId)
+            }
+        }
+
         const pluginSdkType = isPluginProvider ? providerRegistry.getSDKType(providerId) : null;
         let databaseProviderModelType = provider?.type || '';
         if (provider?.type === 'opencode-go') {
@@ -31254,6 +31305,7 @@ ${memoryList}`;
                 : {}),
             providerId,
             modelId,
+            modelName: resolvedModelName,
             provider,
             effectiveProviderType,
             effectiveToolKeys,
@@ -33323,6 +33375,9 @@ ${memoryList}`;
                 threadId,
                 messageId: attempt.messageStorageId,
                 source: typeof opts?.source === 'string' ? opts.source : undefined,
+                model: turn.model,
+                modelId: prepared.modelId,
+                modelName: prepared.modelName,
                 userMessageId: turn.savedUserMessageId,
                 visionInput: turnVisionInput,
                 toolCatalog: selectedTools ? Object.keys(selectedTools) : undefined,
@@ -39526,12 +39581,14 @@ ${memoryList}`;
                     command: serverConfig.command,
                     args: serverConfig.args,
                     env: serverConfig.env,
+                    ...(serverConfig.sendModelMetadata === true ? { sendModelMetadata: true } : {}),
                 };
             } else {
                 // Remote transport
                 newConfig = {
                     url: serverConfig.url,
                     headers: serverConfig.headers,
+                    ...(serverConfig.sendModelMetadata === true ? { sendModelMetadata: true } : {}),
                 };
 
                 // Migrate OAuth tokens from pending:URL to server name
@@ -39589,22 +39646,32 @@ ${memoryList}`;
                     const existing: MCPRemoteConfigData = isMCPRemoteConfig(existingConfig)
                         ? existingConfig
                         : { url: '', headers: undefined, transport: undefined };
+                    const sendModelMetadata =
+                        typeof newConfig.sendModelMetadata === 'boolean'
+                            ? newConfig.sendModelMetadata
+                            : existing.sendModelMetadata === true;
                     mcpConfig.mcpServers[id] = {
                         url: newConfig.url || existing.url,
                         headers: newConfig.headers ?? existing.headers,
                         transport: newConfig.transport ?? existing.transport,
                         startupTimeoutSec: newConfig.startupTimeoutSec ?? existing.startupTimeoutSec,
                         startup_timeout_sec: newConfig.startup_timeout_sec ?? existing.startup_timeout_sec,
+                        ...(sendModelMetadata ? { sendModelMetadata: true } : {}),
                     };
                 } else {
                     // Stdio transport
                     const existing: MCPStdioConfigData = isMCPStdioConfig(existingConfig) ? existingConfig : { command: '', args: undefined, env: undefined };
+                    const sendModelMetadata =
+                        typeof newConfig.sendModelMetadata === 'boolean'
+                            ? newConfig.sendModelMetadata
+                            : existing.sendModelMetadata === true;
                     mcpConfig.mcpServers[id] = {
                         command: newConfig.command || existing.command,
                         args: newConfig.args ?? existing.args,
                         env: newConfig.env ?? existing.env,
                         startupTimeoutSec: newConfig.startupTimeoutSec ?? existing.startupTimeoutSec,
                         startup_timeout_sec: newConfig.startup_timeout_sec ?? existing.startup_timeout_sec,
+                        ...(sendModelMetadata ? { sendModelMetadata: true } : {}),
                     };
                 }
             }

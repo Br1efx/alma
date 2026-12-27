@@ -431,6 +431,7 @@ type TurnPrepareResponse struct {
 
 	ProviderID            string        `json:"providerId,omitempty"`
 	ModelID               string        `json:"modelId,omitempty"`
+	ModelName             string        `json:"modelName,omitempty"`
 	Provider              *TurnProvider `json:"provider,omitempty"`
 	EffectiveProviderType string        `json:"effectiveProviderType,omitempty"`
 	EffectiveToolKeys     []string      `json:"effectiveToolKeys,omitempty"`
@@ -643,8 +644,9 @@ type TurnPersonalGate struct {
 
 // TurnToolShell is go-turn-bridge.ts's GoToolShellRequest.
 type TurnToolShell struct {
-	ThreadID string `json:"threadId"`
-	Model    string `json:"model"`
+	ThreadID  string `json:"threadId"`
+	Model     string `json:"model"`
+	ModelName string `json:"modelName,omitempty"`
 	// ToolKeys is the request's tool keys as sent (nil: absent).
 	ToolKeys           []string `json:"toolKeys,omitempty"`
 	EffectiveSkillIDs  []string `json:"effectiveSkillIds"`

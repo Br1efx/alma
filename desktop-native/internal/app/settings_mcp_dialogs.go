@@ -338,6 +338,16 @@ func (a *App) mcDialogs(c *ui.Context, p *theme.Palette, st *mcState) {
 					}
 				})
 			}
+			ui.Row(c).Padding(sgStep8).Radius(8.125).Background(p.Muted.Alpha(0.5)).Border(1, p.Border).
+				Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(sgStep6).Children(func() {
+				ui.Column(c).Shrink(1).MinWidth(0).Children(func() {
+					g4Text(c, T("settings.mcp.sendModelMetadata", "Send Model Metadata"), 11, 15.4, 500, p.Foreground)
+					g4Text(c, T("settings.mcp.sendModelMetadataHint", "Include the calling model's ID and display name in MCP tool call metadata"), 11, 15.4, 0, p.MutedForeground)
+				})
+				if sSwitch(c.Key("mc-f-model-meta"), p, T("settings.mcp.sendModelMetadata", "Send Model Metadata"), f.sendModelMetadata) {
+					f.sendModelMetadata = !f.sendModelMetadata
+				}
+			})
 			if f.err != "" {
 				mcErrRow(c, p, f.err)
 			}

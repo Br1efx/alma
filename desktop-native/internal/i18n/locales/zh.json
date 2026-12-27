@@ -2876,6 +2876,8 @@
             "requiredFieldsError": "名称和命令/URL 为必填项",
             "fromClipboard": "从剪贴板导入",
             "invalidClipboardJson": "剪贴板中的 MCP 服务器 JSON 格式无效",
+            "sendModelMetadata": "发送模型元数据",
+            "sendModelMetadataHint": "在 MCP 工具调用元数据中附带调用模型的 ID 和显示名称",
             "oauth": {
                 "autoDetect": "支持 OAuth 2.1",
                 "autoDetectHint": "如果此服务器需要 OAuth 认证，连接时会自动检测并处理。",

@@ -31,6 +31,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/mcpclient"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/providers"
 	"github.com/yetone/alma/server-go/internal/turnprep"
 )
 
@@ -204,11 +205,37 @@ func (t *turn) callMCPTool(ctx context.Context, host MCPHost, server, tool strin
 			callArgs = parsed
 		}
 	}
-	res, err := host.CallTool(mcpclient.WithSession(ctx, turnSession(t.p)), server, tool, callArgs, hasArgs)
+	callCtx := mcpclient.WithSession(ctx, turnSession(t.p))
+	if cm, ok := t.mcpCallModel(ctx); ok {
+		callCtx = mcpclient.WithCallModel(callCtx, cm)
+	}
+	res, err := host.CallTool(callCtx, server, tool, callArgs, hasArgs)
 	if err != nil {
 		return jsjson.Obj("__mcp_error", true, "message", err.Error()), err
 	}
 	return fromJSONX(res), nil
+}
+
+// mcpCallModel returns the calling model ID and display name captured for this
+// turn (never re-reading the thread's current model selection).
+func (t *turn) mcpCallModel(ctx context.Context) (mcpclient.CallModel, bool) {
+	if t == nil || t.p == nil {
+		return mcpclient.CallModel{}, false
+	}
+	id := strings.TrimSpace(t.p.ModelID)
+	if id == "" {
+		return mcpclient.CallModel{}, false
+	}
+	name := strings.TrimSpace(t.p.ModelName)
+	if name == "" && t.r != nil && t.r.DB != nil {
+		if db := t.r.DB(); db != nil {
+			name = providers.ModelDisplayNameFromDB(ctx, db, t.p.ProviderID, id)
+		}
+	}
+	if name == "" {
+		name = providers.ModelDisplayName("", id)
+	}
+	return mcpclient.CallModel{ModelID: id, ModelName: name}, true
 }
 
 // turnSession is the x-session-id the turn's model calls carry

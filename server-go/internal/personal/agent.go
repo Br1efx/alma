@@ -667,7 +667,10 @@ func (a *Agent) DecideApproval(ctx context.Context, id string, approve bool) (*j
 	apID := jsonx.ToString(ap.Val("id"))
 	a.mu.Unlock()
 
-	model := host.ThreadModel(ctx, threadID)
+	model, _ := ap.Val("model").(string)
+	if model == "" {
+		model = host.ThreadModel(ctx, threadID)
+	}
 	if model == "" {
 		model = host.DefaultModel(ctx)
 	}

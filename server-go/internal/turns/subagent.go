@@ -50,6 +50,7 @@ type SubagentRequest struct {
 	ThreadID              string                   `json:"threadId"`
 	ProviderID            string                   `json:"providerId"`
 	ModelID               string                   `json:"modelId"`
+	ModelName             string                   `json:"modelName,omitempty"`
 	Provider              *nodebridge.TurnProvider `json:"provider"`
 	EffectiveProviderType string                   `json:"effectiveProviderType"`
 	SystemPrompt          string                   `json:"systemPrompt"`
@@ -528,7 +529,7 @@ func (r *Runner) runSubagent(ctx context.Context, cancel context.CancelFunc, run
 		// G32d: a Node-less run's Bash gate is Go's whole, analysis included.
 		local, sub.ToolText = true, r.ToolText
 	}
-	p := &nodebridge.TurnPrepareResponse{TurnID: "subagent:" + in.RunID, ThreadID: in.ThreadID, ProviderID: in.ProviderID, ModelID: in.ModelID,
+	p := &nodebridge.TurnPrepareResponse{TurnID: "subagent:" + in.RunID, ThreadID: in.ThreadID, ProviderID: in.ProviderID, ModelID: in.ModelID, ModelName: in.ModelName,
 		Provider: in.Provider, EffectiveProviderType: in.EffectiveProviderType, Tools: defs, TurnVisionInput: in.VisionInput,
 		NativeTools: in.NativeTools, OverflowDir: in.OverflowDir}
 	r.addBotBashEnv(p)

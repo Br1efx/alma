@@ -48,8 +48,17 @@ func (m *Manager) ServeBridge(w http.ResponseWriter, r *http.Request) {
 		}
 	case "callTool":
 		args, has := req.Get("args")
+		callCtx := WithSession(ctx, str("session"))
+		if mo, ok := jsonx.AsObject(req.Val("model")); ok {
+			mid, _ := mo.Val("modelId").(string)
+			mname, _ := mo.Val("modelName").(string)
+			callCtx = WithCallModel(callCtx, CallModel{ModelID: mid, ModelName: mname})
+		}
+		if meta, ok := jsonx.AsObject(req.Val("_meta")); ok {
+			callCtx = WithCallMeta(callCtx, meta)
+		}
 		var res any
-		res, opErr = m.CallTool(WithSession(ctx, str("session")), str("serverName"), str("toolName"), args, has)
+		res, opErr = m.CallTool(callCtx, str("serverName"), str("toolName"), args, has)
 		if opErr == nil {
 			out.Set("result", res)
 		}

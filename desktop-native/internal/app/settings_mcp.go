@@ -77,6 +77,7 @@ type mcForm struct {
 	url, headers       string
 	transport          string // streamable-http | sse
 	oauth              bool
+	sendModelMetadata  bool
 	saving             bool
 	err                string
 }
@@ -401,7 +402,13 @@ func (a *App) mcOpenAdd(st *mcState) {
 }
 
 func (a *App) mcOpenEdit(st *mcState, s api.MCServer) {
-	f := mcForm{name: s.Name, desc: s.Description, transport: "streamable-http", remote: !s.Config.IsStdio()}
+	f := mcForm{
+		name:              s.Name,
+		desc:              s.Description,
+		transport:         "streamable-http",
+		remote:            !s.Config.IsStdio(),
+		sendModelMetadata: s.Config.SendsModelMetadata(),
+	}
 	if s.Config.IsStdio() {
 		f.command = s.Config.Command
 		f.args = strings.Join(s.Config.Args, " ")
@@ -441,7 +448,8 @@ func (f *mcForm) mcConfig() api.MCConfig {
 				env[strings.TrimSpace(parts[0])] = strings.TrimSpace(strings.Join(parts[1:], "="))
 			}
 		}
-		cfg := api.MCConfig{Command: strings.TrimSpace(f.command)}
+		sendMeta := f.sendModelMetadata
+		cfg := api.MCConfig{Command: strings.TrimSpace(f.command), SendModelMetadata: &sendMeta}
 		if a := strings.TrimSpace(f.args); a != "" {
 			cfg.Args = strings.Fields(a)
 		}
@@ -459,7 +467,8 @@ func (f *mcForm) mcConfig() api.MCConfig {
 			}
 		}
 	}
-	cfg := api.MCConfig{URL: strings.TrimSpace(f.url), Transport: f.transport}
+	sendMeta := f.sendModelMetadata
+	cfg := api.MCConfig{URL: strings.TrimSpace(f.url), Transport: f.transport, SendModelMetadata: &sendMeta}
 	if len(hdr) > 0 {
 		cfg.Headers = hdr
 	}
@@ -532,23 +541,24 @@ func (st *mcState) mcFromClipboard(text string) {
 	f := &st.form
 	apply := func(name string, raw json.RawMessage) bool {
 		var cfg struct {
-			Command string            `json:"command"`
-			Args    []any             `json:"args"`
-			Env     map[string]string `json:"env"`
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
+			Command           string            `json:"command"`
+			Args              []any             `json:"args"`
+			Env               map[string]string `json:"env"`
+			URL               string            `json:"url"`
+			Headers           map[string]string `json:"headers"`
+			SendModelMetadata bool              `json:"sendModelMetadata"`
 		}
 		if json.Unmarshal(raw, &cfg) != nil {
 			return false
 		}
 		switch {
 		case cfg.URL != "":
-			f.remote, f.name, f.url = true, name, cfg.URL
+			f.remote, f.name, f.url, f.sendModelMetadata = true, name, cfg.URL, cfg.SendModelMetadata
 			if cfg.Headers != nil {
 				f.headers = mcJoinPairs(cfg.Headers, ": ")
 			}
 		case cfg.Command != "":
-			f.remote, f.name, f.command = false, name, cfg.Command
+			f.remote, f.name, f.command, f.sendModelMetadata = false, name, cfg.Command, cfg.SendModelMetadata
 			if cfg.Args != nil {
 				var parts []string
 				for _, x := range cfg.Args {

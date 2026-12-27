@@ -36,7 +36,7 @@ export interface PersonalAgentApi {
     repeatOf(threadId: string, messageId: string): string | null;
     replyTarget(threadId: string, opts: Parameters<NonNullable<PersonalHost['replyTarget']>>[1]): ReturnType<NonNullable<PersonalHost['replyTarget']>>;
     contextFor(threadId: string, source: string | undefined): string | null;
-    gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string }): Promise<string | null>;
+    gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string; model?: string }): Promise<string | null>;
     noteToolCall(ctx: { threadId?: string; source?: string; userMessageId?: string }): void;
     sideReplyFor(userMessageId: string, text: string, context: string): Promise<SideReply | null>;
     dispatchWhileBusy(threadId: string, text: string, contextFile?: string | null, userMessageId?: string): Promise<BackgroundRun | null>;
@@ -229,9 +229,9 @@ export class GoPersonalAgent implements PersonalAgentApi {
         return this.isBackgroundTurn(threadId, source) ? c.background : null;
     }
 
-    async gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string }): Promise<string | null> {
+    async gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string; model?: string }): Promise<string | null> {
         if (!ctx.threadId) return null;
-        return this.call({ op: 'gate', toolName, input, threadId: ctx.threadId, source: ctx.source ?? '' });
+        return this.call({ op: 'gate', toolName, input, threadId: ctx.threadId, source: ctx.source ?? '', ...(ctx.model ? { model: ctx.model } : {}) });
     }
 
     noteToolCall(ctx: { threadId?: string; source?: string; userMessageId?: string }): void {

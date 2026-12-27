@@ -2878,6 +2878,8 @@
             "requiredFieldsError": "Name and command/URL are required",
             "fromClipboard": "From Clipboard",
             "invalidClipboardJson": "Invalid MCP server JSON in clipboard",
+            "sendModelMetadata": "Send Model Metadata",
+            "sendModelMetadataHint": "Include the calling model's ID and display name in MCP tool call metadata",
             "oauth": {
                 "autoDetect": "OAuth 2.1 Supported",
                 "autoDetectHint": "If this server requires OAuth authentication, it will be detected automatically when you connect.",

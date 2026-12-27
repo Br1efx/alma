@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/personal"
+	"github.com/yetone/alma/server-go/internal/turns"
 )
 
 // personalGoGates reports whether the personal agent is Go's.
@@ -42,6 +43,9 @@ func (s *Server) personalToolGate(ctx context.Context, toolName string, input js
 		}()
 		a.NoteToolCall(context.WithoutCancel(ctx), threadID, source, userMessageID)
 	}()
+	if model := turns.PersonalGateModelFromContext(ctx); model != "" {
+		ctx = personal.WithGateModel(ctx, model)
+	}
 	return a.Gate(ctx, toolName, v, threadID, source), true
 }
 

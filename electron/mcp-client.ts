@@ -16,6 +16,7 @@ import { isMCPStdioConfig, isMCPRemoteConfig, type MCPServerConfigData, type MCP
 import { mcpOAuthManager } from './mcp-oauth-service';
 import { withAgentPluginServers } from './agentPlugins';
 import { currentLlmSession } from './llm-session';
+import { currentToolCallModel } from './tools/toolHooks';
 import { healToolInput } from './tools/toolCallRepair';
 import {
     extractToolResultSafetyDirective,
@@ -265,6 +266,37 @@ export function mcpSessionFetch(input: string | URL | Request, init?: RequestIni
 
 export const MCP_TOOL_META = Symbol.for('alma.mcpTool');
 export type MCPToolMeta = { server: string; tool: string } | { resource: 'list' | 'read' };
+
+/** MCP tools/call params._meta key carrying the originating model identity when enabled per server. */
+export const MCP_CALL_MODEL_META_KEY = 'alma.now/model';
+
+export interface MCPCallModel {
+    modelId: string;
+    modelName: string;
+}
+
+export interface MCPCallToolOptions {
+    model?: MCPCallModel;
+    meta?: Record<string, unknown>;
+}
+
+/**
+ * Merge optional existing params._meta with the calling model metadata when
+ * enabled and known. Never mutates existingMeta; returns undefined when empty.
+ */
+export function buildMCPCallMeta(
+    existingMeta: Record<string, unknown> | undefined,
+    model: MCPCallModel | undefined,
+    sendModelMetadata: boolean
+): Record<string, unknown> | undefined {
+    const out: Record<string, unknown> = existingMeta && typeof existingMeta === 'object' && !Array.isArray(existingMeta) ? { ...existingMeta } : {};
+    const modelId = typeof model?.modelId === 'string' ? model.modelId.trim() : '';
+    if (sendModelMetadata && modelId) {
+        const modelName = typeof model?.modelName === 'string' && model.modelName.trim() ? model.modelName.trim() : modelId;
+        out[MCP_CALL_MODEL_META_KEY] = { modelId, modelName };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /**
  * Bring a tool call's arguments in line with the server's own inputSchema
@@ -817,13 +849,35 @@ class MCPClientManager extends EventEmitter {
         }
     }
 
-    async callTool(serverName: string, toolName: string, args: any): Promise<any> {
+    async callTool(serverName: string, toolName: string, args: any, options?: MCPCallToolOptions): Promise<any> {
+        const rawModel = options?.model ?? currentToolCallModel();
+        const callModelId = typeof rawModel?.modelId === 'string' ? rawModel.modelId.trim() : '';
+        const callModel = callModelId
+            ? {
+                  modelId: callModelId,
+                  modelName: typeof rawModel?.modelName === 'string' && rawModel.modelName.trim() ? rawModel.modelName.trim() : callModelId,
+              }
+            : undefined;
+        const existingMeta =
+            options?.meta && typeof options.meta === 'object' && !Array.isArray(options.meta) && Object.keys(options.meta).length > 0
+                ? options.meta
+                : undefined;
+
         // go-bridge(mcp): the arguments are healed here, the call runs in Go.
         if (this.goMCP) {
             const schema = this.servers.get(serverName)?.tools.find(t => t.name === toolName)?.inputSchema;
             // session: the chat the call is for, which Go's request names
             // as x-session-id / X-Magpie-Session (Discord: xinmm).
-            return (await this.goCall('callTool', { serverName, toolName, args: normalizeMCPToolArgs(schema, args), session: currentLlmSession() })).result;
+            return (
+                await this.goCall('callTool', {
+                    serverName,
+                    toolName,
+                    args: normalizeMCPToolArgs(schema, args),
+                    session: currentLlmSession(),
+                    ...(callModel ? { model: callModel } : {}),
+                    ...(existingMeta ? { _meta: existingMeta } : {}),
+                })
+            ).result;
         }
         const instance = this.servers.get(serverName);
         if (!instance || !instance.initialized) {
@@ -834,10 +888,12 @@ class MCPClientManager extends EventEmitter {
         const TOOL_CALL_TIMEOUT = 10 * 60 * 1000;
 
         const inputSchema = instance.tools.find(t => t.name === toolName)?.inputSchema;
+        const meta = buildMCPCallMeta(existingMeta, callModel, instance.config.sendModelMetadata === true);
         const result = await instance.client.callTool(
             {
                 name: toolName,
                 arguments: normalizeMCPToolArgs(inputSchema, args) as Record<string, unknown> | undefined,
+                ...(meta ? { _meta: meta } : {}),
             },
             undefined,
             { timeout: TOOL_CALL_TIMEOUT }

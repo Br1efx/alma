@@ -284,6 +284,7 @@ export interface TurnInsertOptions {
 export interface PreparedTurnRequest {
     providerId: string;
     modelId: string;
+    modelName?: string;
     provider: Provider | null;
     /** The SDK family the request is built for (plugin SDK type, or the provider type with format overrides). */
     effectiveProviderType: string;

@@ -79,6 +79,8 @@ func serveTestMCP() {
 			case "touch":
 				reply(msg.ID, map[string]any{"content": []any{}})
 				send(map[string]any{"jsonrpc": "2.0", "method": "notifications/resources/list_changed"})
+			case "echo_params":
+				reply(msg.ID, map[string]any{"content": []any{map[string]any{"type": "text", "text": string(msg.Params)}}})
 			default:
 				reply(msg.ID, map[string]any{"content": []any{map[string]any{"type": "text", "text": fmt.Sprint(p.Arguments["text"])}}})
 			}

@@ -1137,6 +1137,8 @@ export type NewToolGroupSummaryRow = InferInsertModel<typeof toolGroupSummaries>
 export interface MCPStartupTimeoutConfig {
     startupTimeoutSec?: number;
     startup_timeout_sec?: number;
+    /** Opt-in: attach the calling model ID and display name in MCP tools/call params._meta. */
+    sendModelMetadata?: boolean;
 }
 
 export interface MCPStdioConfigData extends MCPStartupTimeoutConfig {

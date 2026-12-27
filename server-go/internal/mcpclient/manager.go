@@ -147,17 +147,18 @@ type refreshCall struct {
 
 // server is MCPServerInstance.
 type server struct {
-	name        string
-	conn        *rpc // nil for a placeholder
-	tools       []*jsonx.Object
-	withOutput  map[string]bool // tools with an outputSchema
-	resources   []*jsonx.Object
-	templates   []*jsonx.Object
-	subscribed  map[string]bool
-	supportsSub bool
-	initialized bool
-	lastError   *string
-	listSecs    float64 // each list's timeout (listSecs(config))
+	name          string
+	conn          *rpc // nil for a placeholder
+	tools         []*jsonx.Object
+	withOutput    map[string]bool // tools with an outputSchema
+	resources     []*jsonx.Object
+	templates     []*jsonx.Object
+	subscribed    map[string]bool
+	supportsSub   bool
+	initialized   bool
+	sendModelMeta bool // config.sendModelMetadata: attach alma.now/model to tools/call _meta
+	lastError     *string
+	listSecs      float64 // each list's timeout (listSecs(config))
 }
 
 // ServerState is one server as the routes and Node see it.
@@ -550,7 +551,14 @@ func (m *Manager) startServer(name string, c any) {
 		fail(err)
 		return
 	}
-	sv := &server{name: name, conn: conn, listSecs: listTimeout, subscribed: map[string]bool{}, withOutput: map[string]bool{}}
+	sv := &server{
+		name:          name,
+		conn:          conn,
+		listSecs:      listTimeout,
+		sendModelMeta: cfg.Val("sendModelMetadata") == true,
+		subscribed:    map[string]bool{},
+		withOutput:    map[string]bool{},
+	}
 	m.set(sv)
 	m.publish()
 
@@ -874,6 +882,10 @@ func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arg
 	p.Set("name", toolName)
 	if hasArgs {
 		p.Set("arguments", args)
+	}
+	cm, hasModel := CallModelFromContext(ctx)
+	if meta := buildCallMeta(CallMetaFromContext(ctx), cm, hasModel, sv.sendModelMeta); meta != nil {
+		p.Set("_meta", meta)
 	}
 	res, err := sv.conn.request(ctx, "tools/call", p, toolCallTimeout)
 	if err != nil {

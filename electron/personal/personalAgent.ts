@@ -139,6 +139,8 @@ export interface Approval {
     id: string;
     runId?: string;
     threadId: string;
+    /** Originating model ("providerId:modelId") captured when the action was requested. */
+    model?: string;
     category: ActionCategory;
     action: string;
     /** One line for the card (summarizeToolCall); absent on requests from before it. */
@@ -624,7 +626,7 @@ export class PersonalAgent implements PersonalAgentApi {
      * Only background turns are gated: a person at the keyboard decides for
      * themselves.
      */
-    async gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string }): Promise<string | null> {
+    async gate(toolName: string, input: unknown, ctx: { threadId?: string; source?: string; model?: string }): Promise<string | null> {
         if (!this.host || !ctx.threadId) return null;
         const coding = this.codingGate(toolName, input, ctx.threadId);
         if (coding) return coding;
@@ -647,7 +649,7 @@ export class PersonalAgent implements PersonalAgentApi {
             return `[Blocked by the user's rules] Background runs may not ${label}. Do not look for another way to do it; finish and say what you would have done.`;
         }
         if (this.consumeGrant(ctx.threadId, category)) return null;
-        const approval = this.requestApproval(ctx.threadId, category, describeToolCall(toolName, input), summarizeToolCall(toolName, input));
+        const approval = this.requestApproval(ctx.threadId, category, describeToolCall(toolName, input), summarizeToolCall(toolName, input), ctx.model);
         return `[Held for the user's approval] This step would ${label}. Request ${approval.id} was sent to the user. Stop here: end your reply with one line saying what you were about to do. If they approve, this run resumes and you may do it then.`;
     }
 
@@ -684,7 +686,7 @@ export class PersonalAgent implements PersonalAgentApi {
         return true;
     }
 
-    private requestApproval(threadId: string, category: ActionCategory, action: string, summary: string): Approval {
+    private requestApproval(threadId: string, category: ActionCategory, action: string, summary: string, model?: string): Approval {
         const run = this.runForThread(threadId);
         const existing = this.pendingApprovals().find(a => a.threadId === threadId && a.category === category && a.action === action);
         if (existing) return existing;
@@ -692,6 +694,7 @@ export class PersonalAgent implements PersonalAgentApi {
             id: shortId(),
             runId: run?.id,
             threadId,
+            ...(model ? { model } : {}),
             category,
             action,
             summary,
@@ -753,7 +756,7 @@ export class PersonalAgent implements PersonalAgentApi {
                 this.updateProgress(run, true);
             }
             this.save();
-            const model = host.threadModel(approval.threadId) ?? host.defaultModel();
+            const model = approval.model ?? host.threadModel(approval.threadId) ?? host.defaultModel();
             if (model) {
                 const text = `[The user approved request ${approval.id}] You may now ${CATEGORY_LABELS[approval.category]}: ${approval.action}\nDo exactly that, then finish with your conclusion.`;
                 await this.whenIdle(approval.threadId);

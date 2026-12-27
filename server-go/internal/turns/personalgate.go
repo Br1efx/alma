@@ -19,6 +19,26 @@ import (
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
 
+type personalGateModelKey struct{}
+
+// WithPersonalGateModel attaches the turn's originating model ("providerId:modelId")
+// to ctx for Runner.PersonalGate without importing internal/personal.
+func WithPersonalGateModel(ctx context.Context, model string) context.Context {
+	if model == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, personalGateModelKey{}, model)
+}
+
+// PersonalGateModelFromContext returns the originating model on ctx, if any.
+func PersonalGateModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(personalGateModelKey{}).(string)
+	return s
+}
+
 // readToolRe is visionToolBlockReason's /^read$/i.
 var readToolRe = lazyre.New(`(?i)^read$`)
 
@@ -81,6 +101,9 @@ func (t *turn) personalPreGate(def nodebridge.TurnTool, input any, opts ai.ToolE
 	}
 	if t.p.SavedUserMessageID != nil {
 		userMsg = *t.p.SavedUserMessageID
+	}
+	if t.p.ProviderID != "" && t.p.ModelID != "" {
+		ctx = WithPersonalGateModel(ctx, t.p.ProviderID+":"+t.p.ModelID)
 	}
 	block, ok := t.r.PersonalGate(ctx, name, raw, t.p.ThreadID, source, userMsg)
 	if !ok {
@@ -151,6 +174,9 @@ func (t *turn) ptcGate(ctx context.Context, call ptcCall) (block string) {
 	source := ""
 	if pg.Source != nil {
 		source = *pg.Source
+	}
+	if t.p.ProviderID != "" && t.p.ModelID != "" {
+		ctx = WithPersonalGateModel(ctx, t.p.ProviderID+":"+t.p.ModelID)
 	}
 	block, _ = t.r.PersonalGate(ctx, call.name, raw, t.p.ThreadID, source, "")
 	return block

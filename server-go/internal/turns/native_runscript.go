@@ -293,8 +293,16 @@ func (t *turn) runScriptOpen(ctx context.Context, b PTCBridge, toolCallID string
 			return nil, nil, &nativeToolError{Msg: "Generation stopped", Aborted: true}
 		}
 		// ptcOpenSession: toolHooksContext's threadId and messageId, 'ptc'
-		// when empty.
+		// when empty. Carry the turn's originating model across run_script's
+		// approval gate so inner MCP calls attribute to the requesting model.
 		c := ptchost.Context{ThreadID: t.p.ThreadID, MessageID: t.messageStorageID(), Source: "ptc-sandbox", ParentToolCallID: toolCallID, TurnID: t.p.TurnID}
+		if cm, ok := t.mcpCallModel(ctx); ok {
+			c.ModelID = cm.ModelID
+			c.ModelName = cm.ModelName
+			if t.p.ProviderID != "" {
+				c.Model = t.p.ProviderID + ":" + cm.ModelID
+			}
+		}
 		if c.ThreadID == "" {
 			c.ThreadID = "ptc"
 		}

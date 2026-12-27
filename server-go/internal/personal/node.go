@@ -832,7 +832,7 @@ func (s *Service) nodeOp(ctx context.Context, in *jsonx.Object) (any, error) {
 	case "snapshot":
 		return a.Snapshot(), nil
 	case "gate":
-		msg := a.Gate(ctx, sv(in, "toolName"), in.Val("input"), sv(in, "threadId"), sv(in, "source"))
+		msg := a.Gate(WithGateModel(ctx, sv(in, "model")), sv(in, "toolName"), in.Val("input"), sv(in, "threadId"), sv(in, "source"))
 		return strOrNil(msg, msg != ""), nil
 	case "noteToolCall":
 		a.NoteToolCall(ctx, sv(in, "threadId"), sv(in, "source"), sv(in, "userMessageId"))

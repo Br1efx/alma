@@ -45,6 +45,8 @@ import { rearview } from '../rearview';
 import { repairToolCall } from './toolCallRepair';
 import { skillsManager } from '../skills/skillsManager';
 import { databaseService, type MCPServer, type Provider } from '../database-sqlite';
+import type { StoredProviderModel } from '../database-schema';
+import { modelDisplayName } from '../model-display-name';
 import { agentTracingService } from '../services/agentTracingService';
 import { acpSessionManager, type ACPSessionConfig } from '../acp-session-manager';
 import { resolveAcpSpawn } from '../acp-utils';
@@ -1757,11 +1759,15 @@ async function executeAgentRun(
         setSubagentRunMode(task.id, 'acp'); // its CLI takes no messages mid-run
 
         const savedContext = toolHooksContext.getContext();
+        const acpModel = (provider.availableModels as StoredProviderModel[] | undefined)?.find(m => m.id === modelId);
         toolHooksContext.setContext({
             threadId: threadId ?? savedContext?.threadId ?? '',
             messageId: parentMessageId ?? savedContext?.messageId ?? '',
             sessionId: `subagent:${task.id}`,
             source: savedContext?.source,
+            model: `${provider.id}:${modelId}`,
+            modelId,
+            modelName: modelDisplayName(acpModel?.name, modelId),
             visionInput: await resolveSubagentVisionInput(`${provider.id}:${modelId}`, savedContext?.visionInput),
         });
 
@@ -1906,11 +1912,24 @@ async function executeAgentRun(
         // context; omitting it made every provider fail closed after Task
         // delegation even when the parent/model catalog said vision=true.
         const subagentVisionInput = await resolveSubagentVisionInput(executionModelString, savedContext?.visionInput);
+        const parsedExecModel = executionModelString ? parseModelString(executionModelString) : null;
+        const resolvedExecModelId = parsedExecModel?.modelId ?? (typeof executionModel === 'string' ? executionModel : executionModel.modelId);
+        let execModelName: string | undefined;
+        if (parsedExecModel?.providerId && parsedExecModel.modelId) {
+            const p = databaseService.getProviderByIdFromDatabaseOnly(parsedExecModel.providerId);
+            const m = (p?.availableModels as StoredProviderModel[] | undefined)?.find(x => x.id === parsedExecModel.modelId);
+            execModelName = modelDisplayName(m?.name, parsedExecModel.modelId);
+        } else if (resolvedExecModelId) {
+            execModelName = modelDisplayName(undefined, resolvedExecModelId);
+        }
         toolHooksContext.setContext({
             threadId: threadId ?? savedContext?.threadId ?? '',
             messageId: context?.subagentMessageId ?? parentMessageId ?? savedContext?.messageId ?? '',
             sessionId: `subagent:${task.id}`,
             source: savedContext?.source,
+            ...(executionModelString ? { model: executionModelString } : {}),
+            ...(resolvedExecModelId ? { modelId: resolvedExecModelId } : {}),
+            ...(execModelName ? { modelName: execModelName } : {}),
             visionInput: subagentVisionInput,
         });
         const statelessResponsesOptions = await getStatelessResponsesProviderOptions(executionModelString);

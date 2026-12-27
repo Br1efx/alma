@@ -29,6 +29,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/contextimages"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/providers"
 	"github.com/yetone/alma/server-go/internal/turntools"
 )
 
@@ -216,7 +217,7 @@ func composeBeginStream(q *Request, c *Composed) {
 
 func composeModelWire(q *Request, c *Composed) {
 	p := c.P
-	keys := []string{"providerId", "modelId", "provider", "effectiveProviderType", "hasCalledOtherToolsInSession", "disableParallelToolCalls"}
+	keys := []string{"providerId", "modelId", "modelName", "provider", "effectiveProviderType", "hasCalledOtherToolsInSession", "disableParallelToolCalls"}
 	if genKilled("ALMA_NODE_GEN_MODEL_WIRE") {
 		c.not("ALMA_NODE_GEN_MODEL_WIRE", keys...)
 		return
@@ -234,6 +235,7 @@ func composeModelWire(q *Request, c *Composed) {
 	}
 	p.ProviderID, _ = g.Val("providerId").(string)
 	p.ModelID, _ = g.Val("modelId").(string)
+	p.ModelName = providers.ModelDisplayNameFromRow(in.Row, p.ModelID)
 	var tp nodebridge.TurnProvider
 	if json.Unmarshal(jsonx.Marshal(g.Val("provider")), &tp) == nil {
 		p.Provider = &tp

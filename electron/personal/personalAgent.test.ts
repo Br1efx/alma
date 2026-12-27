@@ -1083,6 +1083,29 @@ describe('PersonalAgent', () => {
         expect(await agent.gate('Bash', send, { threadId: run.threadId, source: 'dispatch' })).toMatch(/Held/);
     });
 
+    it('carries the originating model across approval even if thread selection changes before approval', async () => {
+        let selectedModel = 'prov:model-a';
+        const started: Array<{ threadId: string; model: string; source: string }> = [];
+        const { agent } = setup({
+            threadModel: () => selectedModel,
+            defaultModel: () => selectedModel,
+            startTurn: async (threadId, model, _text, source) => {
+                started.push({ threadId, model, source });
+            },
+        });
+        const run = await agent.dispatch({ task: 'Send update' });
+        const send = { command: 'alma telegram send 1 "hi"' };
+        await agent.gate('Bash', send, { threadId: run.threadId, source: 'dispatch', model: 'prov:model-a' });
+        const [approval] = agent.pendingApprovals();
+        expect(approval.model).toBe('prov:model-a');
+
+        // User switches the chat's selected model to Model C while approval is pending.
+        selectedModel = 'prov:model-c';
+
+        await agent.decideApproval(approval.id, true);
+        expect(started.at(-1)).toMatchObject({ threadId: run.threadId, model: 'prov:model-a', source: 'dispatch' });
+    });
+
     describe('approval card', () => {
         // A PR body in a heredoc, carrying its own fence: the card used to
         // paste it whole into a ```text block — a screen tall, and the inner

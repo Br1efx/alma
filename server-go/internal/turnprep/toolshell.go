@@ -45,6 +45,7 @@ func composeToolShell(q *Request, c *Composed) {
 	s := &nodebridge.TurnToolShell{
 		ThreadID:           p.ThreadID,
 		Model:              q.ModelWire.Model,
+		ModelName:          p.ModelName,
 		ToolKeys:           toolKeys,
 		EffectiveSkillIDs:  nonNil(p.EffectiveSkillIDs),
 		SkillRequiredTools: nonNil(q.SkillsRequired),

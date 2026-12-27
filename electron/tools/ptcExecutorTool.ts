@@ -25,7 +25,7 @@ import { ptcSessionManager, type PtcToolCallRecord } from './ptcSession';
 import { ptcStats } from './ptcStats';
 import { getWorkspaceRoot, getWorkspaceHostId } from './utils';
 import { serializeForUiPreview } from './ptcResultShaping';
-import { toolHooksContext, wrapToolsWithHooks } from './toolHooks';
+import { toolHooksContext, wrapToolsWithHooks, type ToolExecutionContext } from './toolHooks';
 import { spillOverflow } from './overflowStore';
 import { requestToolApproval } from '../tool-approval';
 import { ToolPermissionDeniedError } from './toolErrors';
@@ -275,13 +275,20 @@ export function ptcSessionTools(state: PtcExecutorState): Record<string, unknown
 }
 
 /** The session scoping which tools the sandbox may invoke (after approval). */
-export function ptcOpenSession(state: PtcExecutorState, toolCallId: string): { id: string; token: string } {
-    const ctx = toolHooksContext.getContext();
+export function ptcOpenSession(
+    state: PtcExecutorState,
+    toolCallId: string,
+    capturedCtx?: ToolExecutionContext | null
+): { id: string; token: string } {
+    const ctx = capturedCtx ?? toolHooksContext.getContext();
     const exposedTools = ptcSessionTools(state);
     const session = ptcSessionManager.create(exposedTools, {
         threadId: ctx?.threadId || 'ptc',
         messageId: ctx?.messageId || 'ptc',
         source: 'ptc-sandbox',
+        ...(ctx?.model ? { model: ctx.model } : {}),
+        ...(ctx?.modelId ? { modelId: ctx.modelId } : {}),
+        ...(ctx?.modelName ? { modelName: ctx.modelName } : {}),
         parentToolCallId: toolCallId,
     });
     return { id: session.id, token: session.token };
@@ -383,7 +390,7 @@ export function createPtcExecutorTool(siblingTools: Record<string, unknown>, opt
             }
 
             // --- session: scope which tools the sandbox may invoke ---
-            const session = ptcOpenSession(state, toolCallId);
+            const session = ptcOpenSession(state, toolCallId, ctx);
 
             try {
                 const fullCode = `${buildPreamble()}\n${code}\n`;

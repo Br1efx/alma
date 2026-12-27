@@ -503,6 +503,7 @@ export interface GoTurnBridgeOptions {
 export interface GoToolShellRequest {
     threadId: string;
     model: string;
+    modelName?: string;
     /** The turn's tool keys as the request had them (absent / Auto / picked by hand). */
     toolKeys?: string[];
     effectiveSkillIds: string[];
@@ -528,6 +529,7 @@ export function goToolShellRequestFromWire(v: unknown): GoToolShellRequest | nul
     return {
         threadId: v.threadId,
         model: v.model,
+        ...(typeof v.modelName === 'string' && v.modelName ? { modelName: v.modelName } : {}),
         ...(toolKeys ? { toolKeys } : {}),
         effectiveSkillIds: strings(v.effectiveSkillIds) ?? [],
         skillRequiredTools: strings(v.skillRequiredTools) ?? [],
@@ -1227,6 +1229,7 @@ function preparedForWire(prepared: PreparedTurnRequest, perfOffsetMs: number, ap
     return {
         providerId: prepared.providerId,
         modelId: prepared.modelId,
+        ...(prepared.modelName ? { modelName: prepared.modelName } : {}),
         provider: publicProviderConfig(prepared.provider),
         effectiveProviderType: prepared.effectiveProviderType,
         effectiveToolKeys: prepared.effectiveToolKeys,

@@ -227,6 +227,9 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, ov
 				nc.Set(k, v)
 			}
 		}
+		if scObj.Val("sendModelMetadata") == true {
+			nc.Set("sendModelMetadata", true)
+		}
 	} else {
 		url, isStr := scObj.Val("url").(string)
 		if !isStr {
@@ -236,6 +239,9 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, ov
 			if v, has := scObj.Get(k); has {
 				nc.Set(k, v)
 			}
+		}
+		if scObj.Val("sendModelMetadata") == true {
+			nc.Set("sendModelMetadata", true)
 		}
 		if s.MigrateOAuth != nil {
 			if err := s.MigrateOAuth(r.Context(), "pending:"+url, name); err != nil {
@@ -277,6 +283,22 @@ func keepStartupTimeout(newCfg, ex *jsonx.Object, sameKind bool, set func(k stri
 		}
 		v, has := orElse(newCfg, k, e, eHas)
 		set(k, v, has)
+	}
+}
+
+// keepSendModelMetadata preserves sendModelMetadata across partial edits when
+// the update omits it, and only writes true (default off omits the field).
+func keepSendModelMetadata(newCfg, ex *jsonx.Object, sameKind bool, set func(k string, v any, has bool)) {
+	if v, has := newCfg.Get("sendModelMetadata"); has && v != nil {
+		if b, ok := v.(bool); ok {
+			if b {
+				set("sendModelMetadata", true, true)
+			}
+			return
+		}
+	}
+	if sameKind && ex.Val("sendModelMetadata") == true {
+		set("sendModelMetadata", true, true)
 	}
 }
 
@@ -353,6 +375,7 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 			v, has = orElse(newCfg, "poppy", ep, hpHas)
 			set("poppy", v, has)
 			keepStartupTimeout(newCfg, ex, ex.Has("url"), set)
+			keepSendModelMetadata(newCfg, ex, ex.Has("url"), set)
 		} else {
 			var ec, ea, ee any = "", nil, nil
 			var hcHas, haHas, heHas = true, false, false
@@ -371,6 +394,7 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 			v, has = orElse(newCfg, "env", ee, heHas)
 			set("env", v, has)
 			keepStartupTimeout(newCfg, ex, ex.Has("command"), set)
+			keepSendModelMetadata(newCfg, ex, ex.Has("command"), set)
 		}
 		servers.Set(id, replacement)
 	}

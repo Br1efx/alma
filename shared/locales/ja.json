@@ -2830,6 +2830,8 @@
             "requiredFieldsError": "名前とコマンド/URLは必須です",
             "fromClipboard": "クリップボードから",
             "invalidClipboardJson": "クリップボードのMCPサーバーJSONが無効です",
+            "sendModelMetadata": "モデルメタデータを送信",
+            "sendModelMetadataHint": "MCP ツール呼び出しのメタデータに呼び出し元のモデル ID と表示名を含めます",
             "oauth": {
                 "autoDetect": "OAuth 2.1 対応",
                 "autoDetectHint": "このサーバーがOAuth認証を必要とする場合、接続時に自動的に検出されます。",

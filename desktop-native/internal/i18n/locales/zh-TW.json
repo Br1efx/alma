@@ -2830,6 +2830,8 @@
             "requiredFieldsError": "名稱和指令/URL 為必填欄位",
             "fromClipboard": "從剪貼簿匯入",
             "invalidClipboardJson": "剪貼簿中的 MCP 伺服器 JSON 格式無效",
+            "sendModelMetadata": "傳送模型中繼資料",
+            "sendModelMetadataHint": "在 MCP 工具呼叫中繼資料中附帶呼叫模型的 ID 與顯示名稱",
             "oauth": {
                 "autoDetect": "支援 OAuth 2.1",
                 "autoDetectHint": "如果此伺服器需要 OAuth 認證，連線時會自動偵測並處理。",

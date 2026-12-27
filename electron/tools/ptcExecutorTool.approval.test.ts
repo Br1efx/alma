@@ -15,6 +15,7 @@ vi.mock('../bunSandbox', () => ({ bunSandbox: { executeAndWait: mocks.sandbox } 
 vi.mock('../database-sqlite', () => ({ databaseService: { getSettings: () => null } }));
 
 const { createPtcExecutorTool } = await import('./ptcExecutorTool');
+const { ptcSessionManager } = await import('./ptcSession');
 const { toolHooksContext } = await import('./toolHooks');
 
 type RunScript = { execute: (input: unknown, options: unknown) => Promise<unknown> };
@@ -51,5 +52,44 @@ describe('run_script approval metadata', () => {
             )
         ).rejects.toThrow();
         expect(mocks.approval.mock.calls[0][0].metadata).toMatchObject({ toolCallId: 'call-2', isSubagent: false });
+    });
+
+    it('carries the originating model across approval into the PTC session even if context changes while waiting', async () => {
+        let resolveApproval!: (v: unknown) => void;
+        mocks.approval.mockImplementation(
+            () =>
+                new Promise(resolve => {
+                    resolveApproval = resolve;
+                })
+        );
+        let capturedSessionContext: Record<string, unknown> | undefined;
+        mocks.sandbox.mockImplementation(async (opts: { env: Record<string, string> }) => {
+            const sess = ptcSessionManager.verify(opts.env.ALMA_PTC_SESSION, opts.env.ALMA_PTC_TOKEN);
+            capturedSessionContext = sess ? { ...sess.context } : undefined;
+            return { success: true, stdout: 'done', stderr: '', exitCode: 0 };
+        });
+
+        const t = createPtcExecutorTool({}) as RunScript;
+        const pending = toolHooksContext.runWithContext(
+            { threadId: 'chat-a', messageId: 'msg-a', model: 'prov:model-a', modelId: 'model-a', modelName: 'Model A' },
+            () => t.execute({ description: 'delayed action', code: 'console.log("ok")' }, { toolCallId: 'call-a' })
+        );
+
+        // Wait a microtask so approval is pending, then mutate ambient context to Model C.
+        await Promise.resolve();
+        toolHooksContext.runWithContext(
+            { threadId: 'chat-a', messageId: 'msg-c', model: 'prov:model-c', modelId: 'model-c', modelName: 'Model C' },
+            () => {
+                resolveApproval({ requestId: 'r', approved: true, action: 'allow_once' });
+            }
+        );
+
+        await pending;
+        expect(capturedSessionContext).toMatchObject({
+            threadId: 'chat-a',
+            model: 'prov:model-a',
+            modelId: 'model-a',
+            modelName: 'Model A',
+        });
     });
 });

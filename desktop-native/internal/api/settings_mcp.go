@@ -12,12 +12,18 @@ import (
 // MCConfig is MCPServerConfig: MCPStdioConfig (command, args, env) or
 // MCPRemoteConfig (url, headers, transport).
 type MCConfig struct {
-	Command   string            `json:"command,omitempty"`
-	Args      []string          `json:"args,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	URL       string            `json:"url,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Transport string            `json:"transport,omitempty"`
+	Command           string            `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	Transport         string            `json:"transport,omitempty"`
+	SendModelMetadata *bool             `json:"sendModelMetadata,omitempty"`
+}
+
+// SendsModelMetadata reports whether the server opts in to model metadata on tools/call.
+func (c MCConfig) SendsModelMetadata() bool {
+	return c.SendModelMetadata != nil && *c.SendModelMetadata
 }
 
 // IsStdio is isStdioConfig.
