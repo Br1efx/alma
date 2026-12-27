@@ -918,6 +918,16 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 	if in.Enabled != nil && !*in.Enabled {
 		enabled = 0
 	}
+	var effort *string
+	if in.ReasoningEffort != nil {
+		v, err := normalizeBotReasoningEffort(*in.ReasoningEffort)
+		if err != nil {
+			return nil, err
+		}
+		if v != "" {
+			effort = &v
+		}
+	}
 	now := nowISO()
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO bots (
@@ -927,7 +937,7 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 			enabled, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, slug, name, avatar, color, desc, soulPath,
-		nullStrPtr(in.Model), nullStrPtr(in.ReasoningEffort), nullStrPtr(in.WorkspaceID),
+		nullStrPtr(in.Model), nullStrPtr(effort), nullStrPtr(in.WorkspaceID),
 		skillJSON, permJSON, budget, proactive, routingJSON, chanJSON,
 		enabled, now, now,
 	)
@@ -936,6 +946,29 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 	}
 	r.emitChange()
 	return r.GetBot(ctx, id)
+}
+
+var validBotReasoningEfforts = map[string]bool{
+	"off":        true,
+	"minimal":    true,
+	"low":        true,
+	"medium":     true,
+	"high":       true,
+	"xhigh":      true,
+	"max":        true,
+	"ultra":      true,
+	"persistent": true,
+}
+
+func normalizeBotReasoningEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	if !validBotReasoningEfforts[v] {
+		return "", berr(400, "reasoningEffort must be one of: off, minimal, low, medium, high, xhigh, max, ultra, persistent")
+	}
+	return v, nil
 }
 
 func nullStrPtr(p *string) any {
@@ -1035,7 +1068,10 @@ func (r *Registry) UpdateBot(ctx context.Context, idOrSlug string, in UpdateBotI
 	if in.ClearEffort {
 		effort = nil
 	} else if in.ReasoningEffort != nil {
-		v := strings.TrimSpace(*in.ReasoningEffort)
+		v, err := normalizeBotReasoningEffort(*in.ReasoningEffort)
+		if err != nil {
+			return nil, err
+		}
 		if v == "" {
 			effort = nil
 		} else {
@@ -1285,6 +1321,10 @@ func (r *Registry) CreateBotFromTemplate(ctx context.Context, templateID string,
 		m := tpl.Model
 		in.Model = &m
 	}
+	if tpl.ReasoningEffort != "" {
+		e := tpl.ReasoningEffort
+		in.ReasoningEffort = &e
+	}
 	if strings.TrimSpace(overrides.Name) != "" {
 		in.Name = overrides.Name
 	}
@@ -1305,6 +1345,9 @@ func (r *Registry) CreateBotFromTemplate(ctx context.Context, templateID string,
 	}
 	if overrides.Model != nil {
 		in.Model = overrides.Model
+	}
+	if overrides.ReasoningEffort != nil {
+		in.ReasoningEffort = overrides.ReasoningEffort
 	}
 	if overrides.DailyBudgetUsd != nil {
 		in.DailyBudgetUsd = overrides.DailyBudgetUsd

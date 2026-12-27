@@ -286,6 +286,13 @@ func (s *Server) ensureBotDMThread(ctx context.Context, bot *bots.BotProfile) (s
 	if err != nil {
 		return "", err
 	}
+	if bot.ReasoningEffort != nil && s.botThreads != nil {
+		if eff := strings.TrimSpace(*bot.ReasoningEffort); eff != "" {
+			if err := s.botThreads.SetModel(ctx, tid, "", eff); err != nil {
+				log.Printf("[bots] %s: initial DM effort: %v", bot.Slug, err)
+			}
+		}
+	}
 	_, _ = s.Bots.Registry.UpdateBot(ctx, bot.ID, bots.UpdateBotInput{DmThreadID: &tid})
 	return tid, nil
 }
@@ -432,7 +439,7 @@ func (s *Server) askBotDispatch(ctx context.Context, req bots.AskBotRequest) (*b
 	}
 	effort := ""
 	if req.Target != nil && req.Target.ReasoningEffort != nil {
-		effort = *req.Target.ReasoningEffort
+		effort = personalDispatchEffort(*req.Target.ReasoningEffort)
 	}
 	wsID := ""
 	if req.Target != nil && req.Target.WorkspaceID != nil {
@@ -1025,6 +1032,32 @@ func botLaneUserMessage(opts bots.StartBotTurnOpts) *jsonx.Object {
 	return um
 }
 
+func botTurnFrame(opts bots.StartBotTurnOpts, model string) *jsonx.Object {
+	data := jsonx.NewObject()
+	data.Set("threadId", opts.ThreadID)
+	data.Set("model", model)
+	if effort := strings.TrimSpace(opts.ReasoningEffort); effort != "" {
+		data.Set("reasoningEffort", effort)
+	}
+	if opts.UserText != "" {
+		data.Set("userMessage", botLaneUserMessage(opts))
+	} else {
+		data.Set("userMessage", nil)
+	}
+	data.Set("source", opts.Source)
+	data.Set("botId", opts.BotID)
+	if opts.RoomThreadID != "" {
+		data.Set("roomThreadId", opts.RoomThreadID)
+	}
+	if opts.EphemeralContext != "" {
+		data.Set("ephemeralContext", opts.EphemeralContext)
+	}
+	frame := jsonx.NewObject()
+	frame.Set("type", "generate_response")
+	frame.Set("data", data)
+	return frame
+}
+
 func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurnOpts) error {
 	if h.s.Threads == nil {
 		return fmt.Errorf("threads service unavailable")
@@ -1053,25 +1086,7 @@ func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurn
 	// idleGenerating, InsertTurnAssistant, and Bash env all resolve it immediately.
 	h.s.turnBots.set(opts.ThreadID, opts.BotID, opts.RoomThreadID)
 
-	data := jsonx.NewObject()
-	data.Set("threadId", opts.ThreadID)
-	data.Set("model", model)
-	if opts.UserText != "" {
-		data.Set("userMessage", botLaneUserMessage(opts))
-	} else {
-		data.Set("userMessage", nil)
-	}
-	data.Set("source", opts.Source)
-	data.Set("botId", opts.BotID)
-	if opts.RoomThreadID != "" {
-		data.Set("roomThreadId", opts.RoomThreadID)
-	}
-	if opts.EphemeralContext != "" {
-		data.Set("ephemeralContext", opts.EphemeralContext)
-	}
-	frame := jsonx.NewObject()
-	frame.Set("type", "generate_response")
-	frame.Set("data", data)
+	frame := botTurnFrame(opts, model)
 	_, sent, busy := h.s.Threads.StartTurn(opts.ThreadID, jsonx.Marshal(frame))
 	if !sent {
 		if busy {
@@ -1488,20 +1503,32 @@ func (h *serverBotHost) Broadcast(ctx context.Context, typ string, data any) {
 	}
 }
 
+// personalDispatchEffort adapts a bot's reasoning effort for personal.Dispatch,
+// which accepts off/low/medium/high/xhigh/max/ultra/persistent (mapping
+// "minimal" to "low" so minimal-configured bots do not fail dispatch with 400).
+func personalDispatchEffort(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "minimal" {
+		return "low"
+	}
+	return v
+}
+
 func (h *serverBotHost) DispatchTask(ctx context.Context, in bots.DispatchGoalTaskInput) (*bots.DispatchedRunInfo, error) {
 	a := h.s.ensurePersonalAgentForBots()
 	if a == nil {
 		return nil, fmt.Errorf("personal agent unavailable")
 	}
 	run, err := a.Dispatch(ctx, personal.DispatchInput{
-		Title:          in.Title,
-		Task:           in.Task,
-		Model:          in.Model,
-		SourceThreadID: in.SourceThreadID,
-		BotID:          in.BotID,
-		RoomThreadID:   in.RoomThreadID,
-		GoalTaskID:     in.GoalTaskID,
-		Note:           "Goal Blackboard task dispatched from a collaborative Bot Room.",
+		Title:           in.Title,
+		Task:            in.Task,
+		Model:           in.Model,
+		ReasoningEffort: personalDispatchEffort(in.ReasoningEffort),
+		SourceThreadID:  in.SourceThreadID,
+		BotID:           in.BotID,
+		RoomThreadID:    in.RoomThreadID,
+		GoalTaskID:      in.GoalTaskID,
+		Note:            "Goal Blackboard task dispatched from a collaborative Bot Room.",
 	})
 	if err != nil {
 		return nil, err

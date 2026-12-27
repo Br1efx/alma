@@ -98,6 +98,7 @@ type UpdateRoomInput struct {
 type StartBotTurnOpts struct {
 	ThreadID         string
 	Model            string
+	ReasoningEffort  string
 	BotID            string
 	RoomThreadID     string
 	Source           string // "bot-room" | "team-bot"
@@ -111,13 +112,14 @@ type StartBotTurnOpts struct {
 
 // DispatchGoalTaskInput requests a background run for one goal task.
 type DispatchGoalTaskInput struct {
-	Title          string
-	Task           string
-	BotID          string
-	RoomThreadID   string
-	GoalTaskID     string
-	SourceThreadID string
-	Model          string
+	Title           string
+	Task            string
+	BotID           string
+	RoomThreadID    string
+	GoalTaskID      string
+	SourceThreadID  string
+	Model           string
+	ReasoningEffort string
 }
 
 // DispatchedRunInfo summarizes a dispatched background run.
@@ -1288,6 +1290,7 @@ func (o *Orchestrator) pump(ctx context.Context, threadID string) {
 		if err := host.StartBotTurn(ctx, StartBotTurnOpts{
 			ThreadID:         threadID,
 			Model:            model,
+			ReasoningEffort:  o.botTurnEffort(bot),
 			BotID:            bot.ID,
 			Source:           "team-bot",
 			EphemeralContext: eph,
@@ -1297,6 +1300,14 @@ func (o *Orchestrator) pump(ctx context.Context, threadID string) {
 		}
 		return
 	}
+}
+
+// botTurnEffort returns the bot's configured reasoning effort, or "" when unset.
+func (o *Orchestrator) botTurnEffort(bot *BotProfile) string {
+	if bot != nil && bot.ReasoningEffort != nil {
+		return strings.TrimSpace(*bot.ReasoningEffort)
+	}
+	return ""
 }
 
 // botTurnModel is the model bot's turn in threadID runs on: its own, else the
@@ -1392,13 +1403,14 @@ func (o *Orchestrator) DispatchReadyGoalTasks(ctx context.Context, roomThreadID 
 			model = *owner.Model
 		}
 		info, err := host.DispatchTask(ctx, DispatchGoalTaskInput{
-			Title:          title,
-			Task:           prompt,
-			BotID:          owner.ID,
-			RoomThreadID:   roomThreadID,
-			GoalTaskID:     task.ID,
-			SourceThreadID: roomThreadID,
-			Model:          model,
+			Title:           title,
+			Task:            prompt,
+			BotID:           owner.ID,
+			RoomThreadID:    roomThreadID,
+			GoalTaskID:      task.ID,
+			SourceThreadID:  roomThreadID,
+			Model:           model,
+			ReasoningEffort: o.botTurnEffort(owner),
 		})
 		if err != nil {
 			st := "failed"

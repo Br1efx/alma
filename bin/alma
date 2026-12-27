@@ -1689,9 +1689,9 @@ Usage:
   alma bot list                        List persistent personal bots
   alma bot show <id|slug>              Show bot details, SOUL path, and group chats
   alma bot templates                   List starter templates (from managed agent profiles)
-  alma bot create <name> [--slug s] [--avatar e] [--color hex] [--model m] [--description d] [--soul text]
-  alma bot from-template <tpl> [--name n] [--slug s] [--model m]
-  alma bot update <id|slug> [--name n] [--model m] [--budget usd] [--enabled true|false]
+  alma bot create <name> [--slug s] [--avatar e] [--color hex] [--model m] [--reasoning-effort e] [--description d] [--soul text]
+  alma bot from-template <tpl> [--name n] [--slug s] [--model m] [--reasoning-effort e]
+  alma bot update <id|slug> [--name n] [--model m] [--reasoning-effort e|default] [--budget usd] [--enabled true|false]
   alma bot delete <id|slug>            Delete a custom bot (user only)
   alma bot soul <id|slug> [set <text>] Read or update a bot's SOUL.md
   alma bot dm <id|slug>                Open or create a bot's 1:1 DM thread
@@ -10022,6 +10022,42 @@ Without --squad: the squad of the project this folder is in.`;
             return true;
         };
 
+        const BOT_REASONING_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+        const effortFlag = () => {
+            for (const name of ['--reasoning-effort', '--effort']) {
+                const eqIdx = rest.findIndex(a => a.startsWith(`${name}=`));
+                if (eqIdx >= 0) {
+                    const v = rest[eqIdx].slice(name.length + 1);
+                    rest.splice(eqIdx, 1);
+                    return v;
+                }
+                const i = rest.indexOf(name);
+                if (i >= 0) {
+                    if (rest[i + 1] === undefined) {
+                        console.error(`❌ ${name} requires a value (${BOT_REASONING_EFFORTS.join('|')}|default)`);
+                        process.exit(1);
+                    }
+                    const v = rest[i + 1];
+                    rest.splice(i, 2);
+                    return v;
+                }
+            }
+            return undefined;
+        };
+        const parseBotEffort = (raw, { allowReset = false } = {}) => {
+            const v = String(raw ?? '').trim().toLowerCase();
+            if (v === '' || v === 'auto' || v === 'default' || v === 'reset' || v === 'none') {
+                return allowReset ? null : undefined;
+            }
+            if (!BOT_REASONING_EFFORTS.includes(v)) {
+                console.error(
+                    `❌ --reasoning-effort must be one of: ${BOT_REASONING_EFFORTS.join(', ')}${allowReset ? ' (or default/auto/none to reset)' : ''}`
+                );
+                process.exit(1);
+            }
+            return v;
+        };
+
         if (!sub || sub === 'list') {
             const all = hasFlag('--all');
             const { bots, proposals } = await api('GET', `/api/bots${all ? '?all=1' : ''}`);
@@ -10033,8 +10069,9 @@ Without --squad: the squad of the project this folder is in.`;
                 const badge = b.isDefault ? ' [default]' : b.enabled ? '' : ' [disabled]';
                 const groupsCount = Array.isArray(b.groups) && b.groups.length ? `  groups:${b.groups.length}` : '';
                 const modelStr = b.model ? `  model:${b.model}` : '';
+                const effortStr = b.reasoningEffort ? `  effort:${b.reasoningEffort}` : '';
                 const glyph = !b.avatar || String(b.avatar).startsWith('f:') ? '◉' : b.avatar;
-                console.log(`${glyph} @${b.slug.padEnd(16)} ${b.name}${badge}${modelStr}${groupsCount}`);
+                console.log(`${glyph} @${b.slug.padEnd(16)} ${b.name}${badge}${modelStr}${effortStr}${groupsCount}`);
                 if (b.description) console.log(`    ${b.description}`);
             }
             if (proposals?.length) {
@@ -10070,11 +10107,13 @@ Without --squad: the squad of the project this folder is in.`;
             const color = flag('--color');
             const description = flag('--description');
             const model = flag('--model');
+            const effortRaw = effortFlag();
+            const reasoningEffort = effortRaw !== undefined ? parseBotEffort(effortRaw) : undefined;
             const soul = flag('--soul');
             const budgetRaw = flag('--budget');
             const name = rest.join(' ').trim();
             if (!name) {
-                console.error('Usage: alma bot create <name> [--slug s] [--avatar e] [--color #hex] [--model m] [--description d] [--soul text]');
+                console.error('Usage: alma bot create <name> [--slug s] [--avatar e] [--color #hex] [--model m] [--reasoning-effort e] [--description d] [--soul text]');
                 process.exit(1);
             }
             const b = await api('POST', '/api/bots', {
@@ -10084,6 +10123,7 @@ Without --squad: the squad of the project this folder is in.`;
                 color,
                 description,
                 model,
+                ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
                 soul,
                 ...(budgetRaw !== undefined ? { dailyBudgetUsd: Number(budgetRaw) } : {}),
             });
@@ -10094,15 +10134,22 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'from-template') {
             const templateId = rest.shift();
             if (!templateId) {
-                console.error('Usage: alma bot from-template <templateId> [--name n] [--slug s] [--model m]');
+                console.error('Usage: alma bot from-template <templateId> [--name n] [--slug s] [--model m] [--reasoning-effort e]');
                 process.exit(1);
             }
             const name = flag('--name');
             const slug = flag('--slug');
             const model = flag('--model');
+            const effortRaw = effortFlag();
+            const reasoningEffort = effortRaw !== undefined ? parseBotEffort(effortRaw) : undefined;
             const b = await api('POST', '/api/bots/from-template', {
                 templateId,
-                overrides: { ...(name ? { name } : {}), ...(slug ? { slug } : {}), ...(model ? { model } : {}) },
+                overrides: {
+                    ...(name ? { name } : {}),
+                    ...(slug ? { slug } : {}),
+                    ...(model ? { model } : {}),
+                    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+                },
             });
             const glyph = !b.avatar || String(b.avatar).startsWith('f:') ? '◉' : b.avatar;
             console.log(`Created bot ${glyph} ${b.name} (@${b.slug}, id=${b.id}, dm=${b.dmThreadId || 'none'})`);
@@ -10111,7 +10158,7 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'update') {
             const id = rest.shift();
             if (!id) {
-                console.error('Usage: alma bot update <id|slug> [--name n] [--model m] [--description d] [--budget usd] [--enabled true|false]');
+                console.error('Usage: alma bot update <id|slug> [--name n] [--model m] [--reasoning-effort e|default] [--description d] [--budget usd] [--enabled true|false]');
                 process.exit(1);
             }
             const name = flag('--name');
@@ -10120,6 +10167,7 @@ Without --squad: the squad of the project this folder is in.`;
             const color = flag('--color');
             const description = flag('--description');
             const model = flag('--model');
+            const effortRaw = effortFlag();
             const budgetRaw = flag('--budget');
             const enabledRaw = flag('--enabled');
             const patch = {};
@@ -10129,6 +10177,7 @@ Without --squad: the squad of the project this folder is in.`;
             if (color !== undefined) patch.color = color;
             if (description !== undefined) patch.description = description;
             if (model !== undefined) patch.model = model || null;
+            if (effortRaw !== undefined) patch.reasoningEffort = parseBotEffort(effortRaw, { allowReset: true });
             if (budgetRaw !== undefined) patch.dailyBudgetUsd = budgetRaw === 'none' ? null : Number(budgetRaw);
             if (enabledRaw !== undefined) patch.enabled = enabledRaw === 'true' || enabledRaw === '1';
             const b = await api('PUT', `/api/bots/${encodeURIComponent(id)}`, patch);

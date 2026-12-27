@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"log"
 
 	"github.com/yetone/alma/server-go/internal/bots"
+	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/threadshttp"
 )
 
 // botModelToChat puts the model and effort a person just chose for a bot on
@@ -38,8 +41,31 @@ func (s *Server) botModelToChat(ctx context.Context, before, after *bots.BotProf
 	if model == modelOf(before) {
 		model = ""
 	}
-	effort := str(after.ReasoningEffort)
-	if effort == str(before.ReasoningEffort) {
+	beforeEffort := str(before.ReasoningEffort)
+	afterEffort := str(after.ReasoningEffort)
+	if beforeEffort != "" && afterEffort == "" {
+		set := jsonx.NewObject()
+		if model != "" {
+			set.Set("model", model)
+		}
+		set.Set("reasoningEffort", nil)
+		var row *jsonx.Object
+		err := threadshttp.WriteTx(ctx, db, func(tx *sql.Tx) error {
+			var err error
+			row, err = threadshttp.UpdateThread(tx, chat, set, true)
+			return err
+		})
+		if err != nil {
+			log.Printf("[bots] %s: its chat stays on its effort: %v", after.Slug, err)
+			return
+		}
+		if row != nil && s.botThreads.ThreadSync != nil {
+			_ = s.botThreads.ThreadSync(ctx, "thread_updated", row)
+		}
+		return
+	}
+	effort := afterEffort
+	if effort == beforeEffort {
 		effort = ""
 	}
 	if err := s.botThreads.SetModel(ctx, chat, model, effort); err != nil {

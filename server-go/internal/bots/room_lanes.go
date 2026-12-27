@@ -984,7 +984,7 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	defer o.setInCall(r, false)
 	o.setInCall(r, true)
 	out := o.laneTurn(ctx, host, StartBotTurnOpts{
-		ThreadID: lane, Model: turnModel, BotID: bot.ID, RoomThreadID: r.room,
+		ThreadID: lane, Model: turnModel, ReasoningEffort: o.botTurnEffort(bot), BotID: bot.ID, RoomThreadID: r.room,
 		Source: "bot-room", EphemeralContext: eph, UserText: delta, FileParts: files,
 	})
 	o.setInCall(r, false)
@@ -1044,7 +1044,7 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		follow, files := o.roomHeldFollow(r, bot, hold, log)
 		eph = o.buildRoomPromptContext(ctx, room, bot, note, log)
 		out = o.laneTurn(ctx, host, StartBotTurnOpts{
-			ThreadID: lane, Model: turnModel, BotID: bot.ID, RoomThreadID: r.room,
+			ThreadID: lane, Model: turnModel, ReasoningEffort: o.botTurnEffort(bot), BotID: bot.ID, RoomThreadID: r.room,
 			Source: "bot-room", EphemeralContext: eph, UserText: follow, FileParts: files,
 		})
 		o.setInCall(r, false)
