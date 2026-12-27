@@ -19,7 +19,8 @@ vi.mock('ai', async original => ({
     })),
 }));
 
-import { MemorySleepService } from './memory-sleep-service';
+import { generateText } from 'ai';
+import { MAX_SYNTHESIS_CHARS, MemorySleepService } from './memory-sleep-service';
 
 const cluster = ['a', 'b'].map(id => ({ id, content: `content ${id}`, metadata: {}, createdAt: '2026-05-01T00:00:00.000Z', updatedAt: '2026-05-01T00:00:00.000Z' }));
 const merge = () =>
@@ -39,5 +40,56 @@ describe('a merge whose synthesis cannot be written', () => {
         expect(await merge()).toBe(0);
         expect(memory.archiveMemories).not.toHaveBeenCalled();
         expect(memory.deleteMemory).toHaveBeenCalledWith('s1');
+    });
+
+    it('rejects a merge whose synthesis exceeds the length cap', async () => {
+        memory.addMemory.mockClear();
+        memory.archiveMemories.mockClear();
+        memory.deleteMemory.mockClear();
+        const tooLong = 'a'.repeat(MAX_SYNTHESIS_CHARS + 1);
+        vi.mocked(generateText).mockResolvedValueOnce({
+            text: JSON.stringify({
+                delete: ['a', 'b'],
+                synthesize: [{ content: tooLong, durability: 'permanent' }],
+            }),
+        } as Awaited<ReturnType<typeof generateText>>);
+        expect(await merge()).toBe(0);
+        expect(memory.addMemory).not.toHaveBeenCalled();
+        expect(memory.archiveMemories).not.toHaveBeenCalled();
+        expect(memory.deleteMemory).not.toHaveBeenCalled();
+    });
+
+    it('rejects the entire merge when any synthesis entry exceeds the cap', async () => {
+        memory.addMemory.mockClear();
+        memory.archiveMemories.mockClear();
+        const tooLong = 'x'.repeat(MAX_SYNTHESIS_CHARS + 1);
+        vi.mocked(generateText).mockResolvedValueOnce({
+            text: JSON.stringify({
+                delete: ['a', 'b'],
+                synthesize: [
+                    { content: 'short entry', durability: 'permanent' },
+                    { content: tooLong, durability: 'permanent' },
+                ],
+            }),
+        } as Awaited<ReturnType<typeof generateText>>);
+        expect(await merge()).toBe(0);
+        expect(memory.addMemory).not.toHaveBeenCalled();
+        expect(memory.archiveMemories).not.toHaveBeenCalled();
+    });
+
+    it('allows synthesis right at the Unicode code-point cap', async () => {
+        memory.addMemory.mockClear();
+        memory.archiveMemories.mockClear();
+        const atCap = '😀'.repeat(MAX_SYNTHESIS_CHARS);
+        memory.addMemory.mockResolvedValueOnce({ id: 's-cap' });
+        vi.mocked(generateText).mockResolvedValueOnce({
+            text: JSON.stringify({
+                delete: ['a', 'b'],
+                synthesize: [{ content: atCap, durability: 'permanent' }],
+            }),
+        } as Awaited<ReturnType<typeof generateText>>);
+        expect(await merge()).toBe(2);
+        expect(memory.addMemory).toHaveBeenCalledTimes(1);
+        expect(memory.archiveMemories).toHaveBeenCalledWith(['a', 'b'], 'llm_merge', 'run', 's-cap');
     });
 });

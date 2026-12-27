@@ -73,3 +73,47 @@ func TestSleepKeepsMemoriesWhenTheMergeCantBeWritten(t *testing.T) {
 		}
 	}
 }
+
+func TestSleepSkipsOversizedSynthesis(t *testing.T) {
+	tooLong := strings.Repeat("a", maxSynthesisChars+1)
+	cases := []struct {
+		name  string
+		synth string
+	}{
+		{"single oversized", `[{"content":"` + tooLong + `","durability":"permanent"}]`},
+		{"mixed short and oversized", `[{"content":"short entry","durability":"permanent"},{"content":"` + tooLong + `","durability":"permanent"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := merging(t)
+			e.answer = func(ids []string) string {
+				del, _ := json.Marshal(ids)
+				return `{"delete":` + string(del) + `,"synthesize":` + tc.synth + `}`
+			}
+			if _, _, llm := e.run(t, nil); llm != 0 {
+				t.Fatalf("archived %v", llm)
+			}
+			if s := e.contents(t); s != "content a|content b" {
+				t.Fatalf("left %s", s)
+			}
+			if s := e.archived(t); s != "" {
+				t.Fatalf("archived %s", s)
+			}
+		})
+	}
+}
+
+func TestSleepAllowsSynthesisAtRuneCap(t *testing.T) {
+	atCap := strings.Repeat("😀", maxSynthesisChars)
+	e := merging(t)
+	e.answer = func(ids []string) string {
+		del, _ := json.Marshal(ids)
+		return `{"delete":` + string(del) + `,"synthesize":[{"content":"` + atCap + `","durability":"permanent"}]}`
+	}
+	if _, _, llm := e.run(t, nil); llm != 2 {
+		t.Fatalf("archived %v", llm)
+	}
+	if s := e.contents(t); s != atCap {
+		t.Fatalf("got length %d", len([]rune(s)))
+	}
+}
