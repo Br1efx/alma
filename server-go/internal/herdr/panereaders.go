@@ -12,6 +12,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +25,10 @@ import (
 type PaneReaders struct {
 	// Call is HerdrService.call (pane.read).
 	Call func(method string, params any, timeout time.Duration) (any, error)
+	// CallDirect is HerdrService.callDirect (pane.process_info).
+	CallDirect func(method string, params any, timeout time.Duration) (any, error)
+	// Sleep holds sleeping chats' saved launch flags (optional).
+	Sleep *HerdrSleep
 	// Redecorate is hub.redecorate: the snapshot is sent again.
 	Redecorate func()
 	// RemoteAddress is remoteAddress ("" for this computer's).
@@ -59,9 +65,49 @@ type PaneReaders struct {
 	piTitleFiles map[string]*piTitleFileSeen
 	health       map[string]*paneHealthSeen
 	subagents    map[string]*subagentsSeen
+	modelSeen    map[string]*paneModelSeen
+	launchSeen   map[string]*paneLaunchModelSeen
+	currentSeen  map[string]*agentCurrentSeen
+	modelReadHit func(file string) // optional test hook
 
 	// Ongoing is the runtime's OngoingScan (nil: one of its own).
 	Ongoing *herdrtranscript.OngoingScan
+}
+
+const (
+	sleepingModelMS  = 60_000
+	agyLiveModelMS   = 4_000
+	launchModelTTLMS = 60_000
+	currentModelTTL  = 30_000
+)
+
+type paneModelSeen struct {
+	agent     string
+	session   string
+	file      string
+	format    string
+	at        float64
+	mtime     float64
+	size      int64
+	model     string
+	effort    string
+	agyLiveAt float64
+	until     float64
+}
+
+type paneLaunchModelSeen struct {
+	agent   string
+	session string
+	model   string
+	effort  string
+	at      float64
+	reading bool
+}
+
+type agentCurrentSeen struct {
+	at     float64
+	model  string
+	effort string
 }
 
 type subagentsSeen struct {
@@ -225,6 +271,15 @@ func (r *PaneReaders) init() {
 	}
 	if r.subagents == nil {
 		r.subagents = map[string]*subagentsSeen{}
+	}
+	if r.modelSeen == nil {
+		r.modelSeen = map[string]*paneModelSeen{}
+	}
+	if r.launchSeen == nil {
+		r.launchSeen = map[string]*paneLaunchModelSeen{}
+	}
+	if r.currentSeen == nil {
+		r.currentSeen = map[string]*agentCurrentSeen{}
 	}
 	if r.Ongoing == nil {
 		r.Ongoing = herdrtranscript.NewOngoingScan(r.now)
@@ -1252,4 +1307,407 @@ func (t *PaneTurnTitles) Get(paneID string, session any) string {
 		return ""
 	}
 	return tt.title
+}
+
+func isAgyNoEffortModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "orchestrator")
+}
+
+func normalizePaneModelEffort(agent, model, effort string) (string, string) {
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(strings.ToLower(effort))
+	if agent == "agy" && model != "" {
+		if base, splitEffort := agySplit(model); splitEffort != "" {
+			model = base
+			if effort == "" {
+				effort = splitEffort
+			}
+		}
+		if isAgyNoEffortModel(model) {
+			effort = ""
+		}
+	}
+	return model, effort
+}
+
+// parseModelEffortFlags extracts model and reasoning effort from an agent's
+// launch or kept command-line arguments.
+func parseModelEffortFlags(agent string, flags []string) (model, effort string) {
+	unquote := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+			return s[1 : len(s)-1]
+		}
+		return s
+	}
+	parseConfig := func(kv string) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return
+		}
+		if strings.TrimSpace(k) == "model_reasoning_effort" {
+			effort = unquote(v)
+		}
+	}
+	for i := 0; i < len(flags); i++ {
+		w := flags[i]
+		if w == "--" {
+			break
+		}
+		name, val, inline := w, "", false
+		if k := strings.IndexByte(w, '='); k >= 0 {
+			name, val, inline = w[:k], w[k+1:], true
+		}
+		take := func() (string, bool) {
+			if inline {
+				return val, true
+			}
+			if i+1 < len(flags) {
+				i++
+				return flags[i], true
+			}
+			return "", false
+		}
+		switch name {
+		case "--model", "-m":
+			if v, ok := take(); ok {
+				model = v
+			}
+		case "--effort", "--thinking", "--reasoning-effort":
+			if v, ok := take(); ok {
+				effort = v
+			}
+		case "-c", "--config":
+			if v, ok := take(); ok {
+				parseConfig(v)
+			}
+		}
+	}
+	return normalizePaneModelEffort(agent, model, effort)
+}
+
+// PruneModelCache drops cached model/effort entries for panes no longer in the
+// live snapshot.
+func (r *PaneReaders) PruneModelCache(live map[string]bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.modelSeen {
+		if !live[id] {
+			delete(r.modelSeen, id)
+		}
+	}
+	for id := range r.launchSeen {
+		if !live[id] {
+			delete(r.launchSeen, id)
+		}
+	}
+}
+
+func (r *PaneReaders) findModelTranscriptLocked(id, agent, sess, kind string, p *jsonx.Object, now float64) (file, format string) {
+	switch agent {
+	case "claude":
+		known := r.claudeFiles[sess]
+		if known == nil || (known.file == "" && now-known.at > 30_000) || (known.file != "" && !fileExists(known.file)) {
+			cwd, _ := p.Val("foreground_cwd").(string)
+			if cwd == "" {
+				cwd, _ = p.Val("cwd").(string)
+			}
+			envDir := r.getenv("CLAUDE_CONFIG_DIR")
+			f := herdrtranscript.FindClaudeTranscript(sess, cwd, r.home(), nil, envDir)
+			if f == "" && r.ClaudeDirs != nil {
+				f = herdrtranscript.FindClaudeTranscript(sess, cwd, r.home(), r.ClaudeDirs(), envDir)
+			}
+			known = &claudeFileSeen{file: f, at: now}
+			r.claudeFiles[sess] = known
+		}
+		return known.file, herdrtranscript.Claude
+	case "codex":
+		home := r.home()
+		homes := herdrtranscript.CodexHomes(home, home, r.getenv("CODEX_HOME"), herdrtranscript.SeenCodexHomes())
+		return herdrtranscript.FindCodexTranscript(sess, homes), herdrtranscript.Codex
+	case "pi", "omp":
+		if kind == "" {
+			if filepath.IsAbs(sess) {
+				kind = "path"
+			} else {
+				kind = "id"
+			}
+		}
+		return herdrtranscript.FindPiTranscript(kind, sess, r.home()), herdrtranscript.Pi
+	case "agy":
+		if at := r.agyTurns[id]; at != nil && at.session == sess && at.file != "" && fileExists(at.file) {
+			return at.file, herdrtranscript.Agy
+		}
+		return herdrtranscript.FindAgyTranscript(sess, herdrtranscript.AgyDataDirs(r.home(), r.getenv)), herdrtranscript.Agy
+	case "opencode":
+		f := filepath.Join(herdrtranscript.OpencodeCopiesDir(), sess+".jsonl")
+		if fileExists(f) {
+			return f, herdrtranscript.OpenCode
+		}
+	case "grok":
+		f := filepath.Join(herdrtranscript.GrokCopiesDir(), sess+".jsonl")
+		if fileExists(f) {
+			return f, herdrtranscript.Grok
+		}
+	}
+	return "", ""
+}
+
+func (r *PaneReaders) readTranscriptModelEffort(agent, format, file string) (model, effort string) {
+	if r.modelReadHit != nil {
+		r.modelReadHit(file)
+	}
+	tr := &herdrtranscript.Transcript{Path: file, Format: format}
+	st, err := tr.AgentSettings()
+	if err != nil || st == nil {
+		return "", ""
+	}
+	if st.Model != nil {
+		model = *st.Model
+		if format == herdrtranscript.OpenCode && st.Provider != nil && *st.Provider != "" && model != "" && !strings.Contains(model, "/") {
+			model = *st.Provider + "/" + model
+		}
+	}
+	if st.Effort != nil {
+		effort = *st.Effort
+	}
+	return normalizePaneModelEffort(agent, model, effort)
+}
+
+func (r *PaneReaders) launchModelEffort(id, agent, sess string, now float64) (string, string) {
+	r.mu.Lock()
+	r.init()
+	e := r.launchSeen[id]
+	if e == nil || e.agent != agent {
+		e = &paneLaunchModelSeen{agent: agent}
+		r.launchSeen[id] = e
+	}
+	need := !e.reading && (e.at == 0 || e.session != sess || now-e.at >= launchModelTTLMS)
+	if need {
+		e.reading = true
+		e.session = sess
+	}
+	model, effort := e.model, e.effort
+	r.mu.Unlock()
+
+	if need {
+		r.spawn(func() {
+			flags, _ := LaunchOf(AgentDeps{Call: r.CallDirect}, id, agent)
+			lm, lef := parseModelEffortFlags(agent, flags)
+			r.mu.Lock()
+			changed := e.model != lm || e.effort != lef
+			e.model, e.effort = lm, lef
+			e.at, e.reading = r.now(), false
+			current := r.launchSeen[id] == e
+			r.mu.Unlock()
+			if changed && current {
+				r.redecorate()
+			}
+		})
+	}
+	return model, effort
+}
+
+func (r *PaneReaders) currentModelEffort(agent, cwd string, now float64) (string, string) {
+	key := agent + "\x00" + cwd
+	r.mu.Lock()
+	r.init()
+	if hit := r.currentSeen[key]; hit != nil && now-hit.at < currentModelTTL {
+		m, ef := hit.model, hit.effort
+		r.mu.Unlock()
+		return m, ef
+	}
+	r.mu.Unlock()
+
+	env := map[string]string{}
+	if r.Getenv == nil {
+		env = liveConfigRoots(cwd).Env
+	} else {
+		for _, k := range []string{
+			"CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+			"CLAUDE_CODE_EFFORT_LEVEL", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+			"OMP_CODING_AGENT_DIR", "ANTIGRAVITY_APP_DATA_DIR", "XDG_CONFIG_HOME",
+			"XDG_DATA_HOME", "GROK_HOME", "OPENCODE_CONFIG",
+		} {
+			if v := r.Getenv(k); v != "" {
+				env[k] = v
+			}
+		}
+	}
+	cur := AgentCurrentOf(agent, AgentConfigRoots{Home: r.home(), Cwd: cwd, Env: env})
+	m, ef := normalizePaneModelEffort(agent, cur.Model, cur.Effort)
+
+	r.mu.Lock()
+	r.init()
+	if len(r.currentSeen) > 512 {
+		r.currentSeen = map[string]*agentCurrentSeen{}
+	}
+	r.currentSeen[key] = &agentCurrentSeen{at: now, model: m, effort: ef}
+	r.mu.Unlock()
+	return m, ef
+}
+
+// ModelAndEffort extracts the live model and reasoning effort for a local
+// agent pane. Transcript reads are memoized by (file, mtime, size) with
+// sleeping-pane throttling to avoid polling disk storms; new or sleeping panes
+// without a transcript fall back to Sleep launch args, async LaunchOf argv
+// probing, and AgentCurrent config defaults.
+func (r *PaneReaders) ModelAndEffort(id string, p *jsonx.Object, session any) (model, effort string) {
+	if r == nil || p == nil || id == "" || r.remote(id) {
+		return "", ""
+	}
+	agent := agentOf(p)
+	if agent == "" {
+		r.mu.Lock()
+		delete(r.modelSeen, id)
+		delete(r.launchSeen, id)
+		r.mu.Unlock()
+		return "", ""
+	}
+	sleeping := jsonx.Truthy(p.Val("sleeping"))
+	sess, _ := session.(string)
+	kind := ""
+	if s := objOf(p.Val("agent_session")); s != nil {
+		kind, _ = s.Val("kind").(string)
+	}
+	now := r.now()
+
+	if sess != "" {
+		r.mu.Lock()
+		r.init()
+		e := r.modelSeen[id]
+		if sleeping && e != nil && e.agent == agent && e.session == sess && now < e.until && e.until-now <= 2*sleepingModelMS {
+			model, effort = e.model, e.effort
+			r.mu.Unlock()
+		} else {
+			if e != nil && !sleeping {
+				e.until = 0
+			}
+			retryMS := 30_000.0
+			if agent == "agy" {
+				retryMS = 5_000.0
+			}
+			if e == nil || e.agent != agent || e.session != sess || (e.file == "" && now-e.at > retryMS) {
+				file, format := r.findModelTranscriptLocked(id, agent, sess, kind, p, now)
+				e = &paneModelSeen{agent: agent, session: sess, file: file, format: format, at: now, size: -1}
+				r.modelSeen[id] = e
+			}
+			file, format := e.file, e.format
+			prevMtime, prevSize := e.mtime, e.size
+			agyLiveAt := e.agyLiveAt
+			model, effort = e.model, e.effort
+			r.mu.Unlock()
+
+			if file != "" {
+				if st, err := os.Stat(file); err == nil {
+					mt := mtimeMS(st)
+					sz := st.Size()
+					if mt != prevMtime || sz != prevSize {
+						m, ef := r.readTranscriptModelEffort(agent, format, file)
+						r.mu.Lock()
+						if r.modelSeen[id] == e {
+							e.mtime, e.size = mt, sz
+							e.model, e.effort = m, ef
+							e.agyLiveAt = now
+							if sleeping {
+								e.until = now + sleepingModelMS + spreadOf(id, sleepingModelMS/2)
+							}
+						}
+						r.mu.Unlock()
+						model, effort = m, ef
+					} else if agent == "agy" && !sleeping && now-agyLiveAt >= agyLiveModelMS {
+						live := herdrtranscript.AgyLiveSettings(file)
+						r.mu.Lock()
+						if r.modelSeen[id] == e {
+							e.agyLiveAt = now
+							if live != nil && live.Label != nil && *live.Label != "" {
+								m, efPtr := herdrtranscript.AgyModelOf(*live.Label)
+								ef := ""
+								if efPtr != nil {
+									ef = *efPtr
+								}
+								m, ef = normalizePaneModelEffort("agy", m, ef)
+								e.model, e.effort = m, ef
+								model, effort = m, ef
+							}
+						}
+						r.mu.Unlock()
+					} else if sleeping {
+						r.mu.Lock()
+						if r.modelSeen[id] == e {
+							e.until = now + sleepingModelMS + spreadOf(id, sleepingModelMS/2)
+						}
+						r.mu.Unlock()
+					}
+				} else {
+					r.mu.Lock()
+					if r.modelSeen[id] == e {
+						e.file = ""
+						e.size = -1
+						if sleeping {
+							e.until = now + sleepingModelMS + spreadOf(id, sleepingModelMS/2)
+						}
+					}
+					r.mu.Unlock()
+				}
+			} else if sleeping {
+				r.mu.Lock()
+				if r.modelSeen[id] == e {
+					e.until = now + sleepingModelMS + spreadOf(id, sleepingModelMS/2)
+				}
+				r.mu.Unlock()
+			}
+		}
+	}
+
+	needEffort := effort == "" && agent == "claude"
+	if (model == "" || needEffort) && r.Sleep != nil {
+		if se := r.Sleep.Get(id); se != nil {
+			sm, sef := parseModelEffortFlags(agent, stringsIn(se.Val("args")))
+			if model == "" && sm != "" {
+				model = sm
+				if effort == "" {
+					effort = sef
+				}
+			} else if needEffort && sef != "" {
+				effort = sef
+			}
+		}
+	}
+
+	needEffort = effort == "" && agent == "claude"
+	if (model == "" || needEffort) && !sleeping && r.EnableHealth && r.CallDirect != nil {
+		lm, lef := r.launchModelEffort(id, agent, sess, now)
+		if model == "" && lm != "" {
+			model = lm
+			if effort == "" {
+				effort = lef
+			}
+		} else if needEffort && lef != "" {
+			effort = lef
+		}
+	}
+
+	needEffort = effort == "" && agent == "claude"
+	if (model == "" || needEffort) && r.EnableHealth {
+		cwd, _ := p.Val("foreground_cwd").(string)
+		if cwd == "" {
+			cwd, _ = p.Val("cwd").(string)
+		}
+		cm, cef := r.currentModelEffort(agent, cwd, now)
+		if model == "" && cm != "" {
+			model = cm
+			if effort == "" {
+				effort = cef
+			}
+		} else if needEffort && cef != "" {
+			effort = cef
+		}
+	}
+
+	return normalizePaneModelEffort(agent, model, effort)
 }

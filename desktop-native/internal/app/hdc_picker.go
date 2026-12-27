@@ -223,18 +223,30 @@ func (a *App) hdcModelPickers(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, d 
 		return false // the host can't switch it (OpenCode 1, an older Alma)
 	}
 	// The transcript's model and effort (before a reply, what the session
-	// was started with), else what the agent's config starts it on. Apply
-	// optimistic pendingModel/pendingEffort for up to 10s so the chips reflect
-	// a switch immediately before the next transcript poll.
+	// was started with), else the snapshot's live agent_model/agent_effort
+	// (avoiding a frame-0 "Model" flash while switching tabs before
+	// /api/herdr/chat returns), else what the agent's config starts it on.
+	// Apply optimistic pendingModel/pendingEffort for up to 10s so the chips
+	// reflect a switch immediately before the next transcript poll.
 	cur := st.CurrentModel()
 	known := cur != ""
+	snapSeed := false
 	switch {
 	case !known:
-		cur = opts.CurrentModel
+		if snapModel := strings.TrimSpace(ps.sel.Raw.AgentModel); snapModel != "" {
+			cur = snapModel
+			known = true
+			snapSeed = true
+		} else {
+			cur = opts.CurrentModel
+		}
 	case spec.HostSwitches && st.ModelProvider != "":
 		cur = st.ModelProvider + "/" + cur // two providers may have the same model
 	}
 	effort := st.CurrentEffort()
+	if effort == "" && snapSeed {
+		effort = strings.TrimSpace(ps.sel.Raw.AgentEffort)
+	}
 	// OpenCode's session says when it is on no level: its model's default.
 	if effort == "" && !(spec.HostSwitches && known) {
 		effort = opts.StartEffort(cur, "")

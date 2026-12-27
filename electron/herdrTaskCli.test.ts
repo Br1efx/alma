@@ -63,7 +63,8 @@ describe('alma herdr chats lists panes with no agent', () => {
                             label: 'alma',
                             folder: '/tmp/alma',
                             chats: [
-                                { pane_id: 'w2:p1', tab_id: 't1', tab: 'Tab 1', agent: 'claude', status: 'idle', title: 'old', cwd: '/tmp/alma' },
+                                { pane_id: 'w2:p1', tab_id: 't1', tab: 'Tab 1', agent: 'claude', status: 'idle', title: 'old', cwd: '/tmp/alma', model: 'claude-opus-5-5', reasoning_effort: 'high' },
+                                { pane_id: 'w2:p2', tab_id: 't2', tab: 'Tab 2', agent: 'agy', status: 'working', title: 'orch run', cwd: '/tmp/alma', model: 'gemini-pro-orchestrator-neon' },
                                 { pane_id: 'w2:p9', tab_id: 't9', tab: 'Tab 9', agent: null, status: 'unknown', title: '', cwd: '/tmp/alma' },
                             ],
                         },
@@ -78,10 +79,20 @@ describe('alma herdr chats lists panes with no agent', () => {
         await new Promise<void>(resolve => server.close(() => resolve()));
     });
 
-    it('marks the agentless pane instead of hiding it', async () => {
+    it('marks the agentless pane instead of hiding it and shows model and effort', async () => {
         const { stdout } = await run(process.execPath, [path.resolve('bin/alma'), 'herdr', 'chats', 'w2'], { env: { ...process.env, ALMA_API_URL: base } });
-        expect(stdout).toMatch(/w2:p1\s+claude\s+idle/);
+        expect(stdout).toMatch(/w2:p1\s+claude\s+idle\s+Tab 1 \[claude-opus-5-5 · high\] — old/);
+        expect(stdout).toMatch(/w2:p2\s+agy\s+working\s+Tab 2 \[gemini-pro-orchestrator-neon\] — orch run/);
         expect(stdout).toMatch(/w2:p9\s+none\s+no agent/);
+    });
+
+    it('outputs structured workspaces JSON with --json', async () => {
+        const { stdout } = await run(process.execPath, [path.resolve('bin/alma'), 'herdr', 'chats', 'w2', '--json'], { env: { ...process.env, ALMA_API_URL: base } });
+        const parsed = JSON.parse(stdout);
+        expect(parsed.workspaces).toHaveLength(1);
+        expect(parsed.workspaces[0].chats[0]).toMatchObject({ pane_id: 'w2:p1', model: 'claude-opus-5-5', reasoning_effort: 'high' });
+        expect(parsed.workspaces[0].chats[1]).toMatchObject({ pane_id: 'w2:p2', model: 'gemini-pro-orchestrator-neon' });
+        expect(parsed.workspaces[0].chats[1]).not.toHaveProperty('reasoning_effort');
     });
 });
 

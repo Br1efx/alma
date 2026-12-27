@@ -125,8 +125,10 @@ func NewPaneSources(o PaneSourcesOptions) *PaneSources {
 		}
 	}
 	s.Readers = &PaneReaders{
-		Call:           o.Call,
-		Redecorate:     redecorate,
+		Call:              o.Call,
+		CallDirect:        o.CallDirect,
+		Sleep:             o.Sleep,
+		Redecorate:        redecorate,
 		RemoteAddress:  s.RemoteAddress,
 		ClaudeDirs:     o.ClaudeDirs,
 		Home:           o.Home,
@@ -222,6 +224,7 @@ func NewPaneSources(o PaneSourcesOptions) *PaneSources {
 		PermissionMode:    o.PermissionMode,
 		Account:           o.Account,
 		ScheduledSend:     o.ScheduledSend,
+		ModelAndEffort:    s.Readers.ModelAndEffort,
 	}
 	return s
 }
@@ -608,12 +611,19 @@ func (s *PaneSources) Extras(paneID string, raw *jsonx.Object) *jsonx.Object {
 func (s *PaneSources) Snapshot(snapshot any) {
 	s.Held.Check(snapshot)
 	panes := []herdrtranscript.AgyPane{}
+	liveIDs := map[string]bool{}
 	for _, v := range asAnyList(ccGet(snapshot, "panes")) {
 		p := objOf(v)
-		if p == nil || p.Val("agent") != "agy" {
+		if p == nil {
 			continue
 		}
 		id := jsonx.ToString(p.Val("pane_id"))
+		if id != "" {
+			liveIDs[id] = true
+		}
+		if p.Val("agent") != "agy" {
+			continue
+		}
 		if s.RemoteAddress(id) != "" {
 			continue
 		}
@@ -624,5 +634,6 @@ func (s *PaneSources) Snapshot(snapshot any) {
 		session, _ := routeField(p, "agent_session", "value").(string)
 		panes = append(panes, herdrtranscript.AgyPane{ID: id, Cwd: cwd, Session: session})
 	}
+	s.Readers.PruneModelCache(liveIDs)
 	s.Agy.Panes(panes)
 }

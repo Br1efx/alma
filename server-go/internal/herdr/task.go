@@ -40,6 +40,7 @@ type snapTab struct {
 type snapPane struct {
 	id, workspace, tab                       string
 	cwd, agent, status, termTitle, turnTitle string
+	model, effort                            string
 	sleeping                                 bool
 	usageLimit                               *jsonx.Object
 	accountError                             *jsonx.Object
@@ -152,7 +153,7 @@ func parseSnap(v any) (*herdrSnap, bool) {
 	}
 	for _, p := range panes {
 		var x snapPane
-		oks := make([]bool, 8)
+		oks := make([]bool, 10)
 		x.id, oks[0] = reqStr(p, "pane_id")
 		x.workspace, oks[1] = reqStr(p, "workspace_id")
 		x.tab, oks[2] = reqStr(p, "tab_id")
@@ -161,6 +162,8 @@ func parseSnap(v any) (*herdrSnap, bool) {
 		x.status, oks[5] = optStr(p, "agent_status")
 		x.termTitle, oks[6] = optStr(p, "terminal_title_stripped")
 		x.turnTitle, oks[7] = optStr(p, "turn_title")
+		x.model, oks[8] = optStr(p, "agent_model")
+		x.effort, oks[9] = optStr(p, "agent_effort")
 		for _, ok := range oks {
 			if !ok {
 				return nil, false
@@ -191,6 +194,7 @@ type chatSummary struct {
 	pane, tabID, tab string
 	agent            string // "" is null
 	status, title    string
+	model, effort    string
 	cwd              string // "" is null
 	sleeping         bool
 	usageLimit       *jsonx.Object
@@ -219,6 +223,12 @@ func (c chatSummary) json(followed bool) *jsonx.Object {
 	o.Set("status", c.status)
 	o.Set("title", c.title)
 	o.Set("cwd", nullable(c.cwd))
+	if c.model != "" {
+		o.Set("model", c.model)
+	}
+	if c.effort != "" {
+		o.Set("reasoning_effort", c.effort)
+	}
 	if followed {
 		o.Set("followed", true)
 	}
@@ -297,7 +307,7 @@ func listWorkspaces(s *herdrSnap) []workspaceSummary {
 			if p.workspace != ws.id {
 				continue
 			}
-			c := chatSummary{pane: p.id, tabID: p.tab, agent: p.agent, status: p.status, title: p.turnTitle, sleeping: p.sleeping, usageLimit: p.usageLimit, accountError: p.accountError, disconnected: p.disconnected}
+			c := chatSummary{pane: p.id, tabID: p.tab, agent: p.agent, status: p.status, title: p.turnTitle, model: p.model, effort: p.effort, sleeping: p.sleeping, usageLimit: p.usageLimit, accountError: p.accountError, disconnected: p.disconnected}
 			t, ok := tabs[p.tab]
 			switch {
 			case ok && t.label != "":

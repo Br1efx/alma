@@ -84,6 +84,8 @@ type PaneExtras struct {
 	PermissionMode func(paneID string, p *jsonx.Object) string
 	// Account is the further login the pane's agent is on (accounts.go).
 	Account func(paneID string, p *jsonx.Object) (AgentAccount, bool)
+	// ModelAndEffort reports the pane's live model and reasoning effort.
+	ModelAndEffort func(paneID string, p *jsonx.Object, session any) (model, effort string)
 }
 
 func isCoreID(id string) bool { return strings.HasPrefix(id, CorePrefix) }
@@ -324,7 +326,11 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	if x.Account != nil {
 		account, onAccount = x.Account(id, p)
 	}
-	if !onAccount && title == "" && !asks && !runs && !agyIdle && !staleBlocked && heldSession == nil && kind == "" && agy == "" && omp == nil && oc == "" && grok == "" && !hasTitleOverride && overlay == nil && !hasActive && machineID == "" && usageLimit == nil && disconnected == nil && accountError == nil && schedResume == nil && schedSend == nil && permMode == "" {
+	var agentModel, agentEffort string
+	if x.ModelAndEffort != nil {
+		agentModel, agentEffort = x.ModelAndEffort(id, p, session)
+	}
+	if !onAccount && agentModel == "" && agentEffort == "" && title == "" && !asks && !runs && !agyIdle && !staleBlocked && heldSession == nil && kind == "" && agy == "" && omp == nil && oc == "" && grok == "" && !hasTitleOverride && overlay == nil && !hasActive && machineID == "" && usageLimit == nil && disconnected == nil && accountError == nil && schedResume == nil && schedSend == nil && permMode == "" {
 		return nil
 	}
 	// The overlay is this call's own: pane was merged from a copy of it.
@@ -406,6 +412,12 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	}
 	if onAccount {
 		out.Set("account", account.paneJSON())
+	}
+	if agentModel != "" {
+		out.Set("agent_model", agentModel)
+	}
+	if agentEffort != "" {
+		out.Set("agent_effort", agentEffort)
 	}
 	return out
 }

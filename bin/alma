@@ -1771,8 +1771,8 @@ Usage:
 
   alma herdr computers [--workspaces]  The user's other computers whose herdr can take work (add --computer <name> to any herdr command); --workspaces: every computer, this one too, online or not, with its workspaces
   alma herdr where <workspace|folder>  Which computer has the project, and why (what --computer auto on herdr new / lead spawn picks)
-  alma herdr workspaces                herdr workspaces: id, label, folder, how many chats are free
-  alma herdr chats [workspace]         Every chat (pane id, agent, status, what it was doing)
+  alma herdr workspaces [--json]       herdr workspaces: id, label, folder, how many chats are free
+  alma herdr chats [workspace] [--json]   Every chat (pane id, agent, status, model & effort, what it was doing)
   alma herdr new --workspace W|--cwd D [--new-workspace] [--agent claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok|codebuddy] [--model M] [--effort E] [--title T] [--group <name|id>|--no-group] [<task>]   Open a new coding chat and send it the task (no task: just open it); pass --new-workspace to create a new workspace when none matches --cwd; --model starts the agent on that model, --effort (or --reasoning-effort) at that effort
   alma herdr send --pane P <task>      Continue a free chat with the task
   alma herdr group list|set|ungroup|rename|dissolve   Organize coding chats into collapsible sidebar groups
@@ -9693,9 +9693,17 @@ Without --squad: the squad of the project this folder is in.`;
             hp = `/api/herdr/computers/${computer.id}`;
         }
         if (!sub || sub === 'workspaces' || sub === 'chats' || sub === 'ls') {
+            const asJson = takeSwitch('--json');
             const all = sub === 'chats';
             const only = all ? rest.join(' ').trim() : '';
             const { workspaces } = await api('GET', `${hp}/workspaces`);
+            const filtered = only
+                ? workspaces.filter(w => w.workspace_id === only || w.label.toLowerCase() === only.toLowerCase())
+                : workspaces;
+            if (asJson) {
+                console.log(JSON.stringify({ workspaces: filtered }, null, 2));
+                return;
+            }
             let tabGroups = {};
             if (all) {
                 try {
@@ -9709,8 +9717,7 @@ Without --squad: the squad of the project this folder is in.`;
                 }
             }
             if (!workspaces.length) console.log('No herdr workspaces. Open one with: alma herdr new --cwd <folder> --new-workspace "<task>"');
-            for (const w of workspaces) {
-                if (only && w.workspace_id !== only && w.label.toLowerCase() !== only.toLowerCase()) continue;
+            for (const w of filtered) {
                 const agents = w.chats.filter(c => c.agent);
                 const free = agents.filter(c => c.status === 'idle' || c.status === 'done').length;
                 console.log(`${w.workspace_id}  "${w.label}"  ${short(w.folder)}  ${agents.length} chat${agents.length === 1 ? '' : 's'} (${free} free)`);
@@ -9719,6 +9726,8 @@ Without --squad: the squad of the project this folder is in.`;
                     // A pane with no agent is listed too: a just-opened chat whose
                     // agent exited (e.g. answered "No" on its trust screen) must not vanish.
                     const grp = c.tab_id && tabGroups[c.tab_id] ? tabGroups[c.tab_id] : null;
+                    const modelParts = [c.model, c.reasoning_effort].filter(Boolean);
+                    const modelTag = modelParts.length ? ` [${modelParts.join(' · ')}]` : '';
                     const healthTag = c.status === 'disconnected'
                         ? `  [disconnected${c.disconnected?.command ? `: ${c.disconnected.command}` : ''}]`
                         : c.status === 'usage_limited'
@@ -9728,7 +9737,7 @@ Without --squad: the squad of the project this folder is in.`;
                             : c.sleeping
                               ? '  [sleeping]'
                               : '';
-                    console.log(`    ${c.pane_id.padEnd(10)} ${(c.agent || 'none').padEnd(6)} ${(c.agent || c.status === 'disconnected' ? c.status : 'no agent (a shell, or its agent exited)').padEnd(13)} ${c.tab}${c.title ? ` — ${c.title}` : ''}${c.cwd && c.cwd !== w.folder ? `  (${short(c.cwd)})` : ''}${healthTag}${grp?.name ? `  [group: ${grp.name}]` : ''}${c.followed ? '  [followed]' : ''}`);
+                    console.log(`    ${c.pane_id.padEnd(10)} ${(c.agent || 'none').padEnd(6)} ${(c.agent || c.status === 'disconnected' ? c.status : 'no agent (a shell, or its agent exited)').padEnd(13)} ${c.tab}${modelTag}${c.title ? ` — ${c.title}` : ''}${c.cwd && c.cwd !== w.folder ? `  (${short(c.cwd)})` : ''}${healthTag}${grp?.name ? `  [group: ${grp.name}]` : ''}${c.followed ? '  [followed]' : ''}`);
                 }
             }
             return;

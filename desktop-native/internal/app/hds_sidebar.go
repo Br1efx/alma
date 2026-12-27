@@ -1623,6 +1623,9 @@ func (a *App) hdsRowFoldable(c *ui.Context, p *theme.Palette, sel hdsSel, cv her
 	} else if cv.Pane.Sleeping {
 		tip = append([]string{hdsAsleepLabel()}, tip...)
 	}
+	if modelTip := hdsPaneModelTip(cv.Pane.AgentModel, cv.Pane.AgentEffort); modelTip != "" {
+		tip = append(tip, modelTip)
+	}
 	if sc := herdr.ShortCwd(cv.Pane.Cwd); sc != "" {
 		tip = append(tip, sc)
 	}
@@ -2441,4 +2444,20 @@ func (a *App) hdsCtxMenuView(c *ui.Context, p *theme.Palette, sel hdsSel) {
 			s.ctxMenu, s.ctxSubOpen = nil, ""
 		}
 	})
+}
+
+func hdsPaneModelTip(model, effort string) string {
+	m := strings.TrimSpace(model)
+	e := strings.TrimSpace(strings.ToLower(effort))
+	if m != "" {
+		name := herdr.ModelDisplayName(m)
+		if e != "" {
+			name += " · " + hdsEffortName(e)
+		}
+		return i18n.T("herdr.info.model", "Model: {{model}}", "model", name)
+	}
+	if e != "" {
+		return i18n.T("herdr.info.effortSwitched", "Thinking: {{level}}", "level", hdsEffortName(e))
+	}
+	return ""
 }

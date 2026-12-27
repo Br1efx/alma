@@ -163,6 +163,10 @@ type Pane struct {
 	PermissionMode string
 	// Account is the login its agent runs on; empty on the default one.
 	Account AgentAccount
+	// AgentModel and AgentEffort are the agent's live model and reasoning
+	// effort from the snapshot ("" when unknown or from an older server).
+	AgentModel  string
+	AgentEffort string
 }
 
 // PaneUsageLimit mirrors the server's usage_limit pane field.
@@ -385,6 +389,8 @@ func ParseSnapshot(v any) Snapshot {
 			ScheduledSend:  ParseScheduledSend(p["scheduled_send"]),
 			PermissionMode: jstr(p, "permission_mode"),
 			Account:        parseAccount(p["account"]),
+			AgentModel:     jstr(p, "agent_model"),
+			AgentEffort:    jstr(p, "agent_effort"),
 		})
 	}
 	return s

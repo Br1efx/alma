@@ -835,9 +835,47 @@ func (a *App) bdCardDialog(c *ui.Context, p *theme.Palette) {
 	})
 }
 
+// bdChatModelSummary formats a live pane's model and reasoning effort for the
+// board card detail chat row (e.g. "Opus 5.5 · High").
+func bdChatModelSummary(model, effort string) string {
+	var parts []string
+	if m := strings.TrimSpace(model); m != "" {
+		parts = append(parts, herdr.ModelDisplayName(m))
+	}
+	if e := strings.TrimSpace(strings.ToLower(effort)); e != "" {
+		if short, ok := cmpEffortShort[e]; ok {
+			parts = append(parts, short)
+		} else {
+			parts = append(parts, hdsEffortName(e))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) bdChatPane(paneID string) *herdr.Pane {
+	if paneID == "" || a.hds.reg == nil {
+		return nil
+	}
+	host := a.bdSt().host
+	if host == "" {
+		host = herdr.LocalHostID
+	}
+	store := a.hds.reg.Store(host)
+	if store == nil {
+		return nil
+	}
+	return store.State().Snapshot.FindPane(paneID)
+}
+
 // bdChatRow is the card's chat: its status and turn, and Open chat.
 func (a *App) bdChatRow(c *ui.Context, p *theme.Palette, cd *bdCard) {
 	ch := cd.Chat
+	var liveModel, liveEffort string
+	if ch.Status != "gone" {
+		if pn := a.bdChatPane(ch.PaneID); pn != nil {
+			liveModel, liveEffort = pn.AgentModel, pn.AgentEffort
+		}
+	}
 	ui.Row(c.Key("bd-chat")).FillWidth().Gap(9.75).AlignItems(ui.Center).Padding(8, 9.75).Radius(8).Border(1, p.Border).Children(func() {
 		hdsAgentMark(c, p, ch.Agent, true, false)
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1.625).Children(func() {
@@ -849,9 +887,12 @@ func (a *App) bdChatRow(c *ui.Context, p *theme.Palette, cd *bdCard) {
 				ui.Text(c, t).FontSize(textSm).LineHeight(lhSm).TextColor(p.Foreground).TextAlign(ui.Start).MaxLines(1).Ellipsis("…")
 			}
 			if label, status, ok := bdStatus(cd); ok {
+				if detail := bdChatModelSummary(liveModel, liveEffort); detail != "" {
+					label += " · " + detail
+				}
 				ui.Row(c).Gap(5.5).AlignItems(ui.Center).Children(func() {
 					bdStatusMark(c, p, status, "c"+cd.ID)
-					ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).NoWrap()
+					ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…")
 				})
 			}
 		})
