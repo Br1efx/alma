@@ -936,6 +936,11 @@ func (s *CoreSource) startAgent(pane string, p *jsonx.Object) (any, error) {
 	if had, _ := labelOf(t, AccountLabel); had != account.ID {
 		_, _ = s.client.Call("terminal.label", obj("terminal", pane, "labels", obj(AccountLabel, account.ID)), time.Second)
 	}
+	if kind == "codex" {
+		s.SetStartedCodexLaunch(pane, CodexLaunchFromArgs(args))
+	} else {
+		s.SetStartedCodexLaunch(pane, AgentCurrent{})
+	}
 	if SupportsPermissionMode(kind) {
 		startedMode := reqPerm
 		if kind == "claude" && (startedMode == "" || startedMode == PermissionModeAsk) && !HasExplicitPermissionFlag(kind, args) && MachineOf(pane) == "" {

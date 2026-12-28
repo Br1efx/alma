@@ -1176,13 +1176,16 @@ func modelFromArgs(args []string) string {
 
 func hasEffortArg(args []string) bool {
 	for i, a := range args {
+		if a == "--" {
+			break
+		}
 		if a == "--effort" || strings.HasPrefix(a, "--effort=") ||
 			a == "--thinking" || strings.HasPrefix(a, "--thinking=") ||
 			a == "--reasoning-effort" || strings.HasPrefix(a, "--reasoning-effort=") ||
 			strings.HasPrefix(a, "model_reasoning_effort=") {
 			return true
 		}
-		if a == "-c" && i+1 < len(args) && strings.HasPrefix(args[i+1], "model_reasoning_effort=") {
+		if k, _, _, ok := codexConfigOverride(args, i); ok && k == "model_reasoning_effort" {
 			return true
 		}
 	}

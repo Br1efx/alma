@@ -341,6 +341,7 @@ func (c *ChatStream) sendSettings() error {
 	if err != nil {
 		return err
 	}
+	c.s.applyPaneLaunchSettings(c.pane, c.t.Format, current)
 	js := current.JS(c.modelsJS)
 	if now := jsonx.MarshalString(js); now != c.settings {
 		c.settings = now

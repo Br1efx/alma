@@ -219,13 +219,25 @@ func readPiSettings(buf, head []byte) *Settings {
 	return out
 }
 
-// readCodexSettings is readCodexSettings: what Codex's status line shows,
-// from a Codex rollout.
-func readCodexSettings(buf, head []byte) *Settings {
-	out := &Settings{}
-	turnKnown, contextKnown := false, false
+// codexTurnEffort extracts the reasoning effort from a Codex `turn_context`
+// payload: `effort`, else `reasoning_effort`, else
+// `collaboration_mode.settings.reasoning_effort`.
+func codexTurnEffort(p any) *string {
+	if ef := str(get(p, "effort")); ef != nil {
+		return ptr(jsLower(*ef))
+	}
+	if ef := str(get(p, "reasoning_effort")); ef != nil {
+		return ptr(jsLower(*ef))
+	}
+	if ef := str(get(get(get(p, "collaboration_mode"), "settings"), "reasoning_effort")); ef != nil {
+		return ptr(jsLower(*ef))
+	}
+	return nil
+}
+
+func scanCodexSettingsChunk(buf []byte, out *Settings, turnKnown, contextKnown *bool) {
 	end := len(buf)
-	for end > 0 && !(turnKnown && contextKnown) {
+	for end > 0 && !(*turnKnown && *contextKnown) {
 		start := bytes.LastIndexByte(buf[:end], '\n') + 1
 		line := buf[start:end]
 		if start > 0 {
@@ -233,8 +245,8 @@ func readCodexSettings(buf, head []byte) *Settings {
 		} else {
 			end = 0
 		}
-		wanted := (!turnKnown && (has(line, `"turn_context"`) || has(line, `"thread_settings_applied"`))) ||
-			(!contextKnown && (has(line, `"token_count"`) || has(line, `"compacted"`)))
+		wanted := (!*turnKnown && (has(line, `"turn_context"`) || has(line, `"thread_settings_applied"`))) ||
+			(!*contextKnown && (has(line, `"token_count"`) || has(line, `"compacted"`)))
 		if !wanted {
 			continue
 		}
@@ -245,15 +257,12 @@ func readCodexSettings(buf, head []byte) *Settings {
 		}
 		typ := get(e, "type")
 		switch {
-		case typ == "turn_context" && !turnKnown:
+		case typ == "turn_context" && !*turnKnown:
 			out.Model = str(get(p, "model"))
-			out.Effort = nil
-			if ef := str(get(p, "effort")); ef != nil {
-				out.Effort = ptr(jsLower(*ef))
-			}
+			out.Effort = codexTurnEffort(p)
 			out.Cwd = str(get(p, "cwd"))
-			turnKnown = true
-		case typ == "event_msg" && is(p, "type", "thread_settings_applied") && !turnKnown && str(get(get(p, "thread_settings"), "model")) != nil:
+			*turnKnown = true
+		case typ == "event_msg" && is(p, "type", "thread_settings_applied") && !*turnKnown && str(get(get(p, "thread_settings"), "model")) != nil:
 			// `/model` writes this at once; the next turn's context follows.
 			ts := get(p, "thread_settings")
 			out.Model = str(get(ts, "model"))
@@ -262,17 +271,20 @@ func readCodexSettings(buf, head []byte) *Settings {
 				out.Effort = ptr(jsLower(*ef))
 			}
 			out.Cwd = str(get(ts, "cwd"))
-			turnKnown = true
+			*turnKnown = true
 		case typ == "compacted":
-			contextKnown = true
-		case typ == "event_msg" && is(p, "type", "token_count") && !contextKnown:
+			*contextKnown = true
+		case typ == "event_msg" && is(p, "type", "token_count") && !*contextKnown:
 			tokens := tokenCount(get(get(get(p, "info"), "last_token_usage"), "input_tokens"))
 			if tokens > 0 {
 				out.ContextTokens = &tokens
-				contextKnown = true
+				*contextKnown = true
 			}
 		}
 	}
+}
+
+func applyCodexHead(out *Settings, head []byte) {
 	if meta := parseLineBytes(head); is(meta, "type", "session_meta") && jsObject(get(meta, "payload")) {
 		mp := get(meta, "payload")
 		if out.Cwd == nil {
@@ -282,7 +294,60 @@ func readCodexSettings(buf, head []byte) *Settings {
 			out.GitBranch = str(get(get(mp, "git"), "branch"))
 		}
 	}
+}
+
+// readCodexSettings is readCodexSettings: what Codex's status line shows,
+// from a Codex rollout.
+func readCodexSettings(buf, head []byte) *Settings {
+	out := &Settings{}
+	turnKnown, contextKnown := false, false
+	scanCodexSettingsChunk(buf, out, &turnKnown, &contextKnown)
+	applyCodexHead(out, head)
 	return out
+}
+
+// scanCodexTurnSettingsBefore scans backwards from byte offset hi down to 0
+// in bounded settingsTail chunks to recover the newest turn_context or
+// thread_settings_applied when a long turn (e.g. many tool outputs) pushed it
+// before the 2 MiB settings tail. Context tokens are left untouched.
+func scanCodexTurnSettingsBefore(path string, hi int64, out *Settings, scratch *[]byte) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	turnKnown, contextKnown := false, true
+	for hi > 0 && !turnKnown {
+		lo := max(int64(0), hi-settingsTail)
+		var chunk []byte
+		if scratch == nil {
+			chunk, err = readAt(f, lo, hi-lo)
+		} else {
+			chunk, err = readInto(f, sized(scratch, hi-lo), lo)
+		}
+		if err != nil {
+			return err
+		}
+		if lo == 0 {
+			scanCodexSettingsChunk(chunk, out, &turnKnown, &contextKnown)
+			break
+		}
+		// Exclude a trailing '\n' at hi-1 so the first newline we find strictly
+		// precedes hi, guaranteeing progress on every iteration.
+		search := chunk
+		if len(search) > 0 && search[len(search)-1] == '\n' {
+			search = search[:len(search)-1]
+		}
+		if nl := bytes.IndexByte(search, '\n'); nl >= 0 {
+			scanCodexSettingsChunk(chunk[nl+1:], out, &turnKnown, &contextKnown)
+			hi = lo + int64(nl) + 1
+		} else {
+			// The entire chunk falls inside a single line longer than
+			// settingsTail (a large tool result); step past it.
+			hi = lo
+		}
+	}
+	return nil
 }
 
 var (

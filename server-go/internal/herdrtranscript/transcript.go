@@ -526,7 +526,7 @@ func (t *Transcript) AgentSettings() (s *Settings, err error) {
 	// Nothing in the settings points into what was read.
 	scratch := settingsBufs.Get().(*struct{ tail, head []byte })
 	defer settingsBufs.Put(scratch)
-	buf, _, err := t.tailInto(&scratch.tail, settingsTail)
+	buf, tailStart, err := t.tailInto(&scratch.tail, settingsTail)
 	if err != nil {
 		return nil, err
 	}
@@ -544,7 +544,15 @@ func (t *Transcript) AgentSettings() (s *Settings, err error) {
 	} else if f == Pi {
 		s = readPiSettings(buf, head)
 	} else {
-		s = readCodexSettings(buf, head)
+		s = &Settings{}
+		turnKnown, contextKnown := false, false
+		scanCodexSettingsChunk(buf, s, &turnKnown, &contextKnown)
+		if !turnKnown && tailStart > 0 {
+			if err := scanCodexTurnSettingsBefore(t.Path, tailStart, s, &scratch.tail); err != nil {
+				return nil, err
+			}
+		}
+		applyCodexHead(s, head)
 	}
 	// None records the branch as it is now: the folder's checkout says.
 	if s.Cwd != nil {

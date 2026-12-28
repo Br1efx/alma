@@ -269,6 +269,7 @@ type Runtime struct {
 	// agents (permission_argv.go); PaneProcess is how they are read (nil:
 	// they aren't).
 	argvPerms   map[string]*argvPerm
+	argvCodex   map[string]*argvCodexLaunch
 	PaneProcess func(paneID string) (*jsonx.Object, error)
 	// rewinding is the rewinds under way, by pane (this.rewinding).
 	rewinding map[string]*rewindRun
@@ -1132,6 +1133,7 @@ func (r *Runtime) SetPanePermHint(paneID, mode string) {
 	delete(r.claudePermBase, paneID)
 	// The program this was read off is being started again.
 	delete(r.argvPerms, paneID)
+	delete(r.argvCodex, paneID)
 	r.holdMu.Unlock()
 	if r.CoreSource != nil && isCoreID(paneID) {
 		r.CoreSource.SetStartedPermissionMode(fromCoreID(paneID), mode)

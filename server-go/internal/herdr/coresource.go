@@ -110,6 +110,9 @@ type CoreSource struct {
 	// panePerms: live claude/codex permission_mode inferred from terminal argv.
 	panePerms    map[string]string
 	startedPerms map[string]startedPerm
+	// paneCodexLaunch: explicit model/effort overrides observed from live Codex argv.
+	paneCodexLaunch    map[string]AgentCurrent
+	startedCodexLaunch map[string]startedCodexLaunch
 	// accounts: the person's further logins (nil: none); paneAccounts, the
 	// one each terminal's label names.
 	accounts         *AgentAccounts
@@ -137,6 +140,11 @@ type startedPerm struct {
 	at   float64
 }
 
+type startedCodexLaunch struct {
+	launch AgentCurrent
+	at     float64
+}
+
 type coreFeatures struct {
 	at   float64
 	done chan struct{}
@@ -149,13 +157,15 @@ func NewCoreSource(client CoreCaller, opts CoreSourceOptions) *CoreSource {
 		opts.ProcessFolder = processFolder
 	}
 	s := &CoreSource{
-		client:           client,
-		opts:             opts,
-		machines:         map[string]*RemoteMachine{},
-		lastTerminals:    map[string]float64{},
-		panePerms:        map[string]string{},
-		startedPerms:     map[string]startedPerm{},
-		beforeLocalShell: opts.BeforeLocalShell,
+		client:             client,
+		opts:               opts,
+		machines:           map[string]*RemoteMachine{},
+		lastTerminals:      map[string]float64{},
+		panePerms:          map[string]string{},
+		startedPerms:       map[string]startedPerm{},
+		paneCodexLaunch:    map[string]AgentCurrent{},
+		startedCodexLaunch: map[string]startedCodexLaunch{},
+		beforeLocalShell:   opts.BeforeLocalShell,
 	}
 	s.typing.typedAt, s.typing.started, s.typing.shellScreens = map[string]float64{}, map[string]string{}, map[string]shellScreen{}
 	s.typing.startedAt, s.typing.piKeepers = map[string]float64{}, map[string]float64{}
@@ -685,6 +695,44 @@ func (s *CoreSource) SetStartedPermissionMode(address, mode string) {
 	s.mu.Unlock()
 }
 
+// SetStartedCodexLaunch records explicit model/effort launch overrides for a
+// freshly started Codex agent (or clears them when empty or replaced by
+// another agent).
+func (s *CoreSource) SetStartedCodexLaunch(address string, launch AgentCurrent) {
+	if address == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.paneCodexLaunch, address)
+	if launch.Model == "" && launch.Effort == "" {
+		delete(s.startedCodexLaunch, address)
+	} else {
+		if s.startedCodexLaunch == nil {
+			s.startedCodexLaunch = map[string]startedCodexLaunch{}
+		}
+		s.startedCodexLaunch[address] = startedCodexLaunch{launch: launch, at: s.now()}
+	}
+	s.mu.Unlock()
+}
+
+// CodexLaunch returns the explicit model/effort overrides that a live Codex
+// core pane was started with, or zero when none were passed.
+func (s *CoreSource) CodexLaunch(paneID string) AgentCurrent {
+	addr := fromCoreID(paneID)
+	if addr == "" {
+		return AgentCurrent{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.paneCodexLaunch[addr]; ok {
+		return l
+	}
+	if sl, ok := s.startedCodexLaunch[addr]; ok {
+		return sl.launch
+	}
+	return AgentCurrent{}
+}
+
 // ClaudeSettingsPerm returns the cached observed permission mode configured by
 // Claude Code's settings.json layers for cwd ("" if unset).
 // account is the further login the chat is on, {} for the default one.
@@ -779,6 +827,8 @@ func (s *CoreSource) PaneAccount(paneID string) AgentAccount {
 
 func (s *CoreSource) notePermissionModes(terminals []*jsonx.Object) {
 	perms := map[string]string{}
+	codexLaunches := map[string]AgentCurrent{}
+	liveCodex := map[string]bool{}
 	now := s.now()
 	for _, t := range terminals {
 		if !isLiveTerminal(t) {
@@ -789,6 +839,9 @@ func (s *CoreSource) notePermissionModes(terminals []*jsonx.Object) {
 			continue
 		}
 		addr := addressOf(t)
+		if agent == "codex" {
+			liveCodex[addr] = true
+		}
 		if labelPerm, ok := labelOf(t, PiPermissionLabel); ok {
 			if m := ParsePermissionMode(labelPerm); m != "" {
 				perms[addr] = m
@@ -801,8 +854,10 @@ func (s *CoreSource) notePermissionModes(terminals []*jsonx.Object) {
 			// one it replaced (alma-releases#1114).
 			s.mu.Lock()
 			sp, started := s.startedPerms[addr]
+			sl, startedLaunch := s.startedCodexLaunch[addr]
 			s.mu.Unlock()
-			if started && now-sp.at < 30_000 && s.listedAt() <= sp.at {
+			if (started && now-sp.at < 30_000 && s.listedAt() <= sp.at) ||
+				(startedLaunch && now-sl.at < 30_000 && s.listedAt() <= sl.at) {
 				s.Claude.RefreshProcesses(true)
 				continue
 			}
@@ -816,6 +871,9 @@ func (s *CoreSource) notePermissionModes(terminals []*jsonx.Object) {
 		}
 		if len(argv) == 0 {
 			argv = ownArgv(agent, t, strsOf(t.Val("argv")))
+		}
+		if agent == "codex" && len(argv) > 0 {
+			codexLaunches[addr] = CodexLaunchFromArgv(argv)
 		}
 		if agent == "pi" {
 			if MachineOf(addr) == "" {
@@ -858,6 +916,13 @@ func (s *CoreSource) notePermissionModes(terminals []*jsonx.Object) {
 	for addr, sp := range s.startedPerms {
 		if _, observed := perms[addr]; observed || now-sp.at >= 30_000 {
 			delete(s.startedPerms, addr)
+		}
+	}
+	s.paneCodexLaunch = codexLaunches
+	for addr, sl := range s.startedCodexLaunch {
+		_, observed := codexLaunches[addr]
+		if observed || (!liveCodex[addr] && now-sl.at >= 30_000) {
+			delete(s.startedCodexLaunch, addr)
 		}
 	}
 	s.mu.Unlock()

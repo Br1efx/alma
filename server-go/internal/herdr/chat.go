@@ -188,6 +188,7 @@ func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 	if err != nil {
 		return readFailed(w, r, err)
 	}
+	s.applyPaneLaunchSettings(q["pane"], t.Format, settings)
 	var models any
 	if t.Format == herdrtranscript.Claude {
 		m, err := s.chat.models.Get(t.Path, sessionID, settings.Cwd)
