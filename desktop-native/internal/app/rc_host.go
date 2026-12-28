@@ -376,6 +376,9 @@ func (a *App) rcForget(id string) {
 func (a *App) rcSync() {
 	if a.rc.parent != nil {
 		p := a.rc.parent
+		if p.win != nil {
+			a.win = p.win
+		}
 		a.themeSetting = p.themeSetting
 		a.settingsTree = p.settingsTree
 		a.launchTree, a.launchTC, a.launchUI = p.launchTree, p.launchTC, p.launchUI
@@ -482,6 +485,9 @@ func (a *App) rcConnect(base string) {
 	a.socket = sock
 	go sock.Run(a.ctx)
 	rcSyncSocketsStart(a, client)
+	if !a.rc.dock && !webBuild {
+		a.brPlStart(client) // /ws/plugins plugin UI host for this computer (br_pl_channel.go)
+	}
 }
 
 // rcSyncSocketsStart opens the host's /ws/providers and /ws/settings for a

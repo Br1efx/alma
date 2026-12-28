@@ -37,11 +37,7 @@ var (
 	qwPlTips  = map[string]*cvTip{}
 )
 
-// qwPlSetStatusBar is usePluginStatusBar's setItems(event.items): the
-// manager's visible items, already ordered (it sorts left-before-right,
-// priority descending); this keeps that order for a feed that does not.
-// Call on the UI thread, through a.update so the window redraws.
-func qwPlSetStatusBar(items []qwPlStatusItem) {
+func qwPlSortStatusBar(items []qwPlStatusItem) []qwPlStatusItem {
 	var out []qwPlStatusItem
 	for _, it := range items {
 		if it.Visible {
@@ -55,7 +51,35 @@ func qwPlSetStatusBar(items []qwPlStatusItem) {
 		}
 		return out[i].Priority > out[j].Priority
 	})
-	qwPlItems = out
+	return out
+}
+
+// qwPlSetStatusBar is usePluginStatusBar's setItems(event.items): the
+// manager's visible items, already ordered (it sorts left-before-right,
+// priority descending); this keeps that order for a feed that does not.
+// Call on the UI thread, through a.update so the window redraws.
+func qwPlSetStatusBar(items []qwPlStatusItem) {
+	qwPlItems = qwPlSortStatusBar(items)
+}
+
+// qwPlSetStatusBar stores items on a's backend: remote chats keep their own
+// host's items so switching computers never mixes local and remote plugins.
+func (a *App) qwPlSetStatusBar(items []qwPlStatusItem) {
+	if a.rcRemote() {
+		a.nwRoot().plp.statusItems = qwPlSortStatusBar(items)
+		return
+	}
+	qwPlSetStatusBar(items)
+}
+
+func (a *App) qwPlStatusItems() []qwPlStatusItem {
+	if a.rc.dock {
+		return nil
+	}
+	if a.rcRemote() {
+		return a.nwRoot().plp.statusItems
+	}
+	return qwPlItems
 }
 
 // qwPlExecuteCommand is window.pluginStatusBar.executeCommand.
@@ -74,7 +98,8 @@ func (a *App) qwPlExecuteCommand(pluginID, command string) {
 // conversation when that thread is not on screen or it names none. A
 // toolbar button is about no thread, so every pane has it.
 func (a *App) qwPlStatusBar(c *ui.Context, p *theme.Palette) {
-	if len(qwPlItems) == 0 {
+	items := a.qwPlStatusItems()
+	if len(items) == 0 {
 		return
 	}
 	routed := a.current
@@ -86,7 +111,7 @@ func (a *App) qwPlStatusBar(c *ui.Context, p *theme.Palette) {
 		panes = cvSplitLeaves(cvSplitNode{br: t}, nil)
 	}
 	var shown []qwPlStatusItem
-	for _, it := range qwPlItems {
+	for _, it := range items {
 		if it.Button || qwPlItemHere(it.ThreadID, a.current, routed, panes) {
 			shown = append(shown, it)
 		}

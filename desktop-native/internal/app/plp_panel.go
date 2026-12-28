@@ -36,9 +36,10 @@ const (
 type plpState struct {
 	off bool // this App hosts no panels (a prompt app's window)
 
-	// the first window's
-	panels []api.BrPlPanel
-	wait   map[string][]json.RawMessage // messages for panels no window has a page of yet
+	// the first window's (or a remote host App's own)
+	panels      []api.BrPlPanel
+	statusItems []qwPlStatusItem             // remote backend's status bar & toolbar items (qw_pl_statusbar.go)
+	wait        map[string][]json.RawMessage // messages for panels no window has a page of yet
 
 	// each window's
 	tabs    []string           // the panels with a tab, in the order they were shown
@@ -186,12 +187,20 @@ func (a *App) plpClose() {
 }
 
 // plpTarget is the window a panel opens in: the one in front, else the
-// first.
+// first (or, when the first has no conversation open, another window that
+// does).
 func (a *App) plpTarget() *App {
 	ws := a.plpWindows()
 	for _, w := range ws[1:] {
 		if w.win != nil && w.win.IsFocused() {
 			return w
+		}
+	}
+	if ws[0].artOwner() == "" {
+		for _, w := range ws[1:] {
+			if w.artOwner() != "" {
+				return w
+			}
 		}
 	}
 	return ws[0]
@@ -207,6 +216,11 @@ func (a *App) plpShow(id string, toggle bool) {
 	s := t.artS()
 	tab := plpTabPrefix + id
 	dock := t.artOwner() != ""
+	if dock && !s.hd && t.current != "" && s.lastCurrent != t.current {
+		// Settle a pending thread switch first so the next artDock frame's
+		// artThreadSwitch does not close the dock we are about to open.
+		t.artThreadSwitch()
+	}
 	if toggle && dock && s.open && s.tab == tab {
 		t.plpCloseTab(id)
 		return
@@ -364,7 +378,11 @@ func (a *App) plpDockTab(c *ui.Context, p *theme.Palette, s *artState) {
 // drawn. It takes what the plugin has said to the panel until now.
 func (a *App) plpWebFor(pn *api.BrPlPanel) *plpWeb {
 	if pw := a.plp.webs[pn.ID]; pw != nil {
-		return pw
+		if pw.w.view == nil || !pw.w.view.IsDestroyed() {
+			return pw
+		}
+		pw.w.destroy()
+		delete(a.plp.webs, pn.ID)
 	}
 	pw := &plpWeb{a: a, id: pn.ID}
 	pw.w = &apWeb{a: a, q: make(chan func(*mygo.WebView), 64), done: make(chan struct{}), applied: map[string]string{}}

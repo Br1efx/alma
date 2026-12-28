@@ -205,6 +205,7 @@ func (a *App) ux34Dock(id string) *App {
 	}
 	d := r.rcMake(id)
 	d.rc.dock, d.rc.pendingAt = true, time.Now()
+	d.plp.off = true
 	d.threadsReady = true // it lists none
 	if r.rc.docks == nil {
 		r.rc.docks = map[string]*App{}

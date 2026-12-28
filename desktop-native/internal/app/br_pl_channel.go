@@ -91,11 +91,30 @@ func (a *App) brPlStart(client *api.Client) {
 	go a.brPlRun(ctx, ch)
 }
 
+// brPlStop stops a's plugin UI channel and drops its state when a closes.
+func (a *App) brPlStop() {
+	brPlMu.Lock()
+	ch := brPlChannels[a]
+	delete(brPlChannels, a)
+	brPlMu.Unlock()
+	if ch == nil {
+		return
+	}
+	ch.cancel()
+	brPlDismissAll(ch)
+	a.qwPlSetStatusBar(nil)
+	for id := range f2PlProgress[ch] {
+		f2PlProgressEnd(ch, id)
+	}
+}
+
 // brPlClient is the client of the live channel (for status bar clicks).
+// Extra windows share the first window's channel (nwRoot).
 func (a *App) brPlClient() *api.Client {
+	r := a.nwRoot()
 	brPlMu.Lock()
 	defer brPlMu.Unlock()
-	if ch := brPlChannels[a]; ch != nil {
+	if ch := brPlChannels[r]; ch != nil {
 		return ch.client
 	}
 	return nil
@@ -183,8 +202,8 @@ func (a *App) brPlHandle(ctx context.Context, ch *brPlChannel, ev api.Event) {
 				Icon: it.Icon, Button: it.Kind == "button",
 			})
 		}
-		qwPlSetStatusBar(p1PlBarFilter(items)) // p1: fixture plugins off non-plugin shots (p1_plbar.go)
-		a.plpRedraw()                          // the composers of the other windows
+		a.qwPlSetStatusBar(p1PlBarFilter(items)) // p1: fixture plugins off non-plugin shots (p1_plbar.go)
+		a.plpRedraw()                            // the composers of the other windows
 	case "plugin_notification_show":
 		var d brPlNotificationShow
 		if json.Unmarshal(ev.Data, &d) != nil || d.Message == "" {

@@ -31,7 +31,7 @@ const f2PlCommandsTTL = 5 * time.Second
 // f2PlReset runs (through a.update) when Connect starts a new channel: the
 // old backend's status bar items go with it.
 func (a *App) f2PlReset() {
-	qwPlSetStatusBar(nil)
+	a.qwPlSetStatusBar(nil)
 	a.plpReset() // plp_panel.go
 }
 
@@ -45,7 +45,7 @@ func (a *App) f2PlClosed(ch *brPlChannel) {
 	live := brPlChannels[a] == ch
 	brPlMu.Unlock()
 	if live {
-		qwPlSetStatusBar(nil)
+		a.qwPlSetStatusBar(nil)
 	}
 	for id := range f2PlProgress[ch] {
 		f2PlProgressEnd(ch, id)
