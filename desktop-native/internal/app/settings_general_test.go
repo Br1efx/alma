@@ -172,7 +172,7 @@ func TestSettingsGeneralToolThinkingInModelsCard(t *testing.T) {
 	sh := newSettingsHarnessWith(t, "general", 2400, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/api/providers":
-			w.Write([]byte(`[{"id":"p1","name":"OpenAI","type":"openai","enabled":true,"apiKey":"sk-test"}]`))
+			w.Write([]byte(`[{"id":"p1","name":"OpenAI","type":"openai","enabled":true,"apiKey":"sk-test","models":["gpt-5-mini"]}]`))
 			return true
 		case "/api/providers/p1/models":
 			w.Write([]byte(`{"models":[{"id":"gpt-5-mini","name":"GPT-5 Mini"}]}`))

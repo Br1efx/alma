@@ -10,22 +10,28 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
-// ToolModelSelector / VisionModelSelector list every available model of
-// each ready provider (isProviderReady; ACP providers never), from
-// GET /api/providers/:id/models, falling back to the provider's stored
-// availableModels, not GET /api/models' enabled ones. While that loads the
-// trigger is disabled and says Loading...; with no ready provider the
-// General page shows the "No providers configured" guide.
+// ToolModelSelector / VisionModelSelector list each ready provider's enabled
+// models (p.Models, matching GET /api/models; ACP agents never), enriched with
+// capabilities from GET /api/providers/:id/models (falling back to the
+// provider's stored availableModels). While that loads the trigger is disabled
+// and says Loading...; with no ready provider the General page shows the
+// "No providers configured" guide.
 
 type a2Pick struct {
 	asked, loaded bool
-	ready         bool // providers.some(isProviderReady)
+	ready         bool // providers.some(isProviderReady) or an enabled ACP agent
 	acpOnly       bool // every ready provider is an ACP agent, which never runs a tool model
 	models        []api.Model
 	noVision      map[string]bool // capabilities.vision === false
 }
 
 func (a *App) a2PickSt() *a2Pick { return pageState[a2Pick](&a.sw, "a2pick") }
+
+// a2SupportsToolModel reports whether a provider type can run background
+// tool/vision model calls. ACP agents only run chat turns.
+func a2SupportsToolModel(providerType string) bool {
+	return providerType != "acp"
+}
 
 // a2ProviderReady is isProviderReady.
 func a2ProviderReady(p api.ProvConfig) bool {
@@ -54,18 +60,28 @@ func (a *App) a2PickLoad() {
 			return
 		}
 		ready := false
+		hasACP := false
 		var use []api.ProvConfig
 		for _, p := range ps {
+			if p.Enabled && p.Type == "acp" {
+				hasACP = true
+			}
 			if a2ProviderReady(p) {
 				ready = true
-				if p.Type != "acp" {
+				if a2SupportsToolModel(p.Type) {
 					use = append(use, p)
 				}
 			}
 		}
+		if !ready && hasACP {
+			ready = true
+		}
 		lists := make([][]api.A2PickModel, len(use))
 		var wg sync.WaitGroup
 		for i, p := range use {
+			if len(p.Models) == 0 {
+				continue
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -80,12 +96,26 @@ func (a *App) a2PickLoad() {
 		var models []api.Model
 		noVision := map[string]bool{}
 		for i, p := range use {
+			enabled := make(map[string]bool, len(p.Models))
+			for _, id := range p.Models {
+				if id != "" {
+					enabled[id] = true
+				}
+			}
+			if len(enabled) == 0 {
+				continue
+			}
+			icon := provIconFor(p.ID, p.Icon, p.BaseURL) // w7: ProviderLogo in the pickers
+			seen := make(map[string]bool, len(lists[i]))
 			for _, m := range lists[i] {
-				if m.ID == "" || (m.Capabilities.ImageOutput != nil && *m.Capabilities.ImageOutput) {
+				if m.ID == "" {
 					continue
 				}
-				mm := api.Model{ProviderID: p.ID, ProviderName: p.Name, ProviderType: p.Type, ID: m.ID, Name: m.Name}
-				mm.ProviderIcon = provIconFor(p.ID, p.Icon, p.BaseURL) // w7: ProviderLogo in the pickers
+				seen[m.ID] = true
+				if !enabled[m.ID] || (m.Capabilities.ImageOutput != nil && *m.Capabilities.ImageOutput) {
+					continue
+				}
+				mm := api.Model{ProviderID: p.ID, ProviderName: p.Name, ProviderType: p.Type, ProviderIcon: icon, ID: m.ID, Name: m.Name}
 				if v := m.Capabilities.Vision; v != nil {
 					mm.Capabilities.Vision = *v
 					if !*v {
@@ -93,6 +123,13 @@ func (a *App) a2PickLoad() {
 					}
 				}
 				models = append(models, mm)
+			}
+			for _, id := range p.Models {
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				models = append(models, api.Model{ProviderID: p.ID, ProviderName: p.Name, ProviderType: p.Type, ProviderIcon: icon, ID: id, Name: id})
 			}
 		}
 		a.update(func() {
@@ -136,6 +173,9 @@ func (a *App) a2PickModels(vision bool) []api.Model {
 	var out []api.Model
 	have := map[string]bool{}
 	for _, m := range st.models {
+		if !a2SupportsToolModel(m.ProviderType) {
+			continue
+		}
 		have[m.Key()] = true
 		if !vision || !st.noVision[m.Key()] {
 			out = append(out, m)
@@ -147,7 +187,7 @@ func (a *App) a2PickModels(vision bool) []api.Model {
 	// its chats ran fine (Discord: Moon). ACP agents never run a tool model.
 	if st.loaded {
 		for _, m := range a.models {
-			if m.ProviderType == "acp" || have[m.Key()] || (vision && !m.Capabilities.Vision) {
+			if !a2SupportsToolModel(m.ProviderType) || have[m.Key()] || (vision && !m.Capabilities.Vision) {
 				continue
 			}
 			have[m.Key()] = true
