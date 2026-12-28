@@ -103,13 +103,36 @@ func (a *App) ux58Copy(c *ui.Context, p *theme.Palette, key, text string) {
 	}
 }
 
+// ux58FormatTime formats a Herdr message's timestamp: clock-only for today
+// ("06:21 PM" / "18:21"), and short date + clock when sent on another day
+// ("Dec 27, 06:21 PM" / "12月27日 18:21", with year when in another year).
+func ux58FormatTime(t, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	local := t.In(now.Location())
+	if cvTeamSameDay(local, now) {
+		return czTimeHM(local)
+	}
+	return czDayHM(local, local.Year() != now.Year())
+}
+
 // ux58Time is a message's time, the full date on hover.
+// Uses a full-row hit target (matching messages_edit.go) and an explicit key
+// so hovering anywhere along the timestamp's row height reliably shows the
+// full-date tooltip, including on the last message of a conversation.
 func ux58Time(c *ui.Context, p *theme.Palette, t time.Time) {
 	if t.IsZero() {
 		return
 	}
 	at := t.UTC().Format(time.RFC3339Nano)
-	ui.MarkBlock(ui.Text(c, clockTime(at)).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).Tooltip(fxSentAtFull(at)), true)
+	label := ux58FormatTime(t, time.Now())
+	if label == "" {
+		return
+	}
+	ui.Row(c.Key("ux58-time")).Height(iconBtn).Padding(0, 3.25).AlignItems(ui.Center).Tooltip(fxSentAtFull(at)).Children(func() {
+		ui.MarkBlock(ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).FontFeatures("tnum").TextColor(p.MutedForeground).NoWrap().Unselectable(), true)
+	})
 }
 
 // ux58ReplyActions builds the shared assistant-reply hover action cluster
@@ -128,9 +151,7 @@ func (a *App) ux58ReplyActions(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, i
 			a.hdcReadAloud(c, p, btn, ttsKey, text)
 			a.ltButton(c, p, btn)
 			if !at.IsZero() {
-				ui.Row(c).MarginStart(3.25).AlignItems(ui.Center).Children(func() {
-					ux58Time(c, p, at)
-				})
+				ux58Time(c, p, at)
 			}
 		})
 		return
@@ -177,9 +198,7 @@ func (a *App) ux58ReplyActions(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, i
 			branchMode: "after",
 		})
 		if !at.IsZero() {
-			ui.Row(c).MarginStart(3.25).AlignItems(ui.Center).Children(func() {
-				ux58Time(c, p, at)
-			})
+			ux58Time(c, p, at)
 		}
 	})
 }
