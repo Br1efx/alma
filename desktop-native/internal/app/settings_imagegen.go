@@ -19,6 +19,7 @@ func init() { settingsPages["imageGen"] = (*App).settingsImageGen }
 type igState struct {
 	asked   bool
 	loading bool
+	seq     int
 	data    *api.ImageModels
 	err     error
 	provs   []api.ProvConfig
@@ -38,18 +39,38 @@ const (
 	igCustom = "__custom__"
 )
 
-// igLoad is the useSWR(['image-models']) fetch, once per window.
+// igLoad fetches the image generation models and providers once per
+// invalidation (window open, add, or provider/model change).
 func (a *App) igLoad(st *igState) {
 	if st.asked || a.client == nil {
 		return
 	}
 	st.asked, st.loading = true, true
+	st.seq++
+	seq := st.seq
 	client := a.client
 	go func() {
 		d, err := client.ImageGenModels(a.ctx)
 		provs, _ := client.ProvList(a.ctx)
-		a.update(func() { st.loading, st.data, st.err, st.provs = false, d, err, provs })
+		a.update(func() {
+			if st.seq != seq {
+				return
+			}
+			st.loading, st.data, st.err, st.provs = false, d, err, provs
+		})
 	}()
+}
+
+// igInvalidate drops the cached image model and provider lists so the next
+// render (or igLoad) refetches them and ignores any older in-flight fetch.
+func (a *App) igInvalidate() {
+	st, _ := a.sw.pages["imageGen"].(*igState)
+	if st == nil {
+		return
+	}
+	st.asked = false
+	st.loading = false
+	st.seq++
 }
 
 // igAddOptions are the enabled chat models that could draw but are not in
@@ -133,9 +154,9 @@ func (a *App) igAdd(st *igState, v string) {
 				return
 			}
 			a.sw.set("imageGen.model", v)
+			a.provModelsChanged()
 			st.asked = false
 			a.igLoad(st)
-			a.provModelsChanged()
 		})
 	}()
 }
@@ -177,9 +198,9 @@ func (a *App) igAddCustom(st *igState) {
 			}
 			a.sw.set("imageGen.model", pr.ID+":"+mid)
 			st.custom, st.cURL, st.cKey, st.cModel = false, "", "", ""
+			a.provModelsChanged()
 			st.asked = false
 			a.igLoad(st)
-			a.provModelsChanged()
 		})
 	}()
 }
