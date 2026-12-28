@@ -621,11 +621,13 @@ func (s *Service) CreateBoard(in *jsonx.Object) (*jsonx.Object, error) {
 		return nil, &Error{400, "project_unwritable", failed}
 	}
 	s.changed("")
-	if b.Issues != nil {
-		s.issueSync(b.ID)
-	}
-	if b.ProjectSync != nil {
-		s.projectRun(b.ID)
+	if !b.Archived {
+		if b.Issues != nil {
+			s.issueSync(b.ID)
+		}
+		if b.ProjectSync != nil {
+			s.projectRun(b.ID)
+		}
 	}
 	return s.boardView(b, s.panes()), nil
 }
@@ -691,16 +693,18 @@ func (s *Service) UpdateBoard(idOrName string, in *jsonx.Object) (*jsonx.Object,
 		s.save()
 		return nil, &Error{400, "project_unwritable", why}
 	}
-	if dir != before.ProjectDir {
+	if dir != before.ProjectDir || b.Archived != before.Archived {
 		s.changed("")
 	}
 	s.changed(b.ID)
 	s.autoRun(b.ID)
-	if in.Has("issues") && b.Issues != nil {
-		s.issueSync(b.ID)
-	}
-	if in.Has("projectSync") && b.ProjectSync != nil {
-		s.projectRun(b.ID)
+	if !b.Archived {
+		if in.Has("issues") && b.Issues != nil {
+			s.issueSync(b.ID)
+		}
+		if in.Has("projectSync") && b.ProjectSync != nil {
+			s.projectRun(b.ID)
+		}
 	}
 	return s.boardView(b, s.panes()), nil
 }
@@ -758,6 +762,13 @@ func (s *Service) applyBoard(b *Board, in *jsonx.Object) error {
 			return bad("worktrees is true or false")
 		}
 		b.Worktrees = &w
+	}
+	if in.Has("archived") {
+		f, ok := in.Val("archived").(bool)
+		if !ok {
+			return bad("archived is true or false")
+		}
+		b.Archived = f
 	}
 	if v := in.Val("pause"); v != nil {
 		p, ok := v.(string)
@@ -1446,7 +1457,7 @@ func (s *Service) autoRun(boardID string) {
 			b = x
 		}
 	}
-	if b == nil || b.Parallel <= 0 || s.absent[boardID] || s.autoRunning[boardID] {
+	if b == nil || b.Archived || b.Parallel <= 0 || s.absent[boardID] || s.autoRunning[boardID] {
 		return
 	}
 	if h := s.host(); h == nil || !h.Online() {
@@ -1474,7 +1485,7 @@ func (s *Service) autoRun(boardID string) {
 // that fail at once are passed over.
 func (s *Service) autoNext(b *Board) (*Card, Host) {
 	for {
-		if !s.hasBoard(b) || b.Parallel <= 0 || s.absent[b.ID] {
+		if !s.hasBoard(b) || b.Archived || b.Parallel <= 0 || s.absent[b.ID] {
 			return nil, nil
 		}
 		// Peak hours: nothing new starts; the tick tries again once they are over.
@@ -1673,7 +1684,7 @@ func (s *Service) sweep() {
 		s.changed(b)
 	}
 	for _, b := range append([]*Board(nil), s.boards...) {
-		if b.Parallel > 0 {
+		if !b.Archived && b.Parallel > 0 {
 			s.autoRun(b.ID)
 		}
 	}

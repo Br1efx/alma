@@ -54,7 +54,7 @@ POST   /api/boards                      { name, workspace?, workspaceFolder?, cw
 GET    /api/boards/:boardId             → { board: Board, cards: Card[] }   (cards in column, then order; :boardId = id or name)
 GET    /api/boards/cards/:cardId        → { card, board }               (card with its history)
 GET    /api/boards/by-pane/:paneId      → { card, board }               (the card herdr pane :paneId works on; both null when none)
-PATCH  /api/boards/:boardId             { name?, workspace?, workspaceFolder?, cwd?, agent?, parallel?, follow?, project?, issues?, projectSync? } → { board }
+PATCH  /api/boards/:boardId             { name?, workspace?, workspaceFolder?, cwd?, agent?, parallel?, follow?, archived?, project?, issues?, projectSync? } → { board }
 DELETE /api/boards/:boardId             → { ok: true }                 (its cards too; chats are left alone)
 
 POST   /api/boards/:boardId/cards       { title, body?, column?, workspace?, workspaceFolder?, cwd?, agent?, attach?: [id] } → { card, error? }
@@ -106,6 +106,9 @@ the column changes, unchanged otherwise. A PATCH that moves a card into
 - `agent`: `claude` | `codex` | `pi`, absent = the user's coding agent setting.
 - `follow`: the personal agent follows every chat the board starts (it is told
   each time one stops, answers it or moves the card on).
+- `archived`: `true` when the board is archived (absent when active). Archived
+  boards stay readable and can be restored, but stop auto-running To do cards
+  and background issue/project sync.
 - `projectDir`: the project folder whose `.alma/boards.json` keeps the board
   too (below); absent = only Alma's own file. Requests set it with
   `project: true` (into the project of the board's place) or `false` (out).
@@ -195,7 +198,7 @@ A board can be kept in its project, to share it through git: `project: true`
   It must be a folder on this computer and not the home folder or `/`; else
   the request is a 400. A board with neither has no switch.
 - **The file holds what a team shares**: per board `id`, `name`, `agent`,
-  `model`, `pause`, `archiveDone`, `createdAt`, `updatedAt` and `cards`; per
+  `model`, `pause`, `archiveDone`, `archived`, `createdAt`, `updatedAt` and `cards`; per
   card `id`, `title`, `body`, `column`, `order`, `agent`, `model`,
   `createdAt`, `updatedAt`, `startedAt`, `finishedAt`. Keys are sorted,
   boards and cards are sorted by id (byte order), indents are two spaces and
@@ -399,7 +402,7 @@ Phones already talk to one computer at a time: they show that computer's.
 ## CLI (`alma board`)
 
 ```
-alma board                                   boards, with counts
+alma board [list] [--all | --archived]       active boards, with counts (--all: include archived; --archived: only archived)
 alma board new "<name>" [--workspace W | --cwd DIR] [--agent A] [--parallel N (default 5)] [--follow] [--project] [--issues] [--issue-label L]
 alma board show <board>                      its cards by column (board = id or name)
 alma board card [<card>]                     one card in full: board, column, chat, history, other open cards
@@ -410,6 +413,8 @@ alma board run <card> [--pane P]             start it now
 alma board send <card> "<follow-up>"         send its chat more work; back to doing
 alma board edit <card> [--title T] [--body B] [--workspace W] [--cwd DIR] [--agent A] [--attach FILE]… [--detach ID]…
 alma board rm <card>
+alma board archive <board>                   archive a board (stops auto-run and background sync)
+alma board unarchive <board>                 restore an archived board
 alma board delete <board>
 alma board set <board> [--parallel N] [--follow on|off] [--project on|off] [--workspace W] [--cwd DIR] [--agent A] [--name N]
                          [--issues on|off] [--issue-label L|off] [--close-issues on|off]

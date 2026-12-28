@@ -20,6 +20,7 @@ afterEach(async () => {
 });
 
 const board = { id: 'b_0s7wqr', name: 'Alma', counts: { todo: 1, doing: 0, review: 0, done: 0, needsYou: 0 }, workspace: 'alma', parallel: 0 };
+const archivedBoard = { id: 'b_arch01', name: 'Old Sprint', archived: true, counts: { todo: 0, doing: 0, review: 0, done: 3, needsYou: 0 }, workspace: 'alma', parallel: 0 };
 const card = { id: 'c_fa1gcb', boardId: board.id, title: 'Fix it', column: 'todo', history: [] };
 
 const synced = { ...board, issues: { provider: 'github', host: 'github.com', repo: 'acme/app', label: 'alma' } };
@@ -44,8 +45,16 @@ async function fakeAlma(): Promise<{ url: string; paths: string[]; bodies: Recor
         if (p === `/api/boards/cards/${card.id}/item`) return res.end(JSON.stringify({ card: { ...card, item: { id: 'PVTI_1', status: 'Todo' } } }));
         if (p === `/api/boards/${board.id}/issues/sync`) return res.end(JSON.stringify({ board: synced }));
         if (p === `/api/boards/cards/${card.id}/issue`) return res.end(JSON.stringify({ card: linked }));
-        if (req.method === 'PATCH' && p === `/api/boards/${board.id}`) return res.end(JSON.stringify({ board: synced }));
-        if (p === '/api/boards') return res.end(JSON.stringify({ boards: [board] }));
+        if (req.method === 'PATCH' && p === `/api/boards/${board.id}`) {
+            const last = bodies[bodies.length - 1];
+            if (typeof last?.archived === 'boolean') return res.end(JSON.stringify({ board: { ...board, ...(last.archived ? { archived: true } : {}) } }));
+            return res.end(JSON.stringify({ board: synced }));
+        }
+        if (req.method === 'PATCH' && p === `/api/boards/${archivedBoard.id}`) {
+            const last = bodies[bodies.length - 1];
+            return res.end(JSON.stringify({ board: { ...archivedBoard, archived: Boolean(last?.archived) } }));
+        }
+        if (p === '/api/boards') return res.end(JSON.stringify({ boards: [board, archivedBoard] }));
         if (p === `/api/boards/${board.id}` || p === '/api/boards/Alma') return res.end(JSON.stringify({ board, cards: [card] }));
         if (p === `/api/boards/cards/${card.id}`) return res.end(JSON.stringify({ card, board }));
         if (p === '/api/boards/overview') return res.end(JSON.stringify({ boards: [board], activeCards: [], needsYouCards: [], runs: [], counts: { doing: 0, needsYou: 0, review: 0, activeRuns: 1 } }));
@@ -193,5 +202,37 @@ describe('alma board autopilot commands', () => {
         expect(l.code).toBe(0);
         expect(l.stdout).toContain('Landed alma/c_fa1gcb-t1 via merge');
         expect(alma.bodies.at(-1)).toMatchObject({ strategy: 'merge', markDone: true });
+    });
+});
+
+describe('alma board archive and list filters', () => {
+    it('hides archived boards by default and shows them with --all or --archived', async () => {
+        const alma = await fakeAlma();
+        const def = await run(alma.url, 'list');
+        expect(def.code).toBe(0);
+        expect(def.stdout).toContain('b_0s7wqr  "Alma"');
+        expect(def.stdout).not.toContain('b_arch01');
+
+        const all = await run(alma.url, 'list', '--all');
+        expect(all.code).toBe(0);
+        expect(all.stdout).toContain('b_0s7wqr  "Alma"');
+        expect(all.stdout).toContain('b_arch01  "Old Sprint"  [archived]');
+
+        const onlyArchived = await run(alma.url, '--archived', '--json');
+        expect(onlyArchived.code).toBe(0);
+        expect(JSON.parse(onlyArchived.stdout)).toEqual({ boards: [archivedBoard] });
+    });
+
+    it('archive and unarchive send PATCH with archived boolean', async () => {
+        const alma = await fakeAlma();
+        const a = await run(alma.url, 'archive', board.id);
+        expect(a.code).toBe(0);
+        expect(a.stdout).toContain('Archived');
+        expect(a.stdout).toContain('[archived]');
+
+        const u = await run(alma.url, 'unarchive', archivedBoard.id);
+        expect(u.code).toBe(0);
+        expect(u.stdout).toContain('Unarchived');
+        expect(alma.bodies).toEqual([{ archived: true }, { archived: false }]);
     });
 });

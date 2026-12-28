@@ -456,6 +456,10 @@ func (s *Service) mergeBoard(b *Board, e *jsonx.Object) bool {
 		b.Autopilot = p
 		changed = true
 	}
+	if archived := e.Val("archived") == true; b.Archived != archived {
+		b.Archived = archived
+		changed = true
+	}
 	if sync := IssueSyncFrom(e.Val("issues")); !sameSync(b.Issues, sync) {
 		b.Issues = sync
 		changed = true
@@ -626,6 +630,9 @@ func (s *Service) projectEntry(b *Board) *jsonx.Object {
 	}
 	if b.Autopilot != nil {
 		o.Set("autopilot", toJSONValue(b.Autopilot))
+	}
+	if b.Archived {
+		o.Set("archived", true)
 	}
 	if b.Issues != nil {
 		o.Set("issues", b.Issues.json())

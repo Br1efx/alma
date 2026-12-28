@@ -441,6 +441,15 @@ func (a *App) bdBoardDialog(c *ui.Context, p *theme.Palette) {
 				if g4Btn(c.Key("bd-del-board"), p, g4B{v: g4Ghost, icon: bdITrash, iconSize: 13, fg: p.Destructive, label: i18n.T("board.deleteBoard", "Delete board")}).Clicked() {
 					st.delBoard = true
 				}
+				if bd := st.board(); bd != nil {
+					archIcon, archLabel := bdIArchive, i18n.T("board.archiveBoard", "Archive board")
+					if bd.Archived {
+						archIcon, archLabel = bdIArchiveRestore, i18n.T("board.unarchiveBoard", "Unarchive")
+					}
+					if g4Btn(c.Key("bd-archive-board"), p, g4B{v: g4Ghost, icon: archIcon, iconSize: 13, fg: p.MutedForeground, label: archLabel, spin: st.archiving, disabled: st.archiving || f.busy}).Clicked() {
+						a.bdSetArchived(st, bd.ID, !bd.Archived, true)
+					}
+				}
 			}
 			ui.Spacer(c).Grow(1)
 			if g4Btn(c.Key("bd-cancel"), p, g4B{v: g4Outline, label: i18n.T("common.cancel", "Cancel")}).Clicked() {

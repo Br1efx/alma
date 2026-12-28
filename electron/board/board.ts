@@ -88,6 +88,8 @@ export interface Board {
     archiveDone?: boolean;
     /** Each card starts in a git worktree and branch of its own, made from the board's folder. */
     worktrees?: boolean;
+    /** Archived boards stay readable and can be restored, but stop auto-running To do cards and background issue/project sync. */
+    archived?: boolean;
     /** The project folder whose `.alma/boards.json` keeps the board too (project.ts); absent = only Alma's own file. */
     projectDir?: string;
     /** Its repo's issues come in as cards, and cards reaching Done close them (issues.ts); absent = off. */
@@ -746,8 +748,10 @@ export class BoardService {
             throw new BoardError(400, 'project_unwritable', failed);
         }
         this.options.changed();
-        if (board.issues) void this.issueSync(board.id);
-        if (board.projectSync) void this.projectRun(board.id);
+        if (!board.archived) {
+            if (board.issues) void this.issueSync(board.id);
+            if (board.projectSync) void this.projectRun(board.id);
+        }
         return this.boardView(board, this.panes());
     }
 
@@ -790,11 +794,13 @@ export class BoardService {
             this.save();
             throw new BoardError(400, 'project_unwritable', failed);
         }
-        if (dir !== before.projectDir) this.options.changed();
+        if (dir !== before.projectDir || Boolean(board.archived) !== Boolean(before.archived)) this.options.changed();
         this.options.changed(board.id);
         void this.autoRun(board.id);
-        if (input.issues !== undefined && board.issues) void this.issueSync(board.id);
-        if (input.projectSync !== undefined && board.projectSync) void this.projectRun(board.id);
+        if (!board.archived) {
+            if (input.issues !== undefined && board.issues) void this.issueSync(board.id);
+            if (input.projectSync !== undefined && board.projectSync) void this.projectRun(board.id);
+        }
         return this.boardView(board, this.panes());
     }
 
@@ -828,6 +834,11 @@ export class BoardService {
         if (input.worktrees !== undefined) {
             if (typeof input.worktrees !== 'boolean') throw new BoardError(400, 'bad_request', 'worktrees is true or false');
             board.worktrees = input.worktrees;
+        }
+        if (input.archived !== undefined) {
+            if (typeof input.archived !== 'boolean') throw new BoardError(400, 'bad_request', 'archived is true or false');
+            if (input.archived) board.archived = true;
+            else delete board.archived;
         }
         if (input.pause !== undefined && input.pause !== null) {
             if (typeof input.pause !== 'string') throw new BoardError(400, 'bad_request', 'pause is hours like "14:00-18:00, 20:00-02:00"');
@@ -1307,13 +1318,13 @@ export class BoardService {
     /** Fills a board's free In-progress slots from the top of To do. */
     async autoRun(boardId: string): Promise<void> {
         const board = this.boards.find(b => b.id === boardId);
-        if (!board || board.parallel <= 0 || this.absent.has(boardId) || this.autoRunning.has(boardId)) return;
+        if (!board || board.archived || board.parallel <= 0 || this.absent.has(boardId) || this.autoRunning.has(boardId)) return;
         const host = this.options.herdr();
         if (!host?.online()) return;
         this.autoRunning.add(boardId);
         try {
             for (;;) {
-                if (!this.boards.includes(board) || board.parallel <= 0 || this.absent.has(boardId)) return;
+                if (!this.boards.includes(board) || board.archived || board.parallel <= 0 || this.absent.has(boardId)) return;
                 // Peak hours: nothing new starts; the tick tries again once they are over.
                 if (pausedAt(board.pause, new Date(this.options.now?.() ?? Date.now()))) return;
                 const busy = new Set(this.cardsOf(boardId, 'doing').map(c => c.id));
@@ -1409,7 +1420,7 @@ export class BoardService {
         }
         if (boards.size) this.save();
         for (const b of boards) this.options.changed(b);
-        for (const b of this.boards) if (b.parallel > 0) void this.autoRun(b.id);
+        for (const b of this.boards) if (!b.archived && b.parallel > 0) void this.autoRun(b.id);
         this.announceChatChanges();
     }
 
@@ -1442,7 +1453,7 @@ export class BoardService {
     private syncIssuesDue(): void {
         const now = this.now();
         for (const b of this.boards) {
-            if (!b.issues || this.absent.has(b.id) || this.issueBusy.has(b.id)) continue;
+            if (b.archived || !b.issues || this.absent.has(b.id) || this.issueBusy.has(b.id)) continue;
             const last = this.issueRuns.get(b.id);
             if (last !== undefined && now - last < ISSUE_SYNC_MS) continue;
             void this.issueSync(b.id);
@@ -1716,7 +1727,7 @@ export class BoardService {
     private projectsDue(): void {
         const now = this.now();
         for (const b of this.boards) {
-            if (!b.projectSync || this.absent.has(b.id) || this.projectBusy.has(b.id)) continue;
+            if (b.archived || !b.projectSync || this.absent.has(b.id) || this.projectBusy.has(b.id)) continue;
             const last = this.projectRuns.get(b.id);
             if (last !== undefined && now - last < ISSUE_SYNC_MS) continue;
             void this.projectRun(b.id);
@@ -2331,6 +2342,7 @@ export class BoardService {
         put(board, 'pause', pause?.length ? pause.map(formatRange).join(', ') : undefined);
         put(board, 'archiveDone', typeof e.archiveDone === 'boolean' ? e.archiveDone : undefined);
         put(board, 'worktrees', typeof e.worktrees === 'boolean' ? e.worktrees : undefined);
+        put(board, 'archived', e.archived === true ? true : undefined);
         putJson(board, 'issues', issueSyncFrom(e.issues));
         if (!board.issues) delete board.issuesError;
         putJson(board, 'projectSync', projectLinkFrom(e.projectSync));
@@ -2402,7 +2414,7 @@ export class BoardService {
                     startedAt: c.startedAt,
                     finishedAt: c.finishedAt,
                 }));
-            entries.push({ id: b.id, name: b.name, agent: b.agent, model: b.model, pause: b.pause, archiveDone: b.archiveDone, worktrees: b.worktrees, issues: b.issues, projectSync: b.projectSync, createdAt: b.createdAt, updatedAt: b.updatedAt, cards });
+            entries.push({ id: b.id, name: b.name, agent: b.agent, model: b.model, pause: b.pause, archiveDone: b.archiveDone, worktrees: b.worktrees, archived: b.archived ? true : undefined, issues: b.issues, projectSync: b.projectSync, createdAt: b.createdAt, updatedAt: b.updatedAt, cards });
         }
         for (const [id, e] of this.projects.get(dir)?.foreign ?? []) if (!own.has(id)) entries.push(e);
         return entries.length ? renderProjectFile(entries) : '';

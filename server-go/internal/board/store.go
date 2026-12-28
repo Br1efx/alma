@@ -56,6 +56,9 @@ func (b *Board) json() *jsonx.Object {
 	if b.Autopilot != nil {
 		o.Set("autopilot", toJSONValue(b.Autopilot))
 	}
+	if b.Archived {
+		o.Set("archived", true)
+	}
 	if b.Pause != "" {
 		o.Set("pause", b.Pause)
 	}
@@ -242,7 +245,7 @@ func (s *Service) load() {
 		}
 		b := &Board{
 			ID: str(o, "id"), Name: str(o, "name"), Workspace: str(o, "workspace"), WorkspaceFolder: str(o, "workspaceFolder"), Cwd: str(o, "cwd"), Agent: str(o, "agent"),
-			Model: str(o, "model"), Parallel: int(num(o, "parallel")), Pause: str(o, "pause"), Follow: o.Val("follow") == true,
+			Model: str(o, "model"), Parallel: int(num(o, "parallel")), Pause: str(o, "pause"), Follow: o.Val("follow") == true, Archived: o.Val("archived") == true,
 			CreatedAt: str(o, "createdAt"), UpdatedAt: str(o, "updatedAt"), ProjectDir: str(o, "projectDir"),
 		}
 		if a, ok := o.Val("archiveDone").(bool); ok {

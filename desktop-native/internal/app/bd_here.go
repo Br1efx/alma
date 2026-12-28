@@ -55,8 +55,8 @@ func (h bdHereAt) place() string {
 	return h.cwd
 }
 
-// bdBoardHere is the board whose place is h: by its workspace's folder, by
-// the workspace's name, else by folder. "" when none is.
+// bdBoardHere is the active board whose place is h: by its workspace's folder,
+// by the workspace's name, else by folder. "" when none is.
 func bdBoardHere(boards []bdBoard, h bdHereAt) string {
 	dir := bdCleanDir(h.dir)
 	if dir == "" && h.ws == "" {
@@ -64,21 +64,21 @@ func bdBoardHere(boards []bdBoard, h bdHereAt) string {
 	}
 	if dir != "" {
 		for _, bd := range boards {
-			if bd.Workspace != "" && bdCleanDir(bd.SpaceDir) == dir {
+			if !bd.Archived && bd.Workspace != "" && bdCleanDir(bd.SpaceDir) == dir {
 				return bd.ID
 			}
 		}
 	}
 	if h.ws != "" {
 		for _, bd := range boards {
-			if bd.Workspace == h.ws && !bdOther(bd, h) {
+			if !bd.Archived && bd.Workspace == h.ws && !bdOther(bd, h) {
 				return bd.ID
 			}
 		}
 	}
 	if cwd := bdCleanDir(h.cwd); cwd != "" {
 		for _, bd := range boards {
-			if bd.Workspace == "" && bdCleanDir(bd.Cwd) == cwd {
+			if !bd.Archived && bd.Workspace == "" && bdCleanDir(bd.Cwd) == cwd {
 				return bd.ID
 			}
 		}

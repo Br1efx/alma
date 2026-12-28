@@ -255,7 +255,7 @@ func bdDockPrefKey(scope string) string { return "alma.board.dock." + scope }
 func bdDockPick(boards []bdBoard, remembered string, h bdHereAt) string {
 	if remembered != "" {
 		for _, bd := range boards {
-			if bd.ID == remembered && !bdOther(bd, h) {
+			if bd.ID == remembered && !bd.Archived && !bdOther(bd, h) {
 				return remembered
 			}
 		}
@@ -324,25 +324,13 @@ func (a *App) bdDockHeader(c *ui.Context, p *theme.Palette, st *bdState) {
 			st.dockSwitcher = !st.dockSwitcher
 		}
 		hdsPopover(c, p, sw, &st.dockSwitcher, &st.dockSwitcherPres, 220, false, func() {
-			for _, b := range st.boards {
-				b := b
-				it := hdsPopItem(c, p, "bd-dsw:"+b.ID, nil, b.Name, p.Foreground, false)
-				it.Children(func() {
-					if b.Counts.NeedsYou > 0 {
-						bdNeedsCount(c, p, b.Counts.NeedsYou)
-					}
-					if b.ID == st.boardID && !st.dockNone {
-						ui.Icon(c, bdICheck).Size(13, 13).Shrink(0).TextColor(p.Foreground)
-					}
-				})
-				if it.Clicked() {
-					st.dockSwitcher, st.dockNone = false, false
-					a.bdSelectOf(st, b.ID)
-					if st.dockScope != "" {
-						artPrefSet(bdDockPrefKey(st.dockScope), b.ID)
-					}
+			a.bdSwitcherRows(c, p, st, "bd-dsw", &st.dockSwitcherArchived, !st.dockNone, func(id string) {
+				st.dockSwitcher, st.dockNone = false, false
+				a.bdSelectOf(st, id)
+				if st.dockScope != "" {
+					artPrefSet(bdDockPrefKey(st.dockScope), id)
 				}
-			}
+			})
 		})
 		ui.Spacer(c).Grow(1)
 		g := ghostIcon{w: 26, radius: radiusMd, icon: 14, fg: p.MutedForeground, hoverFg: p.Foreground}

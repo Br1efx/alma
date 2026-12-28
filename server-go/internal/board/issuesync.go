@@ -115,7 +115,7 @@ func (s *Service) applyIssues(b *Board, v any) error {
 func (s *Service) syncIssuesDue() {
 	now := s.now()
 	for _, b := range s.boards {
-		if b.Issues == nil || s.absent[b.ID] || s.issueBusy[b.ID] != nil {
+		if b.Archived || b.Issues == nil || s.absent[b.ID] || s.issueBusy[b.ID] != nil {
 			continue
 		}
 		if last, ok := s.issueRuns[b.ID]; ok && now.Sub(last) < IssueSyncTime {

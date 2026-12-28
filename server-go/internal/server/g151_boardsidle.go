@@ -161,8 +161,8 @@ func boardsIdleLoad(file string) (boards, cards []*jsonx.Object, ok bool) {
 		if jsonx.Truthy(o.Val("projectDir")) {
 			return nil, nil, false
 		}
-		// Its issues or its project are synced on Node's tick.
-		if jsonx.Truthy(o.Val("issues")) || jsonx.Truthy(o.Val("projectSync")) {
+		// Its issues or its project are synced on Node's tick (unless archived).
+		if !jsonx.Truthy(o.Val("archived")) && (jsonx.Truthy(o.Val("issues")) || jsonx.Truthy(o.Val("projectSync"))) {
 			return nil, nil, false
 		}
 		if cwd, _ := o.Val("cwd").(string); board.HasProjectFile(cwd) {
@@ -187,7 +187,7 @@ func boardsIdleLoad(file string) (boards, cards []*jsonx.Object, ok bool) {
 		}
 		if col == "todo" && !jsonx.Truthy(o.Val("error")) {
 			for _, b := range boards {
-				if p, has := b.Get("parallel"); b.Val("id") == bid && (!has || boardAutoRuns(p)) {
+				if p, has := b.Get("parallel"); b.Val("id") == bid && !jsonx.Truthy(b.Val("archived")) && (!has || boardAutoRuns(p)) {
 					return nil, nil, false // autoRun would start it
 				}
 			}

@@ -43,15 +43,18 @@ var (
 	bdIChat     = lucide(`<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>`)
 	bdISendBack = lucide(`<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>`)
 	bdITrash    = lucide(`<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>`)
-	bdIBot      = lucide(`<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>`)
-	bdIFolder   = lucide(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`)
+	bdIBot            = lucide(`<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>`)
+	bdIFolder         = lucide(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`)
+	bdIArchive        = lucide(`<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>`)
+	bdIArchiveRestore = lucide(`<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>`)
 )
 
 type (
-	bdDrag      struct{ id string }
-	bdCardMatch struct{ id string }
-	bdPressKey  struct{}
-	bdChevKey   struct{}
+	bdDrag        struct{ id string }
+	bdCardMatch   struct{ id string }
+	bdPressKey    struct{}
+	bdChevKey     struct{}
+	bdArchChevKey struct{}
 )
 
 func bdColumnTitle(col string) string {
@@ -119,7 +122,9 @@ func (a *App) bdEntry(c *ui.Context, p *theme.Palette, sel hdsSel) bool {
 	}
 	needs := 0
 	for _, bd := range st.boards {
-		needs += bd.Counts.NeedsYou
+		if !bd.Archived {
+			needs += bd.Counts.NeedsYou
+		}
 	}
 	b := footIcon(c, p, "bd-entry", bdIKanban, i18n.T("board.title", "Boards"), a.cvRoute() == bdRoute, func() {
 		if needs > 0 { // a card waits on you
@@ -154,7 +159,9 @@ func (a *App) bdPage(c *ui.Context, p *theme.Palette) {
 	if g3Mounted(root) && st.probed { // entered: catch up with what changed while away
 		a.bdRefreshList()
 		a.bdFetchBoard()
-		a.bdSyncIssues(st, false) // and with its issues and project
+		if bd := st.board(); bd == nil || !bd.Archived {
+			a.bdSyncIssues(st, false) // and with its issues and project
+		}
 	}
 	if !st.probed {
 		a.bdProbe()
@@ -227,7 +234,13 @@ func (a *App) bdHeader(c *ui.Context, p *theme.Palette) {
 			st.switcher = !st.switcher
 		}
 		a.bdSwitcher(c, p, sw)
-		if bd != nil && bd.Parallel > 0 {
+		if bd != nil && bd.Archived {
+			ui.Row(c.Key("bd-archived-badge")).Shrink(0).Gap(4).AlignItems(ui.Center).Padding(0, 6.5).Height(20).Radius(10).
+				Background(p.Foreground.Alpha(.05)).Children(func() {
+				ui.Icon(c, bdIArchive).Size(10, 10).TextColor(p.MutedForeground)
+				ui.Text(c, i18n.T("board.archivedBadge", "Archived")).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).NoWrap()
+			})
+		} else if bd != nil && bd.Parallel > 0 {
 			z6Title(c, p, ui.Row(c.Key("bd-auto")).Shrink(0).Gap(4).AlignItems(ui.Center).Padding(0, 6.5).Height(20).Radius(10).
 				Background(p.Foreground.Alpha(.05)), i18n.T("board.autoRunTip", "Starts the cards in To do by itself")).Children(func() {
 				ui.Icon(c, bdIPlay).Size(8, 8).TextColor(p.MutedForeground)
@@ -316,32 +329,102 @@ func (a *App) bdHeader(c *ui.Context, p *theme.Palette) {
 	})
 }
 
-// bdSwitcher is the switcher's popover: every board, then New board.
+// bdSwitcher is the switcher's popover: active boards first, a collapsible
+// Archived (N) section at the bottom, then New board.
 func (a *App) bdSwitcher(c *ui.Context, p *theme.Palette, anchor ui.Element) {
 	st := a.bdSt()
 	hdsPopover(c, p, anchor, &st.switcher, &st.switcherPres, 240, false, func() {
-		for _, bd := range st.boards {
-			bd := bd
-			it := hdsPopItem(c, p, "bd-sw:"+bd.ID, nil, bd.Name, p.Foreground, false)
-			it.Children(func() {
-				if bd.Counts.NeedsYou > 0 {
-					bdNeedsCount(c, p, bd.Counts.NeedsYou)
-				}
-				if bd.ID == st.boardID {
-					ui.Icon(c, bdICheck).Size(13, 13).Shrink(0).TextColor(p.Foreground)
-				}
-			})
-			if it.Clicked() {
-				st.switcher = false
-				a.bdSelect(bd.ID)
-			}
-		}
+		a.bdSwitcherRows(c, p, st, "bd-sw", &st.switcherArchived, true, func(id string) {
+			st.switcher = false
+			a.bdSelect(id)
+		})
 		hdsPopSep(c, p)
 		if hdsPopItem(c, p, "bd-sw-new", bdIPlus, i18n.T("board.new", "New board"), p.Foreground, false).Clicked() {
 			st.switcher = false
 			a.bdOpenNewBoard()
 		}
 	})
+}
+
+// bdSwitcherRows lists active boards, followed by a collapsible Archived (N)
+// section whose rows open the archived board for browsing or unarchive it in
+// one click.
+func (a *App) bdSwitcherRows(c *ui.Context, p *theme.Palette, st *bdState, prefix string, archivedOpen *bool, showSelected bool, onSelect func(id string)) {
+	active, archived := bdPartitionBoards(st.boards)
+	for _, bd := range active {
+		bd := bd
+		it := hdsPopItem(c, p, prefix+":"+bd.ID, nil, bd.Name, p.Foreground, false)
+		it.Children(func() {
+			if bd.Counts.NeedsYou > 0 {
+				bdNeedsCount(c, p, bd.Counts.NeedsYou)
+			}
+			if showSelected && bd.ID == st.boardID {
+				ui.Icon(c, bdICheck).Size(13, 13).Shrink(0).TextColor(p.Foreground)
+			}
+		})
+		if it.Clicked() {
+			onSelect(bd.ID)
+		}
+	}
+	if len(archived) == 0 {
+		return
+	}
+	if len(active) > 0 {
+		hdsPopSep(c, p)
+	}
+	label := i18n.T("board.archivedSection", "Archived ({{count}})", "count", strconv.Itoa(len(archived)))
+	tog := ui.ButtonBase(c.Key(prefix+"-archived-toggle")).FillWidth().Height(26).Radius(radiusSm).Padding(0, 6.5).Gap(5.5).
+		AlignItems(ui.Center).Label(label)
+	fg := p.MutedForeground
+	if tog.Hovered() {
+		tog.Background(p.Muted)
+		fg = p.Foreground
+	}
+	tog.Children(func() {
+		rot := float32(-90)
+		if *archivedOpen {
+			rot = 0
+		}
+		ic := ui.Icon(c, bdIChevron).Size(10, 10).Shrink(0).TextColor(fg)
+		ic.Rotate(ic.AnimateWith(bdArchChevKey{}, rot, 150*time.Millisecond, bdEaseOut))
+		ui.Text(c, label).Grow(1).Shrink(1).MinWidth(0).TextAlign(ui.Start).FontSize(textXs).LineHeight(lhXs).FontWeight(500).TextColor(fg).MaxLines(1).Ellipsis("…")
+	})
+	if tog.Clicked() {
+		*archivedOpen = !*archivedOpen
+	}
+	if !*archivedOpen {
+		return
+	}
+	unarchTip := i18n.T("board.unarchiveBoard", "Unarchive")
+	for _, bd := range archived {
+		bd := bd
+		ui.Row(c.Key(prefix+"-arch-row:"+bd.ID)).FillWidth().Height(26).AlignItems(ui.Center).Gap(2).Children(func() {
+			rowFg := p.MutedForeground
+			if showSelected && bd.ID == st.boardID {
+				rowFg = p.Foreground
+			}
+			sel := ui.ButtonBase(c.Key(prefix+":"+bd.ID)).Grow(1).MinWidth(0).Height(26).Radius(radiusSm).Padding(0, 6.5).Gap(6.5).
+				AlignItems(ui.Center).Label(bd.Name)
+			if sel.Hovered() {
+				sel.Background(p.Muted)
+				rowFg = p.Foreground
+			}
+			sel.Children(func() {
+				ui.Text(c, bd.Name).Grow(1).Shrink(1).MinWidth(0).TextAlign(ui.Start).FontSize(textSm).LineHeight(lhSm).TextColor(rowFg).
+					MaxLines(1).Ellipsis("…")
+				if showSelected && bd.ID == st.boardID {
+					ui.Icon(c, bdICheck).Size(13, 13).Shrink(0).TextColor(p.Foreground)
+				}
+			})
+			if sel.Clicked() {
+				onSelect(bd.ID)
+			}
+			g := ghostIcon{w: 24, radius: radiusSm, icon: 12, fg: p.MutedForeground, hoverFg: p.Foreground, disabled: st.archiving}
+			if g.build(c.Key(prefix+"-unarchive:"+bd.ID), p, bdIArchiveRestore, unarchTip).Clicked() {
+				a.bdSetArchived(st, bd.ID, false, false)
+			}
+		})
+	}
 }
 
 // bdColumns lays the four columns side by side, sharing the width, and

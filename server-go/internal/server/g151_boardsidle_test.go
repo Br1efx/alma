@@ -197,7 +197,7 @@ func TestG151BoardsIdleNodeSource(t *testing.T) {
 			"return { ...b, counts };",
 			"const remote = b.issues ? { provider: b.issues.provider, host: b.issues.host, repo: b.issues.repo } : this.remoteOf(b);",
 			"if (remote) return { ...b, counts, issueRemote: remote };",
-			"if (!board || board.parallel <= 0 || this.absent.has(boardId) || this.autoRunning.has(boardId)) return;",
+			"if (!board || board.archived || board.parallel <= 0 || this.absent.has(boardId) || this.autoRunning.has(boardId)) return;",
 			"const next = this.cardsOf(boardId, 'todo').find(c => !c.error && !this.starting.has(c.id));",
 			"if (c.column !== 'doing' || !c.chat || this.starting.has(c.id)) continue;",
 		},

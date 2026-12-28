@@ -56,6 +56,7 @@ type bdBoard struct {
 	SquadID      string             `json:"squadId,omitempty"`
 	Verify       *bdVerifySpec      `json:"verify,omitempty"`
 	Autopilot    *bdAutopilotPolicy `json:"autopilot,omitempty"`
+	Archived     bool               `json:"archived,omitempty"`   // archived boards stay readable and can be restored, but stop auto-run and background sync
 	ProjectDir   string             `json:"projectDir,omitempty"` // the project folder whose .alma/boards.json keeps it; "" = Alma's own file
 	Counts       bdCounts           `json:"counts"`
 
@@ -440,21 +441,24 @@ type bdState struct {
 	dropped string // the card just dropped: it lands where it was let go, without gliding
 
 	// the board switcher, the dialogs
-	switcher     bool
-	switcherPres presence
+	switcher         bool
+	switcherPres     presence
+	switcherArchived bool
 
 	// the dock's own switcher (bd_dock.go)
-	dockSwitcher     bool
-	dockSwitcherPres presence
-	dockScope        string // the chat the dock last followed (bdDockFollow)
-	dockFollowN      int    // how many boards there were then
-	dockNone         bool   // none of the boards is that chat's: the dock offers New board
+	dockSwitcher         bool
+	dockSwitcherPres     presence
+	dockSwitcherArchived bool
+	dockScope            string // the chat the dock last followed (bdDockFollow)
+	dockFollowN          int    // how many boards there were then
+	dockNone             bool   // none of the boards is that chat's: the dock offers New board
 
 	newBoard     bool
 	newPres      presence
 	settings     bool
 	setPres      presence
 	form         bdForm // whichever board dialog is open
+	archiving    bool   // archive/unarchive request in flight
 	delBoard     bool
 	delBoardPres presence
 
@@ -697,8 +701,21 @@ func (a *App) bdProbeOf(st *bdState) {
 	}()
 }
 
+// bdPartitionBoards splits boards into active and archived, preserving order.
+func bdPartitionBoards(boards []bdBoard) (active, archived []bdBoard) {
+	for _, b := range boards {
+		if b.Archived {
+			archived = append(archived, b)
+		} else {
+			active = append(active, b)
+		}
+	}
+	return active, archived
+}
+
 // bdPickBoard keeps the shown board one that exists: the last one shown,
-// else the first.
+// else the first active board (falling back to the first archived board
+// only when every board is archived).
 func (a *App) bdPickBoardOf(st *bdState) {
 	if !st.prefRead {
 		st.prefRead = true
@@ -710,10 +727,57 @@ func (a *App) bdPickBoardOf(st *bdState) {
 		return
 	}
 	id := ""
-	if len(st.boards) > 0 {
-		id = st.boards[0].ID
+	active, archived := bdPartitionBoards(st.boards)
+	if len(active) > 0 {
+		id = active[0].ID
+	} else if len(archived) > 0 {
+		id = archived[0].ID
 	}
 	a.bdSelectOf(st, id)
+}
+
+// bdSetArchived toggles a board's archived state via PATCH /api/boards/:id.
+// Archiving the currently shown board switches to the first remaining active
+// board when one exists; fromSettings closes Board settings on success.
+func (a *App) bdSetArchived(st *bdState, id string, archived, fromSettings bool) {
+	if st.archiving || a.bdBackend(st) == nil || id == "" {
+		return
+	}
+	st.archiving = true
+	if fromSettings {
+		st.form.err = ""
+	}
+	go func() {
+		var out struct {
+			Board bdBoard `json:"board"`
+		}
+		err := a.bdCall(st, http.MethodPatch, bdPath(id), map[string]any{"archived": archived}, &out)
+		a.update(func() {
+			st.archiving = false
+			if err != nil {
+				if fromSettings {
+					st.form.err = err.Error()
+				} else {
+					a.pushToast(toastError, i18n.T("board.toast.archiveFailed", "Couldn't update archive state: {{error}}", "error", err.Error()), "")
+				}
+				return
+			}
+			for i := range st.boards {
+				if st.boards[i].ID == out.Board.ID {
+					st.boards[i] = out.Board
+				}
+			}
+			if fromSettings {
+				st.settings = false
+			}
+			if archived && st.boardID == id {
+				if active, _ := bdPartitionBoards(st.boards); len(active) > 0 {
+					a.bdSelectOf(st, active[0].ID)
+				}
+			}
+			a.bdRefreshListOf(st)
+		})
+	}()
 }
 
 // lastKey is the pref of the board last shown on st's computer.

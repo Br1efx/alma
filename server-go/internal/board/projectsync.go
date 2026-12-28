@@ -254,7 +254,7 @@ func skipItem(b *Board, c *Card) {
 func (s *Service) projectsDue() {
 	now := s.now()
 	for _, b := range s.boards {
-		if b.ProjectSync == nil || s.absent[b.ID] || s.projectBusy[b.ID] != nil {
+		if b.Archived || b.ProjectSync == nil || s.absent[b.ID] || s.projectBusy[b.ID] != nil {
 			continue
 		}
 		if last, ok := s.projectRuns[b.ID]; ok && now.Sub(last) < IssueSyncTime {

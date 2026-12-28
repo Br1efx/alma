@@ -1241,6 +1241,44 @@ describe('renderProjectFile', () => {
     });
 });
 
+describe('board archive', () => {
+    it('persists archived to store & project file and stops auto-run until unarchived', async () => {
+        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'archboards-')));
+        try {
+            const proj = path.join(root, 'repo');
+            fs.mkdirSync(proj, { recursive: true });
+            const file = path.join(root, 'boards.json');
+            const herdr = fakeHerdr();
+            const changed: (string | undefined)[] = [];
+            const svc = new BoardService({ file, herdr: () => herdr.host, changed: id => changed.push(id) });
+            const b = svc.createBoard({ name: 'Sprint', cwd: proj, parallel: 2, project: true });
+            expect(b.archived).toBeUndefined();
+
+            changed.length = 0;
+            const archived = svc.updateBoard(b.id, { archived: true });
+            expect(archived.archived).toBe(true);
+            expect(changed).toContain(undefined);
+            expect(fs.readFileSync(path.join(proj, '.alma', 'boards.json'), 'utf8')).toContain('"archived": true');
+
+            await svc.addCard(b.id, { title: 'Hold me' });
+            await svc.autoRun(b.id);
+            svc.sweep();
+            expect(herdr.started).toHaveLength(0);
+
+            const reloaded = new BoardService({ file, herdr: () => herdr.host, changed: () => {} });
+            expect(reloaded.get(b.id).board.archived).toBe(true);
+
+            const restored = svc.updateBoard(b.id, { archived: false });
+            expect(restored.archived).toBeUndefined();
+            for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+            expect(herdr.started).toHaveLength(1);
+            expect(fs.readFileSync(path.join(proj, '.alma', 'boards.json'), 'utf8')).not.toContain('"archived"');
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
 const PROJECT_GOLDEN = `{
   "boards": [
     {

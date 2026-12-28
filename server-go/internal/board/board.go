@@ -89,6 +89,9 @@ type Board struct {
 	Verify *autopilot.VerifySpec
 	// Autopilot is the default unattended iteration / multi-track policy inherited by cards.
 	Autopilot *autopilot.Policy
+	// Archived boards stay readable and can be restored, but stop
+	// auto-running To do cards and background issue/project sync.
+	Archived bool
 	// WorkspaceFolder is the folder Workspace had when it was picked: it
 	// tells which workspace is meant (place.go).
 	WorkspaceFolder string

@@ -1793,7 +1793,7 @@ Usage:
   alma legion init|status|deploy|debrief   Legion: a standing roster of agents with ranks, squads per project; deploy one on a task. See: alma legion help
   alma swarm add <name> --brief B      Swarm (inside a herdr chat): add a worker agent in its own chat; the first add makes you the coordinator. See: alma swarm help
   alma swarm post|read|wait|status     Talk on the swarm's board (@name wakes a member), read it, wait for a post, list members
-  alma board                           Boards: coding tasks as cards, each run in its own herdr chat (counts per column)
+  alma board [list] [--all|--archived] [--json]   Boards: coding tasks as cards, each run in its own herdr chat (active by default; --all or --archived to see archived)
   alma board new <name> [--workspace W|--cwd D] [--agent A] [--model M] [--parallel N] [--follow] [--worktrees] [--project] [--issues] [--issue-label L] [--sync-project P]   A new board; it runs its To-do cards by itself, N at a time (default 5, 0 = only by hand); --model: the model its chats' agent starts on; --worktrees: each card in a git worktree and branch of its own; --project: kept in the project's .alma/boards.json too, to share through git; --issues: its folder's GitHub/Gitea issues (only those labelled L) come in as cards
   alma board show <board> [--json]     Its cards by column: To do, In progress, Review, Done (a card id: that card)
   alma board card [<card>] [--json]    One card in full: its board, column, chat, history (no id: the card this herdr chat works on)
@@ -1802,7 +1802,7 @@ Usage:
   alma board run <card> [--pane P]     Start a card now (a new chat, or continue free chat P)
   alma board send <card> <text>        Send a card's chat more work; the card goes back to In progress
   alma board edit <card> [--title T] [--body B] [--workspace W] [--cwd D] [--agent A] [--model M] [--attach FILE]… [--detach ID]…
-  alma board rm <card> | alma board delete <board>
+  alma board rm <card> | alma board archive|unarchive|delete <board>
   alma board set <board> [--name N] [--workspace W] [--cwd D] [--agent A] [--model M] [--parallel N] [--follow on|off] [--worktrees on|off] [--project on|off] [--pause "14:00-18:00, 20:00-02:00"|off] [--issues on|off] [--issue-label L|off] [--close-issues on|off]   --pause: hours (local) auto-run starts no card, e.g. a provider's peak; --issues: the folder's GitHub/Gitea issues come in as To do cards (through your gh / gt / tea), a card reaching Done closes its issue
   alma board sync <board>              Sync a board's issues and project now (it also syncs every 3 minutes)
   alma board gather <board>            Put every agent chat no card holds on the board (by its state), and send a chat to write what each is doing; again later adds no duplicates
@@ -8814,9 +8814,9 @@ Without --squad: the squad of the project this folder is in.`;
     if (cmd === 'board' || cmd === 'boards') {
         let sub = args[1];
         const rest = args.slice(2);
-        if (sub === '--json') {
+        if (sub === '--json' || sub === '--all' || sub === '--archived') {
+            rest.unshift(sub);
             sub = undefined;
-            rest.unshift('--json');
         }
         const flag = name => {
             const i = rest.indexOf(name);
@@ -8919,7 +8919,7 @@ Without --squad: the squad of the project this folder is in.`;
         const where = b =>
             [b.workspace && `workspace ${b.workspace}`, b.cwd && `folder ${b.cwd}`, b.projectDir && `kept in ${b.projectDir}/.alma/boards.json`].filter(Boolean).join(', ') || 'no workspace or folder set';
         const boardLine = b =>
-            `${b.id}  "${b.name}"  ${b.counts.todo} to do · ${b.counts.doing} in progress${b.counts.needsYou ? ` (${b.counts.needsYou} waiting on the user)` : ''} · ${b.counts.review} to review · ${b.counts.done} done   (${where(b)}${b.parallel ? `, runs ${b.parallel} at a time` : ''}${b.follow ? ', followed by the personal agent' : ''}${b.issues ? `, syncs issues of ${b.issues.host === 'github.com' ? '' : `${b.issues.host}/`}${b.issues.repo}${b.issues.label ? ` labelled ${b.issues.label}` : ''}` : ''}${b.projectSync ? `, syncs with project ${projectName(b.projectSync)}` : ''})${b.issuesError ? `\n  issues: ${b.issuesError}` : ''}${b.projectSyncError ? `\n  project: ${b.projectSyncError}` : ''}`;
+            `${b.id}  "${b.name}"${b.archived ? '  [archived]' : ''}  ${b.counts.todo} to do · ${b.counts.doing} in progress${b.counts.needsYou ? ` (${b.counts.needsYou} waiting on the user)` : ''} · ${b.counts.review} to review · ${b.counts.done} done   (${where(b)}${b.parallel ? `, runs ${b.parallel} at a time` : ''}${b.follow ? ', followed by the personal agent' : ''}${b.issues ? `, syncs issues of ${b.issues.host === 'github.com' ? '' : `${b.issues.host}/`}${b.issues.repo}${b.issues.label ? ` labelled ${b.issues.label}` : ''}` : ''}${b.projectSync ? `, syncs with project ${projectName(b.projectSync)}` : ''})${b.issuesError ? `\n  issues: ${b.issuesError}` : ''}${b.projectSyncError ? `\n  project: ${b.projectSyncError}` : ''}`;
         const showCard = (o, verb) => {
             const c = o.card;
             console.log(`✅ ${verb}: ${c.id} "${c.title}" → ${COL[c.column]}${chatLine(c)}`);
@@ -9087,14 +9087,26 @@ Without --squad: the squad of the project this folder is in.`;
             if (r && r.status === 404) sub = 'card';
         }
         if (!sub || sub === 'ls' || sub === 'list') {
-            noOtherOptions('Usage: alma board [--json]');
+            const showAll = has('--all');
+            const showArchived = has('--archived');
+            noOtherOptions('Usage: alma board [list] [--all | --archived] [--json]');
             const { boards } = await call('GET', '/api/boards');
+            const filtered = showAll ? boards : showArchived ? boards.filter(b => b.archived) : boards.filter(b => !b.archived);
             if (asJson) {
-                console.log(JSON.stringify({ boards }, null, 2));
+                console.log(JSON.stringify({ boards: filtered }, null, 2));
                 return;
             }
-            if (!boards.length) console.log('No boards yet. Make one: alma board new "<name>" --workspace <herdr workspace> (or --cwd <folder>)');
-            for (const b of boards) console.log(boardLine(b));
+            if (!filtered.length) {
+                if (showArchived) {
+                    console.log('No archived boards.');
+                } else {
+                    const archivedCount = boards.filter(b => b.archived).length;
+                    if (archivedCount > 0) console.log(`No active boards (${archivedCount} archived; run \`alma board list --archived\` to see them).`);
+                    else console.log('No boards yet. Make one: alma board new "<name>" --workspace <herdr workspace> (or --cwd <folder>)');
+                }
+                return;
+            }
+            for (const b of filtered) console.log(boardLine(b));
             return;
         }
         if (sub === 'new' || sub === 'create') {
@@ -9559,6 +9571,28 @@ Without --squad: the squad of the project this folder is in.`;
             showCard(o, 'Imported program.md');
             return;
         }
+        if (sub === 'archive') {
+            noOtherOptions('Usage: alma board archive <board>');
+            const q = rest.join(' ').trim();
+            if (!q) {
+                console.error('Usage: alma board archive <board>');
+                process.exit(1);
+            }
+            const { board } = await call('PATCH', `/api/boards/${enc(q)}`, { archived: true });
+            console.log(`✅ Archived ${boardLine(board)}`);
+            return;
+        }
+        if (sub === 'unarchive') {
+            noOtherOptions('Usage: alma board unarchive <board>');
+            const q = rest.join(' ').trim();
+            if (!q) {
+                console.error('Usage: alma board unarchive <board>');
+                process.exit(1);
+            }
+            const { board } = await call('PATCH', `/api/boards/${enc(q)}`, { archived: false });
+            console.log(`✅ Unarchived ${boardLine(board)}`);
+            return;
+        }
         if (sub === 'delete') {
             const q = rest.join(' ').trim();
             if (!q) {
@@ -9569,7 +9603,7 @@ Without --squad: the squad of the project this folder is in.`;
             console.log(`✅ Deleted the board "${q}" and its cards (their herdr chats stay open)`);
             return;
         }
-        console.error(`Unknown: alma board ${sub}. Try: alma board | overview | runs | run-status | check | queue | pause | resume | stop | land | import-program | detect-verify | new | show | card | add | move | run | send | edit | rm | set | sync | issue | item | projects | delete`);
+        console.error(`Unknown: alma board ${sub}. Try: alma board | overview | runs | run-status | check | queue | pause | resume | stop | land | import-program | detect-verify | new | show | card | add | move | run | send | edit | rm | set | archive | unarchive | sync | issue | item | projects | delete`);
         process.exit(1);
     }
 

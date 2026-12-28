@@ -21,9 +21,10 @@ A **board** holds coding tasks as **cards** in four columns:
 Each started card runs in its **own herdr chat** (see the `herdr` skill), opened in the board's workspace or folder with the card's title and body as the task. Alma moves the cards by itself: a card whose chat works is In progress; when the chat stops it goes to Review with the chat's last words; a chat waiting on a prompt shows "waits on the user". A board runs its To-do cards by itself (auto-run, on for a new board): it keeps up to 5 in progress, starting the next To-do card whenever one stops. In the apps auto-run is one switch, with no number. The user sees the boards in Alma on the Mac and on the phone, and moves cards there too.
 
 ```bash
-alma board                                   # every board: counts per column, where it runs
+alma board                                   # active boards: counts per column, where each runs (--all / --archived for archived)
 alma board show "<board>"                    # its cards by column, with each chat's pane, status and last reply
 alma board card <card>                       # one card in full: board, column, chat, history (no id inside a card's chat: that card)
+alma board archive "<board>"                 # archive a board (stops auto-run and background sync; restore with `alma board unarchive`)
 ```
 
 ### Inside a card's chat
