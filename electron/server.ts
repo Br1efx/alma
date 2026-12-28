@@ -21647,6 +21647,32 @@ Write it in the same language as the user's message (or the agent's reply if the
                         this.broadcastToClients('message_added', saved);
                         return res.json({ ok: true });
                     }
+                    // Go's send-widget snapshots the HTML + assets locally and
+                    // builds the tool-widgetRenderer part; when Node owns the
+                    // live turn (or bridged turn), splice the part into Node's
+                    // in-flight assistant message via pendingMessagePartInjections.
+                    case 'inject-part': {
+                        const part = b.part as UIPart | undefined;
+                        if (!part || typeof part !== 'object' || typeof (part as { type?: unknown }).type !== 'string') {
+                            return res.status(400).json({ error: 'part required' });
+                        }
+                        const requestedId = typeof b.messageId === 'string' ? b.messageId.trim() : '';
+                        const anchor = typeof b.toolCallId === 'string' && b.toolCallId.trim() ? b.toolCallId.trim() : null;
+                        const inflight = this.inflightAssistantMessages.get(threadId);
+                        if (!inflight || !this.genHas('widget attach', threadId)) {
+                            return res.json({ injected: false });
+                        }
+                        if (requestedId && inflight.messageStorageId !== requestedId) {
+                            return res.json({ injected: false, mismatch: true });
+                        }
+                        const messageStorageId = inflight.messageStorageId;
+                        const buf = this.pendingMessagePartInjections.get(messageStorageId) ?? [];
+                        buf.push({ afterToolCallId: anchor, part });
+                        this.pendingMessagePartInjections.set(messageStorageId, buf);
+                        // go-bridge(turn-touch): a bridged Go turn writing this row reads the parts on its next row.
+                        this.goTurnBridge?.injected(messageStorageId);
+                        return res.json({ injected: true, messageId: messageStorageId });
+                    }
                     case 'batch-delete': {
                         const goBusy = new Set(Array.isArray(b.goBusy) ? b.goBusy.filter((x): x is string => typeof x === 'string') : []);
                         return res.json(this.batchDeleteCore(b.body, goBusy));
@@ -29849,12 +29875,15 @@ ${memoryList}`;
         const turnSkillsResult = await buildTurnSkills(turnSkillsRequest, goPrompt?.skills);
         effectiveSkillIds = turnSkillsResult.skillIds;
 
-        if (effectiveSkillIds.length > 0) {
-            systemPrompt += turnSkillsResult.prompt;
-            if (turnSkillsResult.picked) onceContext.push(turnSkillsResult.picked);
-        }
+        if (turnSkillsResult.prompt) systemPrompt += turnSkillsResult.prompt;
+        if (turnSkillsResult.picked) onceContext.push(turnSkillsResult.picked);
         const skillGate = { threadSkillIds, defaultSkillSelection, effectiveSkillIds };
-        const skillRequiredTools = opts?.noTools || forceNoTools ? [] : [...new Set([...(effectiveSkillIds.length > 0 ? turnSkillsResult.requiredTools : []), ...cronMcpTools])];
+        const skillRequiredTools = opts?.noTools || forceNoTools ? [] : [...new Set([...turnSkillsResult.requiredTools, ...cronMcpTools])];
+        const cronMcpSet = new Set(cronMcpTools);
+        const skillAutoTools =
+            opts?.noTools || forceNoTools ? [] : (turnSkillsResult.autoRequiredTools ?? []).filter(t => !cronMcpSet.has(t));
+        const skillPickedTools =
+            opts?.noTools || forceNoTools ? [] : (turnSkillsResult.pickedRequiredTools ?? []).filter(t => !cronMcpSet.has(t));
         // go-bridge(turntools) R7b2: the catalog and keys from Go in one frame;
         // the tool objects are still this process's, looked up by name.
         let goTools: GoTurnToolsAnswer | null = null;
@@ -29864,7 +29893,7 @@ ${memoryList}`;
             const pluginToolSet = getPluginToolsForAISDK();
             const dropSkill = !gateSkillTool({ Skill: true }, skillGate)?.Skill;
             const toolsSections: Record<string, unknown> = goTurnToolsFrame(
-                { ...toolKeysRequest, skillRequiredTools },
+                { ...toolKeysRequest, skillRequiredTools, skillAutoTools, skillPickedTools },
                 Object.keys(pluginToolSet),
                 mcpSeq,
                 dropSkill
@@ -29900,7 +29929,7 @@ ${memoryList}`;
             artifacts: !!threadForAnalysis?.enableArtifacts,
             acp: isAcpTurn,
             keys: catalog => {
-                const keysRequest = { ...toolKeysRequest, skillRequiredTools, catalog };
+                const keysRequest = { ...toolKeysRequest, skillRequiredTools, skillAutoTools, skillPickedTools, catalog };
                 return toolsInGoFrame ? turnToolKeysFromFrame(keysRequest, goTools?.keys, goToolNames) : buildTurnToolKeys(keysRequest);
             },
         });
