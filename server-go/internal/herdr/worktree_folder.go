@@ -260,12 +260,23 @@ while [ "$up" != "${up%/*}" ]; do
   up=${up%/*}
   for d in "$@"; do git -C "$d" show-ref --verify --quiet "refs/heads/$up" && pre=; done
 done
+if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+  for d in "$@"; do
+    if git -C "$d" show-ref --verify --quiet "refs/heads/$ALMA_WORKTREE_BRANCH"; then
+      fail branch_exists "$ALMA_WORKTREE_BRANCH"
+    fi
+  done
+fi
 for name in $names; do
   [ -e "$dir/$name" ] && continue
-  case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
-  taken=
-  for d in "$@"; do git -C "$d" show-ref --verify --quiet "refs/heads/$branch" && taken=1; done
-  [ -z "$taken" ] || continue
+  if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+    branch=$ALMA_WORKTREE_BRANCH
+  else
+    case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
+    taken=
+    for d in "$@"; do git -C "$d" show-ref --verify --quiet "refs/heads/$branch" && taken=1; done
+    [ -z "$taken" ] || continue
+  fi
   made="$dir/$name"
   show=$made
   if [ -n "$HOME" ]; then case "$show" in "$HOME"/*) show="~${show#"$HOME"}" ;; esac; fi

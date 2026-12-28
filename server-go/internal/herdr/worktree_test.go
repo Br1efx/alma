@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/gitprefs"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
@@ -472,6 +473,156 @@ func TestWorktreeNames(t *testing.T) {
 	}
 	if len(names) != 8 {
 		t.Errorf("%d names", len(names))
+	}
+}
+
+func TestNormalizeBranch(t *testing.T) {
+	if got, err := NormalizeBranch("   "); err != nil || got != nil {
+		t.Fatalf("blank = %v, %v", got, err)
+	}
+	if got, err := NormalizeBranch(nil); err != nil || got != nil {
+		t.Fatalf("nil = %v, %v", got, err)
+	}
+	for _, ok := range []string{"fix-login", "  feat/custom-branch ", "release/v1.2", "user@home", "修复/登录"} {
+		got, err := NormalizeBranch(ok)
+		if err != nil || got == nil || *got != strings.TrimSpace(ok) {
+			t.Errorf("NormalizeBranch(%q) = %v, %v", ok, got, err)
+		}
+	}
+	for _, bad := range []string{"@", "HEAD", "-x", "a b", "a..b", "a@{0}", "/a", "a/", "a//b", ".a", "a/.b", "a.", "a.lock", "a.lock/b", "a~1", "a^2", "a:b", "a?", "a*", "a[0]", `a\b`} {
+		if got, err := NormalizeBranch(bad); err == nil {
+			t.Errorf("NormalizeBranch(%q) = %v, want error", bad, *got)
+		} else if we, ok := err.(*WorktreeError); !ok || we.Code != "invalid_params" {
+			t.Errorf("NormalizeBranch(%q) err = %T %v", bad, err, err)
+		}
+	}
+}
+
+func TestWorktreeDirCandidates(t *testing.T) {
+	c := worktreeDirCandidates("feat/login")
+	if len(c) != 8 || c[0] != "feat-login" || c[1] != "feat-login-2" || c[7] != "feat-login-8" {
+		t.Fatalf("feat/login -> %v", c)
+	}
+	if got := worktreeDirCandidates("con")[0]; got != "con-wt" {
+		t.Fatalf("windows reserved name -> %q", got)
+	}
+}
+
+func TestParseWorktreeOutputBranchExists(t *testing.T) {
+	_, _, _, err := parseWorktreeOutput("ERR\tbranch_exists\tfeat/login\n", nil)
+	we, ok := err.(*WorktreeError)
+	if !ok || we.Code != "branch_exists" || !strings.Contains(we.Message, "feat/login") {
+		t.Fatalf("got %T %v", err, err)
+	}
+}
+
+func TestMakeWorktreeCustomBranchAndCallRouter(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	if runtime.GOOS == "windows" && gitForWindowsSh() == "" {
+		t.Skip("no Git for Windows sh.exe")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "app")
+	wtDir := filepath.Join(root, "wt")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(cwd string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Dir = cwd
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git(repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(repo, "add", "a.txt")
+	git(repo, "commit", "-q", "-m", "init")
+
+	// Explicit branch uses exact name (even with BranchPrefix set) and maps "/" to "-" for folder name.
+	made, err := MakeWorktree(MakeWorktreeOptions{
+		Cwd:          repo,
+		WorktreesDir: wtDir,
+		Branch:       "feat/login",
+		Git:          gitprefs.Prefs{BranchPrefix: "dev/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if made.Branch != "feat/login" {
+		t.Fatalf("branch = %q, want feat/login", made.Branch)
+	}
+	if filepath.Base(made.Path) != "feat-login" {
+		t.Fatalf("folder = %q, want feat-login", made.Path)
+	}
+	if got := git(made.Path, "rev-parse", "--abbrev-ref", "HEAD"); got != "feat/login" {
+		t.Fatalf("git HEAD = %q", got)
+	}
+
+	// Duplicate branch returns branch_exists error instead of silently falling back or "no free name".
+	_, err = MakeWorktree(MakeWorktreeOptions{
+		Cwd:          repo,
+		WorktreesDir: wtDir,
+		Branch:       "feat/login",
+	})
+	var we *WorktreeError
+	if !errors.As(err, &we) || we.Code != "branch_exists" {
+		t.Fatalf("duplicate branch err = %T %v, want branch_exists", err, err)
+	}
+
+	// CallRouter.withWorktree sets workspace label to the custom branch, keeps random when omitted, and rejects invalid/duplicate branches.
+	var created []*jsonx.Object
+	cr := NewCallRouter(t.TempDir(), func(method string, params any, _ time.Duration) (any, error) {
+		if method == "workspace.create" {
+			created = append(created, objOf(params))
+		}
+		return obj("workspace", obj("workspace_id", "w9"), "root_pane", obj("pane_id", "p9")), nil
+	}, nil, func() (bool, bool) { return true, false }, func() *jsonx.Object { return nil }, func() {})
+	cr.WorktreesDir = func() string { return wtDir }
+
+	res, err := cr.withWorktree("workspace.create", obj("cwd", repo), obj("name", "branch", "branch", "fix/issue-850"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created) != 1 || ccStr(created[0].Val("label")) != "fix/issue-850" {
+		t.Fatalf("created workspace params = %v", created)
+	}
+	if wt := objOf(objOf(res).Val("worktree")); ccStr(wt.Val("branch")) != "fix/issue-850" {
+		t.Fatalf("response worktree = %v", wt)
+	}
+
+	// Omitting branch falls back to random adjective-animal name.
+	res2, err := cr.withWorktree("workspace.create", obj("cwd", repo), obj("name", "branch"), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	randBranch := ccStr(objOf(objOf(res2).Val("worktree")).Val("branch"))
+	if randBranch == "" || !strings.Contains(randBranch, "-") || ccStr(created[1].Val("label")) != randBranch {
+		t.Fatalf("random branch = %q, label = %q", randBranch, ccStr(created[1].Val("label")))
+	}
+
+	// Invalid branch -> RPCError invalid_params.
+	if _, err := cr.withWorktree("workspace.create", obj("cwd", repo), obj("name", "branch", "branch", "bad branch"), time.Minute); err == nil {
+		t.Fatal("expected invalid_params error")
+	} else if re, ok := err.(*RPCError); !ok || re.Code != "invalid_params" {
+		t.Fatalf("invalid branch rpc err = %T %v", err, err)
+	}
+
+	// Duplicate branch -> RPCError branch_exists.
+	if _, err := cr.withWorktree("workspace.create", obj("cwd", repo), obj("name", "branch", "branch", "fix/issue-850"), time.Minute); err == nil {
+		t.Fatal("expected branch_exists error")
+	} else if re, ok := err.(*RPCError); !ok || re.Code != "branch_exists" {
+		t.Fatalf("duplicate branch rpc err = %T %v", err, err)
 	}
 }
 

@@ -7109,6 +7109,9 @@
                 "send": "メッセージを送信中"
             },
             "new": "新しいワークツリー",
+            "branchPlaceholder": "ブランチ名（任意）",
+            "invalidBranch": "「{{name}}」は有効なブランチ名ではありません。",
+            "branchExists": "ブランチ「{{name}}」は既に存在します。",
             "isOpen": "開いています",
             "openFailed": "ワークツリーを開けませんでした：{{error}}",
             "remove": "ワークツリーを削除",

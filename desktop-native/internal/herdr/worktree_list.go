@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Worktree is one of the worktrees of a workspace's repository, as the
@@ -78,16 +79,48 @@ func (s *Store) RemoveWorktree(ctx context.Context, ws Workspace) error {
 	return nil
 }
 
+// ValidWorktreeBranch reports whether name is a valid git branch name for a
+// new worktree (mirrors server-go's NormalizeBranch).
+func ValidWorktreeBranch(name string) bool {
+	if name == "" || name == "@" || name == "HEAD" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "@{") || strings.Contains(name, "//") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
 // NewWorktreeWorkspace makes a new worktree of the repository cwd is in,
-// from base ("" for the default branch), and a workspace in it named by its
-// branch. It returns the workspace's first pane.
-func (s *Store) NewWorktreeWorkspace(ctx context.Context, cwd, base string) (string, error) {
+// from base ("" for the default branch), on branch ("" for a random name),
+// and a workspace in it named by its branch. It returns the workspace's
+// first pane.
+func (s *Store) NewWorktreeWorkspace(ctx context.Context, cwd, base, branch string) (string, error) {
 	ask := map[string]any{"name": "branch", "base": nil}
 	if base = strings.TrimSpace(base); base != "" {
 		ask["base"] = base
 	}
-	res, err := s.RPC(ctx, "workspace.create", map[string]any{"focus": false, "cwd": cwd, "worktree": ask})
+	if branch = strings.TrimSpace(branch); branch != "" {
+		ask["branch"] = branch
+	}
+	res, code, err := s.rpc(ctx, "workspace.create", map[string]any{"focus": false, "cwd": cwd, "worktree": ask})
 	if err != nil {
+		if code == "branch_exists" {
+			return "", &WorktreeRefused{Code: code, Message: err.Error()}
+		}
 		return "", err
 	}
 	id := FirstString("pane_id", res)

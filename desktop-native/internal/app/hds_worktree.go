@@ -28,13 +28,14 @@ import (
 
 // hdsWorktreeDlg is a workspace's Worktree dialog.
 type hdsWorktreeDlg struct {
-	open bool
-	pres presence
-	ws   herdr.Workspace
-	on   bool
-	base string
-	busy bool
-	err  string
+	open   bool
+	pres   presence
+	ws     herdr.Workspace
+	on     bool
+	base   string
+	branch string
+	busy   bool
+	err    string
 	// The repository's worktrees, once its computer has said (seq: which
 	// showing of the dialog asked), and the one being opened: its folder,
 	// hdsWtNew for a new one.
@@ -127,7 +128,11 @@ func (a *App) hdsGoWorktree(sel hdsSel, w *herdr.Worktree) {
 		return
 	}
 	host, agent, seq := sel.Host.ID, a.hdsFallbackAgent(sel.State.Installed), d.seq
-	folder, base := sel.State.Snapshot.WorkspaceFolder(d.ws), d.base
+	folder, base, branch := sel.State.Snapshot.WorkspaceFolder(d.ws), d.base, strings.TrimSpace(d.branch)
+	if w == nil && branch != "" && !herdr.ValidWorktreeBranch(branch) {
+		d.err = i18n.T("herdr.worktree.invalidBranch", "“{{name}}” isn't a valid branch name.", "name", branch)
+		return
+	}
 	label, path := "", ""
 	d.opening, d.err = hdsWtNew, ""
 	if w != nil {
@@ -145,18 +150,19 @@ func (a *App) hdsGoWorktree(sel hdsSel, w *herdr.Worktree) {
 		if path != "" {
 			pane, err = st.NewWorkspace(a.ctx, label, path, "", nil)
 		} else {
-			pane, err = st.NewWorktreeWorkspace(a.ctx, folder, base)
+			pane, err = st.NewWorktreeWorkspace(a.ctx, folder, base, branch)
 		}
 		a.update(func() {
 			here := d.seq == seq && d.open
 			if d.seq == seq {
 				d.opening = ""
 			}
+			errMsg := hdsWorktreeCreateErr(err, branch)
 			switch {
 			case err != nil && here:
-				d.err = hdsErrText(err)
+				d.err = errMsg
 			case err != nil:
-				a.pushToast(toastError, i18n.T("herdr.worktree.openFailed", "Couldn't open the worktree: {{error}}", "error", hdsErrText(err)), "")
+				a.pushToast(toastError, i18n.T("herdr.worktree.openFailed", "Couldn't open the worktree: {{error}}", "error", errMsg), "")
 			case here:
 				d.open = false
 				if pane != "" {
@@ -168,6 +174,19 @@ func (a *App) hdsGoWorktree(sel hdsSel, w *herdr.Worktree) {
 			}
 		})
 	}()
+}
+
+// hdsWorktreeCreateErr formats an error from opening or creating a worktree
+// in the app's language when its reason is known.
+func hdsWorktreeCreateErr(err error, branch string) string {
+	if err == nil {
+		return ""
+	}
+	var no *herdr.WorktreeRefused
+	if errors.As(err, &no) && no.Code == "branch_exists" && branch != "" {
+		return i18n.T("herdr.worktree.branchExists", "A branch named “{{name}}” already exists.", "name", branch)
+	}
+	return hdsErrText(err)
 }
 
 // hdsWorktreeWhy is why a worktree was left as it was, in the app's language.
@@ -247,12 +266,22 @@ func (a *App) hdsWorktreeList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 				}
 			})
 		})
-		if row("wt-new", i18n.T("herdr.worktree.new", "New worktree"), func() {
-			icon(hdsIPlus, hdsWtNew)
-			ui.Text(c, i18n.T("herdr.worktree.new", "New worktree")).Shrink(1).MinWidth(0).FontSize(textSm).LineHeight(lhSm).TextColor(p.Foreground).MaxLines(1).Ellipsis("…")
-		}) {
-			a.hdsGoWorktree(sel, nil)
-		}
+		ui.Row(c.Key("wt-new-row")).FillWidth().Margin(4, 0, 0, 0).Padding(0, 6.5).Gap(6.5).AlignItems(ui.Center).Children(func() {
+			in := g3Input(c.Key("wt-branch"), p, &d.branch, i18n.T("herdr.worktree.branchPlaceholder", "Branch name (optional)"))
+			in.Grow(1).Shrink(1).MinWidth(0).Font(theme.FontMono).FontSize(textXs)
+			if in.Submitted() {
+				a.hdsGoWorktree(sel, nil)
+			}
+			if g4Btn(c.Key("wt-new"), p, g4B{
+				v:        g4Outline,
+				icon:     hdsIPlus,
+				label:    i18n.T("herdr.worktree.new", "New worktree"),
+				disabled: d.busy || d.opening != "",
+				spin:     d.opening == hdsWtNew,
+			}).Clicked() {
+				a.hdsGoWorktree(sel, nil)
+			}
+		})
 	})
 }
 

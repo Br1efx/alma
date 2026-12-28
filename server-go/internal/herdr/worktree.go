@@ -16,9 +16,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/yetone/alma/server-go/internal/gitprefs"
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -273,6 +275,83 @@ func badBranch(t string) bool {
 	return false
 }
 
+// NormalizeBranch validates a user-supplied new branch name (trimmed, empty →
+// nil) against git's branch ref rules.
+func NormalizeBranch(v any) (*string, error) {
+	s, ok := v.(string)
+	if !ok {
+		return nil, nil
+	}
+	t := jsonx.TrimJS(s)
+	if t == "" {
+		return nil, nil
+	}
+	if !isValidBranchName(t) {
+		return nil, &WorktreeError{Code: "invalid_params", Message: "“" + t + "” isn’t a branch name."}
+	}
+	return &t, nil
+}
+
+func isValidBranchName(t string) bool {
+	if t == "" || t == "@" || t == "HEAD" || strings.HasPrefix(t, "-") {
+		return false
+	}
+	if strings.HasPrefix(t, "/") || strings.HasSuffix(t, "/") || strings.HasSuffix(t, ".") {
+		return false
+	}
+	if strings.Contains(t, "..") || strings.Contains(t, "@{") || strings.Contains(t, "//") {
+		return false
+	}
+	for _, r := range t {
+		if r < 0x20 || r == 0x7f || jsonx.IsJSSpace(r) || unicode.IsSpace(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(t, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeWorktreeDirName(branch string) string {
+	var b strings.Builder
+	for _, r := range branch {
+		switch r {
+		case '/', '\\', '<', '>', '"', '|', ':', '?', '*':
+			b.WriteByte('-')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	slug := strings.TrimLeft(b.String(), ".")
+	if slug == "" {
+		return "worktree"
+	}
+	base := slug
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		slug += "-wt"
+	}
+	return slug
+}
+
+func worktreeDirCandidates(branch string) []string {
+	slug := sanitizeWorktreeDirName(branch)
+	out := make([]string, 0, 8)
+	out = append(out, slug)
+	for i := 2; i <= 8; i++ {
+		out = append(out, slug+"-"+strconv.Itoa(i))
+	}
+	return out
+}
+
 // WorktreeError is worktree.ts WorktreeError: invalid_params, not_git,
 // no_folder, bad_base, git_failed or unsupported.
 type WorktreeError struct {
@@ -349,10 +428,20 @@ while [ "$up" != "${up%/*}" ]; do
   up=${up%/*}
   git show-ref --verify --quiet "refs/heads/$up" && pre=
 done
+if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+  if git show-ref --verify --quiet "refs/heads/$ALMA_WORKTREE_BRANCH"; then
+    printf 'ERR\tbranch_exists\t%s\n' "$ALMA_WORKTREE_BRANCH"
+    exit 0
+  fi
+fi
 for name in "$@"; do
   [ -e "$dir/$name" ] && continue
-  case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
-  git show-ref --verify --quiet "refs/heads/$branch" && continue
+  if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+    branch=$ALMA_WORKTREE_BRANCH
+  else
+    case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
+    git show-ref --verify --quiet "refs/heads/$branch" && continue
+  fi
   show="$dir/$name"
   if [ -n "$HOME" ]; then case "$show" in "$HOME"/*) show="~${show#"$HOME"}" ;; esac; fi
   printf 'STEP\tdir\t%s\n' "$show"
@@ -447,6 +536,8 @@ func parseWorktreeOutput(stdout string, base *string) (dir, branch, prefix strin
 				name = *base
 			}
 			return "", "", "", &WorktreeError{"bad_base", "The repository has no branch “" + name + "” to start the worktree from."}
+		case "branch_exists":
+			return "", "", "", &WorktreeError{"branch_exists", "A branch named “" + b + "” already exists."}
 		}
 		detail := b
 		if detail == "" {
@@ -503,6 +594,8 @@ type MakeWorktreeOptions struct {
 	// Git is the Git workflow settings, for a folder on any computer: they
 	// go before the script (worktreeGitVars).
 	Git gitprefs.Prefs
+	// Branch is an explicit new branch name (empty: pick a random one).
+	Branch string
 }
 
 // worktreeTimeout is makeWorktree's timeoutMs.
@@ -517,7 +610,11 @@ const worktreeTimeout = 90 * time.Second
 func MakeWorktree(opts MakeWorktreeOptions) (MadeWorktree, error) {
 	names := opts.Names
 	if len(names) == 0 {
-		names = worktreeNames(8)
+		if opts.Branch != "" {
+			names = worktreeDirCandidates(opts.Branch)
+		} else {
+			names = worktreeNames(8)
+		}
 	}
 	var onLine func(string)
 	if opts.OnStep != nil {
@@ -533,13 +630,14 @@ func MakeWorktree(opts MakeWorktreeOptions) (MadeWorktree, error) {
 	}
 	sh := ShWhere{Cwd: opts.Cwd, ToHost: func(p string) string { return p }}
 	run := opts.Run
+	vars := worktreeScriptVars(opts.Git, opts.Branch)
 	if run == nil {
 		var err error
 		if sh, err = shWhere(opts.Cwd, opts.Machine, opts.Exec, opts.Platform, opts.WorktreesDir, onLine); err != nil {
 			return MadeWorktree{}, err
 		}
 		run = func(args []string, timeout time.Duration) (string, error) {
-			return sh.Run(worktreeGitVars(opts.Git)+WorktreeScript, args, timeout)
+			return sh.Run(vars+WorktreeScript, args, timeout)
 		}
 	}
 	base := ""
@@ -554,7 +652,7 @@ func MakeWorktree(opts MakeWorktreeOptions) (MadeWorktree, error) {
 	dir, branch, prefix, err := parseWorktreeOutput(out, opts.Base)
 	if no, ok := err.(*WorktreeError); ok && no.Code == "not_git" && sh.Run != nil {
 		// In no repository: a folder that holds a few gets one of each.
-		if out, err = sh.Run(worktreeGitVars(opts.Git)+FolderWorktreeScript, args, worktreeTimeout); err != nil {
+		if out, err = sh.Run(vars+FolderWorktreeScript, args, worktreeTimeout); err != nil {
 			return MadeWorktree{}, err
 		}
 		dir, branch, prefix, err = parseWorktreeOutput(out, opts.Base)
@@ -564,6 +662,20 @@ func MakeWorktree(opts MakeWorktreeOptions) (MadeWorktree, error) {
 	}
 	p := sh.ToHost(dir)
 	return MadeWorktree{Path: p, Branch: branch, Cwd: joinPrefix(p, prefix)}, nil
+}
+
+// worktreeScriptVars is the Git workflow settings and optional explicit
+// branch name as the scripts read them, set in the script's own text: an
+// environment doesn't reach another machine or a WSL distro. "" with none set.
+func worktreeScriptVars(p gitprefs.Prefs, branch string) string {
+	var parts []string
+	if v := worktreeGitVars(p); v != "" {
+		parts = append(parts, v)
+	}
+	if branch != "" {
+		parts = append(parts, "ALMA_WORKTREE_BRANCH="+machineShq(branch))
+	}
+	return strings.Join(parts, " ")
 }
 
 // worktreeGitVars is the Git workflow settings as the scripts read them,

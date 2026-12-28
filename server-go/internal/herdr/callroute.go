@@ -668,6 +668,14 @@ func (r *CallRouter) withWorktree(method string, params *jsonx.Object, ask any, 
 	} else if hasKept {
 		base = kept.Base
 	}
+	var branch *string
+	if a := objOf(ask); a != nil && a.Has("branch") {
+		b, err := NormalizeBranch(a.Val("branch"))
+		if err != nil {
+			return nil, worktreeRPCError(err)
+		}
+		branch = b
+	}
 	machine := ""
 	if wsID != "" {
 		machine = folderMachine
@@ -693,6 +701,9 @@ func (r *CallRouter) withWorktree(method string, params *jsonx.Object, ask any, 
 		cwd = w.WslFolder(cwd)
 	}
 	mo := MakeWorktreeOptions{Cwd: cwd, Base: base, Machine: machine, Exec: r.machineExec()}
+	if branch != nil {
+		mo.Branch = *branch
+	}
 	if machine == "" && r.WorktreesDir != nil {
 		mo.WorktreesDir = r.WorktreesDir()
 	}
@@ -780,16 +791,17 @@ func strOrNil(s *string) any {
 	return *s
 }
 
-// worktreeRPCError: a WorktreeError as the call's error (invalid_params, or
-// worktree_failed); anything else as it is.
+// worktreeRPCError: a WorktreeError as the call's error (invalid_params,
+// branch_exists, or worktree_failed); anything else as it is.
 func worktreeRPCError(err error) error {
 	we, ok := err.(*WorktreeError)
 	if !ok {
 		return err
 	}
 	code := "worktree_failed"
-	if we.Code == "invalid_params" {
-		code = "invalid_params"
+	switch we.Code {
+	case "invalid_params", "branch_exists":
+		code = we.Code
 	}
 	return &RPCError{Code: code, Message: we.Message}
 }

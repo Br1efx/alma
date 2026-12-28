@@ -7158,6 +7158,9 @@
                 "send": "正在发送消息"
             },
             "new": "新建 Worktree",
+            "branchPlaceholder": "分支名（可选）",
+            "invalidBranch": "“{{name}}”不是有效的分支名。",
+            "branchExists": "分支“{{name}}”已存在。",
             "isOpen": "已打开",
             "openFailed": "无法打开 Worktree：{{error}}",
             "remove": "移除 Worktree",

@@ -7173,6 +7173,9 @@
                 "send": "Sending message"
             },
             "new": "New worktree",
+            "branchPlaceholder": "Branch name (optional)",
+            "invalidBranch": "“{{name}}” isn't a valid branch name.",
+            "branchExists": "A branch named “{{name}}” already exists.",
             "isOpen": "Open",
             "openFailed": "Couldn't open the worktree: {{error}}",
             "remove": "Remove worktree",

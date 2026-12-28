@@ -7173,6 +7173,9 @@
                 "send": "메시지 보내는 중"
             },
             "new": "새 워크트리",
+            "branchPlaceholder": "브랜치 이름 (선택)",
+            "invalidBranch": "올바른 브랜치 이름이 아니에요: {{name}}",
+            "branchExists": "{{name}} 브랜치가 이미 있어요.",
             "isOpen": "열려 있음",
             "openFailed": "워크트리를 열지 못했어요: {{error}}",
             "remove": "워크트리 제거",

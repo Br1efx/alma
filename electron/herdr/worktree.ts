@@ -122,7 +122,7 @@ export function normalizeBase(v: unknown): string | null {
 
 export class WorktreeError extends Error {
     constructor(
-        readonly code: 'invalid_params' | 'not_git' | 'no_folder' | 'bad_base' | 'git_failed' | 'unsupported',
+        readonly code: 'invalid_params' | 'not_git' | 'no_folder' | 'bad_base' | 'branch_exists' | 'git_failed' | 'unsupported',
         message: string
     ) {
         super(message);
@@ -197,10 +197,20 @@ while [ "$up" != "\${up%/*}" ]; do
   up=\${up%/*}
   git show-ref --verify --quiet "refs/heads/$up" && pre=
 done
+if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+  if git show-ref --verify --quiet "refs/heads/$ALMA_WORKTREE_BRANCH"; then
+    printf 'ERR\\tbranch_exists\\t%s\\n' "$ALMA_WORKTREE_BRANCH"
+    exit 0
+  fi
+fi
 for name in "$@"; do
   [ -e "$dir/$name" ] && continue
-  case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
-  git show-ref --verify --quiet "refs/heads/$branch" && continue
+  if [ -n "$ALMA_WORKTREE_BRANCH" ]; then
+    branch=$ALMA_WORKTREE_BRANCH
+  else
+    case "$name" in "$pre"*) branch=$name ;; *) branch=$pre$name ;; esac
+    git show-ref --verify --quiet "refs/heads/$branch" && continue
+  fi
   show="$dir/$name"
   if [ -n "$HOME" ]; then case "$show" in "$HOME"/*) show="~\${show#"$HOME"}" ;; esac; fi
   printf 'STEP\\tdir\\t%s\\n' "$show"
@@ -221,6 +231,13 @@ export function worktreeNames(n = 8): string[] {
     const out = new Set<string>();
     while (out.size < n) out.add(uniqueNamesGenerator({ dictionaries: [adjectives, animals], separator: '-', length: 2, style: 'lowerCase' }).replace(/[^a-z0-9-]/g, ''));
     return [...out];
+}
+
+function worktreeDirCandidates(branch: string): string[] {
+    let slug = branch.replace(/[/\\<>":|?*]/g, '-').replace(/^\.+/, '') || 'worktree';
+    const base = slug.split('.')[0].toUpperCase();
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(base)) slug += '-wt';
+    return [slug, ...Array.from({ length: 7 }, (_, i) => `${slug}-${i + 2}`)];
 }
 
 export interface MadeWorktree {
@@ -246,6 +263,7 @@ export function parseWorktreeOutput(stdout: string, base: string | null): { path
         if (a === 'not_git') throw new WorktreeError('not_git', 'This folder isn’t in a git repository, so it can’t have a worktree.');
         if (a === 'no_folder') throw new WorktreeError('no_folder', `The folder ${b} isn’t there.`);
         if (a === 'bad_base') throw new WorktreeError('bad_base', `The repository has no branch “${base ?? b}” to start the worktree from.`);
+        if (a === 'branch_exists') throw new WorktreeError('branch_exists', `A branch named “${b}” already exists.`);
         throw new WorktreeError('git_failed', `git couldn’t make the worktree: ${b || 'unknown error'}`.trim());
     }
     throw new WorktreeError('git_failed', 'git couldn’t make the worktree.');
@@ -307,8 +325,10 @@ export async function makeWorktree(opts: {
      */
     worktreesDir?: string | null;
     git?: GitPrefs;
+    branch?: string | null;
 }): Promise<MadeWorktree> {
-    const names = opts.names ?? worktreeNames();
+    const customBranch = opts.branch?.trim() || '';
+    const names = opts.names ?? (customBranch ? worktreeDirCandidates(customBranch) : worktreeNames());
     const platform = opts.platform ?? process.platform;
     const timeoutMs = 90_000;
     let cwd = opts.cwd;
@@ -318,10 +338,14 @@ export async function makeWorktree(opts: {
         // SSH and WSL do not inherit this process's environment. Quote each
         // value for the inner shell, then quote the whole script for SSH.
         const { defaultRemote = '', defaultBaseBranch = '', branchPrefix = '' } = opts.git ?? {};
-        const vars =
-            defaultRemote || defaultBaseBranch || branchPrefix
-                ? `ALMA_GIT_REMOTE=${shq(defaultRemote)} ALMA_GIT_BASE=${shq(defaultBaseBranch)} ALMA_GIT_BRANCH_PREFIX=${shq(branchPrefix)}`
-                : '';
+        const varParts: string[] = [];
+        if (defaultRemote || defaultBaseBranch || branchPrefix) {
+            varParts.push(`ALMA_GIT_REMOTE=${shq(defaultRemote)} ALMA_GIT_BASE=${shq(defaultBaseBranch)} ALMA_GIT_BRANCH_PREFIX=${shq(branchPrefix)}`);
+        }
+        if (customBranch) {
+            varParts.push(`ALMA_WORKTREE_BRANCH=${shq(customBranch)}`);
+        }
+        const vars = varParts.join(' ');
         const script = vars + WORKTREE_SCRIPT;
         if (opts.machine) {
             if (!opts.exec) throw new WorktreeError('unsupported', 'That computer can’t be reached to make a worktree.');

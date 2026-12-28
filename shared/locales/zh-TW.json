@@ -7047,6 +7047,9 @@
                 "send": "正在傳送訊息"
             },
             "new": "新增 Worktree",
+            "branchPlaceholder": "分支名稱（選填）",
+            "invalidBranch": "「{{name}}」不是有效的分支名稱。",
+            "branchExists": "分支「{{name}}」已存在。",
             "isOpen": "已開啟",
             "openFailed": "無法開啟 Worktree：{{error}}",
             "remove": "移除 Worktree",
