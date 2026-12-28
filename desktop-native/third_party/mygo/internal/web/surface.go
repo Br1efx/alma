@@ -32,8 +32,12 @@ type surface struct {
 	rgba          []byte
 
 	// width and height are the canvas's size in DIPs, CSS pixels, and
-	// scale the device pixels of one.
+	// scale the device pixels of one. pixW and pixH are the backing store
+	// size in device pixels; devW and devH are the last exact size from
+	// ResizeObserver's devicePixelContentBoxSize (0 when unavailable).
 	width, height, scale float64
+	pixW, pixH           int
+	devW, devH           int
 	pending              bool
 	request              js.Value // the requestAnimationFrame pending
 	frame                js.Func
@@ -123,9 +127,16 @@ func (s *surface) listen() {
 	c, in := s.canvas, s.input
 	ro := js.Global().Get("ResizeObserver")
 	if !ro.IsUndefined() {
-		f := js.FuncOf(func(js.Value, []js.Value) any {
+		f := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			devW, devH := devicePixelBoxSize(args)
 			s.w.b.sync(func() {
-				if !s.closed && s.measure() {
+				if s.closed {
+					return
+				}
+				if devW > 0 && devH > 0 {
+					s.devW, s.devH = devW, devH
+				}
+				if s.measure() {
 					s.RequestFrame()
 				}
 			})
@@ -133,7 +144,7 @@ func (s *surface) listen() {
 		})
 		s.funcs = append(s.funcs, f)
 		s.observer = ro.New(f)
-		s.observer.Call("observe", c)
+		observeCanvas(s.observer, c)
 	}
 	s.on(js.Global(), "resize", true, func(js.Value) {
 		if s.measure() {
@@ -726,22 +737,74 @@ func (s *surface) focus() {
 	s.input.Call("focus", map[string]any{"preventScroll": true})
 }
 
+// observeCanvas observes c's device-pixel box where supported (Chromium,
+// Firefox), falling back to the default content box (Safari).
+func observeCanvas(ro, c js.Value) {
+	if !observeBox(ro, c, "device-pixel-content-box") {
+		ro.Call("observe", c)
+	}
+}
+
+func observeBox(ro, c js.Value, box string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	ro.Call("observe", c, map[string]any{"box": box})
+	return true
+}
+
+// devicePixelBoxSize reads the last entry's devicePixelContentBoxSize from
+// a ResizeObserver callback's arguments.
+func devicePixelBoxSize(args []js.Value) (int, int) {
+	if len(args) == 0 {
+		return 0, 0
+	}
+	entries := args[0]
+	if entries.Type() != js.TypeObject || entries.IsNull() {
+		return 0, 0
+	}
+	n := entries.Length()
+	if n == 0 {
+		return 0, 0
+	}
+	boxes := entries.Index(n - 1).Get("devicePixelContentBoxSize")
+	if boxes.Type() != js.TypeObject || boxes.IsNull() || boxes.Length() == 0 {
+		return 0, 0
+	}
+	box := boxes.Index(0)
+	if box.Type() != js.TypeObject || box.IsNull() {
+		return 0, 0
+	}
+	iw, bh := box.Get("inlineSize"), box.Get("blockSize")
+	if iw.Type() != js.TypeNumber || bh.Type() != js.TypeNumber {
+		return 0, 0
+	}
+	w, h := int(math.Round(iw.Float())), int(math.Round(bh.Float()))
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	return w, h
+}
+
 // measure takes the canvas's size and the device pixel ratio, and tells the
 // content when they changed.
 func (s *surface) measure() bool {
 	r := s.canvas.Call("getBoundingClientRect")
-	w, h, scale := r.Get("width").Float(), r.Get("height").Float(), devicePixelRatio()
-	if w == s.width && h == s.height && scale == s.scale {
+	scale := devicePixelRatio()
+	w, h, pw, ph := backingSize(r.Get("width").Float(), r.Get("height").Float(), scale, s.devW, s.devH)
+	if w == s.width && h == s.height && scale == s.scale && pw == s.pixW && ph == s.pixH {
 		return false
 	}
-	s.width, s.height, s.scale = w, h, scale
+	s.width, s.height, s.scale, s.pixW, s.pixH = w, h, scale, pw, ph
 	s.send(platform.SurfaceEvent{Kind: platform.SurfaceResize})
 	return true
 }
 
-// pixels returns the size of frames, as package ui computes it.
+// pixels returns the size of frames in device pixels, as package ui computes it.
 func (s *surface) pixels() (int, int) {
-	return int(math.Ceil(float64(float32(s.width) * float32(s.scale)))), int(math.Ceil(float64(float32(s.height) * float32(s.scale))))
+	return s.pixW, s.pixH
 }
 
 // drawFrame handles a frame of the browser's, when the content asked for

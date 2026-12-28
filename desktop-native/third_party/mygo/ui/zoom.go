@@ -73,7 +73,18 @@ func (rt *engine) pixels(w, h, scale float32) (int, int) {
 	if rt.zoomed() {
 		w, h, scale = rt.host.size()
 	}
-	return int(math.Ceil(float64(w * scale))), int(math.Ceil(float64(h * scale)))
+	return pixelExtent(w, scale), pixelExtent(h, scale)
+}
+
+// pixelExtent converts a surface extent in DIPs to whole device pixels,
+// rounding rather than ceiling so float32 representation noise at fractional
+// scales (e.g. 90%, 110%, 125% browser zoom or Windows DPI) does not add an
+// extra 1px column/row.
+func pixelExtent(dips, scale float32) int {
+	if dips <= 0 || scale <= 0 {
+		return 0
+	}
+	return max(int(math.Round(float64(dips)*float64(scale))), 1)
 }
 
 // fromWindow maps a surface event from the window's DIPs to the
