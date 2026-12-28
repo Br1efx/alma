@@ -733,6 +733,37 @@ func (a *Agent) finishRunLocked(ctx context.Context, run *jsonx.Object, status s
 		skipReport("quiet", false)
 		return
 	}
+	// Board follow-up hard gate: decouple background follow-up from chat reporting
+	// and system/phone notifications.
+	var bp *jsonx.Object
+	if o, ok := jsonx.AsObject(run.Val("boardPolicy")); ok {
+		bp = o
+	}
+	boardNotifyMuted := false
+	if bp != nil {
+		reportMode := sv(bp, "reportMode")
+		notifyMode := sv(bp, "notifyMode")
+		batchSettled := bp.Val("batchSettled") == true
+		blocked := bp.Val("blocked") == true
+		if status != "failed" && !blocked {
+			if reportMode == "silent" {
+				skipReport("board_report_silent", false)
+				return
+			}
+			if reportMode == "batch" && !batchSettled {
+				skipReport("board_report_batch_pending", false)
+				return
+			}
+		}
+		switch notifyMode {
+		case "off":
+			boardNotifyMuted = true
+		case "blocked_and_batch":
+			if !blocked && status != "failed" && !batchSettled {
+				boardNotifyMuted = true
+			}
+		}
+	}
 	run.Set("reportStatus", "queued")
 	run.Delete("reportSkipReason")
 	title := jsonx.ToString(run.Val("title"))
@@ -759,13 +790,26 @@ func (a *Agent) finishRunLocked(ctx context.Context, run *jsonx.Object, status s
 		}
 	}
 	meta := herdrMeta(obj("type", "message", "runId", rid, "kind", run.Val("kind"), "jobId?", jsonx.ToString(run.Val("jobId")), "botId?", sv(run, "botId"), "status", status, "title", run.Val("title"), "threadId", run.Val("threadId")), run.Val("herdr"))
+	if bp != nil {
+		meta.Set("boardId", sv(bp, "boardId"))
+		meta.Set("cardId", sv(bp, "cardId"))
+		meta.Set("boardReportMode", sv(bp, "reportMode"))
+		meta.Set("boardNotifyMode", sv(bp, "notifyMode"))
+		if boardNotifyMuted {
+			meta.Set("boardNotifyMuted", true)
+		}
+	}
 	pushTitle := sv(run, "botName")
 	if pushTitle == "" {
 		pushTitle = "Alma"
 	}
+	var push *jsonx.Object
+	if !boardNotifyMuted {
+		push = obj("title", pushTitle, "body", Clip(said, 140))
+	}
 	// A bot ask or bot herdr follow-up reports back to its own conversation
 	// (reportThreadId), not into the main conversation (Discord: jujuxia).
-	a.notifyToLocked(ctx, reportTo, said, meta, obj("title", pushTitle, "body", Clip(said, 140)), "run:"+jsonx.ToString(rid), run.Val("replyTo"))
+	a.notifyToLocked(ctx, reportTo, said, meta, push, "run:"+jsonx.ToString(rid), run.Val("replyTo"))
 }
 
 // speaksCJKLocked: Settings → General → Language when it names one, else
@@ -879,6 +923,12 @@ func (a *Agent) tellMilestoneLocked(ctx context.Context, run *jsonx.Object, line
 	if run.Val("kind") != "dispatch" || !a.settingsLocked().ReportResults || a.mainThreadIDLocked(ctx) == "" {
 		return
 	}
+	if bp, ok := jsonx.AsObject(run.Val("boardPolicy")); ok {
+		rm := sv(bp, "reportMode")
+		if rm == "silent" || (rm == "batch" && bp.Val("batchSettled") != true) {
+			return
+		}
+	}
 	nowMs := float64(a.now().UnixMilli())
 	if nv(run, "told") >= milestonesPerRun || nowMs-nv(run, "toldAt") < float64(milestoneGap.Milliseconds()) {
 		return
@@ -906,6 +956,9 @@ type DispatchInput struct {
 	// Multi-bot metadata (optional): binds this background run to a specific
 	// bot profile and optionally to a Bot Room Goal Blackboard task.
 	BotID, BotName, RoomThreadID, GoalTaskID, ReportThreadID string
+	// BoardPolicy (optional): structured follow/report/notify policy for board
+	// card follow-up runs.
+	BoardPolicy *jsonx.Object
 }
 
 // Dispatch is dispatch(): a new work thread for a big job.
@@ -1005,6 +1058,9 @@ func (a *Agent) dispatchLocked(ctx context.Context, in DispatchInput) (*jsonx.Ob
 	}
 	if in.ReportThreadID != "" {
 		fields.Set("reportThreadId", in.ReportThreadID)
+	}
+	if in.BoardPolicy != nil {
+		fields.Set("boardPolicy", in.BoardPolicy)
 	}
 	run := a.newRunLocked(fields)
 	runID := sv(run, "id")
@@ -1323,6 +1379,38 @@ func (a *Agent) dropApprovalsLocked(ctx context.Context, run *jsonx.Object) {
 	}
 }
 
+// BoardWatchPolicy is the live board policy snapshot attached to a herdr stop.
+type BoardWatchPolicy struct {
+	BoardID      string
+	BoardName    string
+	CardID       string
+	CardTitle    string
+	FollowMode   string
+	FollowBotID  string
+	ReportMode   string
+	NotifyMode   string
+	BatchSettled bool
+	Blocked      bool
+}
+
+func (p *BoardWatchPolicy) json() *jsonx.Object {
+	if p == nil {
+		return nil
+	}
+	return obj(
+		"boardId?", p.BoardID,
+		"boardName?", p.BoardName,
+		"cardId?", p.CardID,
+		"cardTitle?", p.CardTitle,
+		"followMode?", p.FollowMode,
+		"followBotId?", p.FollowBotID,
+		"reportMode?", p.ReportMode,
+		"notifyMode?", p.NotifyMode,
+		"batchSettled", p.BatchSettled,
+		"blocked", p.Blocked,
+	)
+}
+
 // HerdrWatch is the stopped herdr chat (watch.ts HerdrTaskStop.watch).
 type HerdrWatch struct {
 	ThreadID, PaneID, WorkspaceID, Workspace, Task string
@@ -1330,9 +1418,10 @@ type HerdrWatch struct {
 	StartedAt float64
 	ProjectID string
 	// Multi-bot ownership (optional): when set, the follow-up runs under BotID
-	// (and RoomThreadID for a Bot Room) and reports back to ThreadID instead of
-	// the default Personal Agent main thread.
-	BotID, BotName, RoomThreadID, Model string
+	// (and RoomThreadID for a Bot Room) and reports back to ReportThreadID /
+	// ThreadID instead of the default Personal Agent main thread.
+	BotID, BotName, RoomThreadID, ReportThreadID, Model string
+	BoardPolicy                                         *BoardWatchPolicy
 }
 
 // HerdrStopped is herdrStopped; brief is watch.ts stopBrief(stop), made by Node.
@@ -1343,13 +1432,19 @@ func (a *Agent) HerdrStopped(ctx context.Context, brief string, w HerdrWatch, co
 	isBotWatch := w.BotID != "" || w.RoomThreadID != ""
 	targetThread := main
 	if isBotWatch {
-		if w.ThreadID == "" || a.host == nil || !a.host.ThreadExists(ctx, w.ThreadID) {
+		targetThread = w.ReportThreadID
+		if targetThread == "" {
+			targetThread = w.ThreadID
+		}
+		if targetThread == "" || a.host == nil || !a.host.ThreadExists(ctx, targetThread) {
 			return nil
 		}
-		targetThread = w.ThreadID
 	} else {
 		if main == "" || w.ThreadID != main {
 			return nil
+		}
+		if w.ReportThreadID != "" {
+			targetThread = w.ReportThreadID
 		}
 	}
 	lines := []string{brief}
@@ -1363,18 +1458,25 @@ func (a *Agent) HerdrStopped(ctx context.Context, brief string, w HerdrWatch, co
 		lines = append(lines, "", ConversationFileNote(contextFile, what))
 	}
 	herdr := obj("paneId", w.PaneID, "workspaceId?", w.WorkspaceID)
+	bp := w.BoardPolicy.json()
 	// All of it is Alma's own brief: the thread shows it as a system note.
 	task := SystemReminder(lines...)
 	var run *jsonx.Object
 	var err error
+	reportTo := w.ReportThreadID
+	if reportTo == "" && targetThread != main {
+		reportTo = targetThread
+	}
 	// Every stop of one follow is looked at in one thread (Discord: lioders).
 	if prev := a.followUpRunLocked(ctx, w, targetThread); prev != nil {
+		if bp != nil {
+			prev.Set("boardPolicy", bp)
+		}
+		if reportTo != "" {
+			prev.Set("reportThreadId", reportTo)
+		}
 		run, err = a.followUpAgainLocked(ctx, prev, task)
 	} else {
-		reportTo := ""
-		if targetThread != main {
-			reportTo = targetThread
-		}
 		run, err = a.dispatchLocked(ctx, DispatchInput{
 			Title:          Clip("herdr · "+w.Workspace, 60),
 			Task:           task,
@@ -1388,12 +1490,16 @@ func (a *Agent) HerdrStopped(ctx context.Context, brief string, w HerdrWatch, co
 			BotName:        w.BotName,
 			RoomThreadID:   w.RoomThreadID,
 			ReportThreadID: reportTo,
+			BoardPolicy:    bp,
 		})
 	}
 	if err == nil {
 		return run.Clone()
 	}
 	log.Printf("[Personal] herdr follow-up failed: %v", err)
+	if w.BoardPolicy != nil && w.BoardPolicy.ReportMode == "silent" && !w.BoardPolicy.Blocked {
+		return nil
+	}
 	said := "The herdr chat in “" + w.Workspace + "” stopped; it may be waiting on you."
 	if a.speaksCJKLocked(ctx, w.Task) {
 		said = "「" + w.Workspace + "」里的 herdr 对话停下了，可能在等你回答，去看一眼？"
@@ -1402,11 +1508,24 @@ func (a *Agent) HerdrStopped(ctx context.Context, brief string, w HerdrWatch, co
 	if pushTitle == "" {
 		pushTitle = "Alma"
 	}
-	reportTo := ""
-	if targetThread != main {
-		reportTo = targetThread
+	var push *jsonx.Object
+	notifyMuted := false
+	if w.BoardPolicy != nil {
+		switch w.BoardPolicy.NotifyMode {
+		case "off":
+			notifyMuted = true
+		case "blocked_and_batch":
+			notifyMuted = !w.BoardPolicy.Blocked && !w.BoardPolicy.BatchSettled
+		}
 	}
-	a.notifyToLocked(ctx, reportTo, said, herdrMeta(obj("type", "message", "status", "progress", "title", w.Workspace, "botId?", w.BotID), herdr), obj("title", pushTitle, "body", Clip(said, 140)), "", nil)
+	if !notifyMuted {
+		push = obj("title", pushTitle, "body", Clip(said, 140))
+	}
+	meta := herdrMeta(obj("type", "message", "status", "progress", "title", w.Workspace, "botId?", w.BotID), herdr)
+	if notifyMuted {
+		meta.Set("boardNotifyMuted", true)
+	}
+	a.notifyToLocked(ctx, reportTo, said, meta, push, "", nil)
 	return nil
 }
 

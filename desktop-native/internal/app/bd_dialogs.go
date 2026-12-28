@@ -165,6 +165,9 @@ func bdStepper(c *ui.Context, p *theme.Palette, key string, v *int, minV, maxV i
 
 func (a *App) bdOpenNewBoard() {
 	st := a.bdSt()
+	if !a.bots.loaded && !a.bots.loading {
+		a.botsRefresh()
+	}
 	st.form = bdForm{parallel: bdDefaultParallel, place: a.bdHere(st).place()}
 	st.newBoard, st.settings = true, false
 }
@@ -175,7 +178,19 @@ func (a *App) bdOpenSettings() {
 	if bd == nil {
 		return
 	}
-	st.form = bdForm{name: bd.Name, place: bdPlaceOf(bd.Workspace, bd.SpaceDir, bd.Cwd), agent: bd.Agent, model: bd.Model, parallel: bd.Parallel, pause: bd.Pause, follow: bd.Follow, archiveDone: bd.ArchiveDone, worktrees: bd.Worktrees, project: bd.ProjectDir != ""}
+	if !a.bots.loaded && !a.bots.loading {
+		a.botsRefresh()
+	}
+	fm := bd.FollowMode
+	if fm == "" && bd.Follow && (bd.EffectivePolicy == nil || bd.EffectivePolicy.FollowSource == "board") {
+		fm = bdFollowPersonal
+	}
+	st.form = bdForm{
+		name: bd.Name, place: bdPlaceOf(bd.Workspace, bd.SpaceDir, bd.Cwd), agent: bd.Agent, model: bd.Model,
+		parallel: bd.Parallel, pause: bd.Pause, follow: bd.Follow,
+		followMode: fm, followBotID: bd.FollowBotID, reportMode: bd.ReportMode, notifyMode: bd.NotifyMode,
+		archiveDone: bd.ArchiveDone, worktrees: bd.Worktrees, project: bd.ProjectDir != "",
+	}
 	bdFillVerifyForm(&st.form, bd.Verify, bd.Autopilot, bd.WorktreeBase, "")
 	bdIssuesForm(&st.form, bd.Issues)
 	bdProjectForm(&st.form, bd.ProjectSync)
@@ -187,7 +202,19 @@ func (a *App) bdOpenSettings() {
 // existing one, and never as true without a place to find the project by.
 func bdBoardBody(f *bdForm, name string, creating, wasProject bool) map[string]any {
 	model := strings.TrimSpace(f.model)
-	body := map[string]any{"name": name, "workspace": "", "cwd": "", "agent": f.agent, "model": model, "parallel": f.parallel, "pause": strings.TrimSpace(f.pause), "follow": f.follow, "archiveDone": f.archiveDone, "worktrees": f.worktrees}
+	fm := strings.TrimSpace(f.followMode)
+	fb := strings.TrimSpace(f.followBotID)
+	if fm != bdFollowBot {
+		fb = ""
+	}
+	rm := strings.TrimSpace(f.reportMode)
+	nm := strings.TrimSpace(f.notifyMode)
+	body := map[string]any{
+		"name": name, "workspace": "", "cwd": "", "agent": f.agent, "model": model,
+		"parallel": f.parallel, "pause": strings.TrimSpace(f.pause),
+		"followMode": fm, "followBotId": fb, "reportMode": rm, "notifyMode": nm,
+		"archiveDone": f.archiveDone, "worktrees": f.worktrees,
+	}
 	hasPlace := strings.TrimSpace(f.place) != ""
 	if creating {
 		delete(body, "workspace")
@@ -199,6 +226,18 @@ func bdBoardBody(f *bdForm, name string, creating, wasProject bool) map[string]a
 		}
 		if model != "" {
 			body["model"] = model
+		}
+		if fm == "" {
+			delete(body, "followMode")
+		}
+		if fb == "" {
+			delete(body, "followBotId")
+		}
+		if rm == "" {
+			delete(body, "reportMode")
+		}
+		if nm == "" {
+			delete(body, "notifyMode")
 		}
 		if f.project && hasPlace {
 			body["project"] = true
@@ -353,10 +392,11 @@ func (a *App) bdBoardDialog(c *ui.Context, p *theme.Palette) {
 								}
 							})
 						}
-						sRow(c, p, i18n.T("board.follow", "Personal agent follows"), i18n.T("board.dlg.followDesc", "Track progress and report updates"), func() {
-							if cmpSwitch(c, p, i18n.T("board.follow", "Personal agent follows"), f.follow, false) {
-								f.follow = !f.follow
-							}
+					})
+
+					sGroup(c, p, i18n.T("board.policy.followOwner", "Follow-up owner"), func() {
+						ui.Column(c).Padding(sgRowPadY, sgCardPadX).Gap(10).Children(func() {
+							a.bdPolicyFields(c, p, "bd-pol", f, st.board(), false)
 						})
 					})
 
@@ -551,8 +591,16 @@ func (a *App) bdOpenCard(id string) {
 	if cd == nil {
 		return
 	}
+	if !a.bots.loaded && !a.bots.loading {
+		a.botsRefresh()
+	}
 	st.detail, st.detFor = id, id
-	st.detForm = bdForm{name: cd.Title, body: cd.Body, place: bdPlaceOf(cd.Workspace, cd.SpaceDir, cd.Cwd), agent: cd.Agent, model: cd.Model, effort: cd.ReasoningEffort}
+	st.detForm = bdForm{
+		name: cd.Title, body: cd.Body, place: bdPlaceOf(cd.Workspace, cd.SpaceDir, cd.Cwd),
+		agent: cd.Agent, model: cd.Model, effort: cd.ReasoningEffort,
+		followMode: cd.FollowMode, followBotID: cd.FollowBotID,
+		reportMode: cd.ReportMode, notifyMode: cd.NotifyMode,
+	}
 	bdFillVerifyForm(&st.detForm, cd.Verify, cd.Autopilot, cd.WorktreeBase, cd.WorktreeMode)
 	st.note, st.noteOn = "", false
 	st.detEdit, st.detFocus, st.detFocused = false, false, false // bd_text.go: it opens rendered
@@ -594,6 +642,23 @@ func (st *bdState) cardEdits(cd *bdCard) map[string]any {
 	}
 	if pol := bdFormAutopilotPolicy(f); pol != nil {
 		m["autopilot"] = pol
+	}
+	fm := strings.TrimSpace(f.followMode)
+	fb := strings.TrimSpace(f.followBotID)
+	if fm != bdFollowBot {
+		fb = ""
+	}
+	if fm != cd.FollowMode {
+		m["followMode"] = fm
+	}
+	if fb != cd.FollowBotID {
+		m["followBotId"] = fb
+	}
+	if rm := strings.TrimSpace(f.reportMode); rm != cd.ReportMode {
+		m["reportMode"] = rm
+	}
+	if nm := strings.TrimSpace(f.notifyMode); nm != cd.NotifyMode {
+		m["notifyMode"] = nm
 	}
 	return m
 }
@@ -763,6 +828,11 @@ func (a *App) bdCardDialog(c *ui.Context, p *theme.Palette) {
 					})
 				})
 				a.bdEffortField(c, p, "bd-det-effort", f, true)
+				sGroup(c, p, "", func() {
+					ui.Column(c).Padding(sgRowPadY, sgCardPadX).Gap(10).Children(func() {
+						a.bdPolicyFields(c, p, "bd-det-pol", f, st.board(), true)
+					})
+				})
 				a.bdVerifyAutopilotGroups(c, p, st, f, "bd-det", a.bdPlaceCwd(f, true), cd.BoardID)
 			})
 		})

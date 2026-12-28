@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/board"
 	"github.com/yetone/alma/server-go/internal/bots"
 	"github.com/yetone/alma/server-go/internal/cronops"
 	"github.com/yetone/alma/server-go/internal/herdr"
@@ -111,7 +112,6 @@ func (s *Server) herdrFollowerMeta(thread string) (follower, botID, roomThreadID
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	main := ""
 	if a := s.personalAgentNow(); a != nil {
 		main = a.MainThreadID(ctx)
@@ -208,7 +208,9 @@ func (s *Server) herdrFollowerMeta(thread string) (follower, botID, roomThreadID
 }
 
 // herdrTaskStopped is onTaskStopped: the conversation is written for the
-// agent to read, and the stop is handed to the Personal Agent or owning Bot.
+// agent to read, and the stop is handed to the Personal Agent or owning Bot
+// (or to the designated bot when the pane belongs to a board configured with
+// followMode="bot").
 func (s *Server) herdrTaskStopped(stop herdr.TaskStop) {
 	if stop.Watch == nil {
 		return
@@ -220,43 +222,88 @@ func (s *Server) herdrTaskStopped(stop herdr.TaskStop) {
 	}
 	botID := str("botId")
 	roomThreadID := str("roomThreadId")
-	a := s.personalAgentNow()
-	if a == nil && (botID != "" || roomThreadID != "") {
-		a = s.ensurePersonalAgentForBots()
-	}
-	if a == nil {
-		return
-	}
+	thread := str("threadId")
+	paneID := str("paneId")
+	started, _ := w.Val("startedAt").(float64)
+	brief := herdr.StopBrief(stop)
+
 	ctx, cancel := context.WithTimeout(context.Background(), herdrStopTimeout)
 	defer cancel()
-	thread := str("threadId")
-	file := s.herdrContextFile(ctx, thread)
-	started, _ := w.Val("startedAt").(float64)
 
-	botName := ""
-	botModel := ""
-	if botID != "" && s.Bots != nil {
-		if b, _ := s.Bots.Registry.GetBot(ctx, botID); b != nil {
-			botName = b.Name
-			if b.Model != nil && *b.Model != "" {
-				botModel = *b.Model
-			}
-		}
-	}
-
-	a.HerdrStopped(ctx, herdr.StopBrief(stop), personal.HerdrWatch{
+	watch := personal.HerdrWatch{
 		ThreadID:     thread,
-		PaneID:       str("paneId"),
+		PaneID:       paneID,
 		WorkspaceID:  str("workspaceId"),
 		Workspace:    str("workspace"),
 		Task:         str("task"),
 		StartedAt:    started,
 		ProjectID:    str("projectId"),
 		BotID:        botID,
-		BotName:      botName,
 		RoomThreadID: roomThreadID,
-		Model:        botModel,
-	}, file)
+	}
+	contextThread := thread
+	if s.boards != nil && paneID != "" {
+		if pp, ok := s.boards.PolicyForPane(paneID); ok {
+			blocked := stop.Status == "blocked" || stop.Question != "" || stop.Prompt != nil || stop.TransportError != nil
+			brief = brief + "\n\n" + board.FormatFollowPolicyBrief(pp, blocked)
+			watch.BoardPolicy = &personal.BoardWatchPolicy{
+				BoardID:      pp.BoardID,
+				BoardName:    pp.BoardName,
+				CardID:       pp.CardID,
+				CardTitle:    pp.CardTitle,
+				FollowMode:   pp.Policy.FollowMode,
+				FollowBotID:  pp.Policy.FollowBotID,
+				ReportMode:   pp.Policy.ReportMode,
+				NotifyMode:   pp.Policy.NotifyMode,
+				BatchSettled: pp.Batch.Settled,
+				Blocked:      blocked,
+			}
+			if pp.Policy.FollowMode == board.FollowBot && pp.Policy.FollowBotID != "" && s.Bots != nil {
+				if bot, err := s.Bots.Registry.GetBot(ctx, pp.Policy.FollowBotID); err == nil && bot != nil {
+					if dm, err := s.ensureBotDMThread(ctx, bot); err == nil && dm != "" {
+						watch.BotID = bot.ID
+						watch.BotName = bot.Name
+						watch.RoomThreadID = ""
+						watch.ReportThreadID = dm
+						if bot.Model != nil && *bot.Model != "" {
+							watch.Model = *bot.Model
+						}
+						contextThread = dm
+					}
+				}
+			}
+		}
+	}
+
+	a := s.personalAgentNow()
+	if a == nil && (watch.BotID != "" || watch.RoomThreadID != "") {
+		a = s.ensurePersonalAgentForBots()
+	}
+	if a == nil {
+		return
+	}
+
+	if watch.BotID == "" && watch.RoomThreadID == "" && thread != "" && s.Bots != nil {
+		if main := a.MainThreadID(ctx); thread != main {
+			if bid := s.routineThreadBot(ctx, thread); bid != "" {
+				watch.BotID = bid
+				watch.ReportThreadID = thread
+			}
+		}
+	}
+	if watch.BotID != "" && (watch.BotName == "" || watch.Model == "") && s.Bots != nil {
+		if b, _ := s.Bots.Registry.GetBot(ctx, watch.BotID); b != nil {
+			if watch.BotName == "" {
+				watch.BotName = b.Name
+			}
+			if watch.Model == "" && b.Model != nil && *b.Model != "" {
+				watch.Model = *b.Model
+			}
+		}
+	}
+
+	file := s.herdrContextFile(ctx, contextThread)
+	a.HerdrStopped(ctx, brief, watch, file)
 }
 
 // herdrAutoFailover executes an automatic Herdr-to-Herdr handoff when a

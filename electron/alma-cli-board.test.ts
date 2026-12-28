@@ -45,6 +45,8 @@ async function fakeAlma(): Promise<{ url: string; paths: string[]; bodies: Recor
         if (p === `/api/boards/${board.id}/issues/sync`) return res.end(JSON.stringify({ board: synced }));
         if (p === `/api/boards/cards/${card.id}/issue`) return res.end(JSON.stringify({ card: linked }));
         if (req.method === 'PATCH' && p === `/api/boards/${board.id}`) return res.end(JSON.stringify({ board: synced }));
+        if (p === '/api/boards/policy') return res.end(JSON.stringify({ defaults: { followMode: 'personal', reportMode: 'batch', notifyMode: 'blocked_and_batch' } }));
+        if (req.method === 'PATCH' && p === `/api/boards/cards/${card.id}`) return res.end(JSON.stringify({ card: { ...card, notifyMode: 'off', effectivePolicy: { followMode: 'personal', reportMode: 'batch', notifyMode: 'off', followSource: 'global', reportSource: 'global', notifySource: 'card' } } }));
         if (p === '/api/boards') return res.end(JSON.stringify({ boards: [board] }));
         if (p === `/api/boards/${board.id}` || p === '/api/boards/Alma') return res.end(JSON.stringify({ board, cards: [card] }));
         if (p === `/api/boards/cards/${card.id}`) return res.end(JSON.stringify({ card, board }));
@@ -193,5 +195,31 @@ describe('alma board autopilot commands', () => {
         expect(l.code).toBe(0);
         expect(l.stdout).toContain('Landed alma/c_fa1gcb-t1 via merge');
         expect(alma.bodies.at(-1)).toMatchObject({ strategy: 'merge', markDone: true });
+    });
+});
+
+describe('alma board policy options', () => {
+    it('policy --json returns global board defaults', async () => {
+        const alma = await fakeAlma();
+        const r = await run(alma.url, 'policy', '--json');
+        expect(r.code).toBe(0);
+        expect(JSON.parse(r.stdout)).toEqual({
+            defaults: { followMode: 'personal', reportMode: 'batch', notifyMode: 'blocked_and_batch' },
+        });
+    });
+
+    it('set and edit send decoupled follow/report/notify policy fields', async () => {
+        const alma = await fakeAlma();
+        const r1 = await run(alma.url, 'set', board.id, '--follow-mode', 'bot', '--follow-bot', 'qa', '--report-mode', 'batch', '--notify-mode', 'blocked_and_batch');
+        expect(r1.code).toBe(0);
+        expect(alma.bodies[0]).toMatchObject({
+            followMode: 'bot',
+            followBotId: 'qa',
+            reportMode: 'batch',
+            notifyMode: 'blocked_and_batch',
+        });
+        const r2 = await run(alma.url, 'edit', card.id, '--notify-mode', 'off');
+        expect(r2.code).toBe(0);
+        expect(alma.bodies[1]).toMatchObject({ notifyMode: 'off' });
     });
 });

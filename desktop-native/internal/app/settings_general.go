@@ -148,6 +148,7 @@ func (a *App) settingsGeneral(c *ui.Context, p *theme.Palette) {
 			// settings_agent_skills.go: one check per skill under it (Discord: royce).
 			s.agentSkillsRow(c, p, mac && !a.rcRemote())
 			s.d1HerdrNotifyRows(c, p) // d1_herdr_notify.go
+			a.bdGlobalPolicyRows(c, p) // bd_notify.go: default board follow / report / notify policy
 			s.toggleRow(c, p, "settings-general-keep-awake", "general.keepAwakeWhileAgentsWork",
 				T("settings.general.keepAwake", "Keep the computer awake while agents work"), "", false) // ux22_awake.go
 			s.toggleRow(c, p, "settings-general-auto-resume-limit", "general.autoResumeUsageLimit",

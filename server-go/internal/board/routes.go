@@ -129,6 +129,10 @@ func (s *Service) Register(r *router.Registry, group string) {
 	route(http.MethodGet, "/api/boards/cards/:cardId", func(req *http.Request, _ *jsonx.Object) (any, error) {
 		return s.CardWithBoard(router.Param(req, "cardId"))
 	})
+	// Global board follow/report/notify defaults.
+	route(http.MethodGet, "/api/boards/policy", func(*http.Request, *jsonx.Object) (any, error) {
+		return wrap("defaults", s.Defaults().JSON(), nil)
+	})
 	// The card a herdr chat works on: { card: null, board: null } for a chat no card started.
 	route(http.MethodGet, "/api/boards/by-pane/:paneId", func(req *http.Request, _ *jsonx.Object) (any, error) {
 		return s.ByPane(router.Param(req, "paneId")), nil

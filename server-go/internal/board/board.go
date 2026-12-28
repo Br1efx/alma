@@ -76,6 +76,10 @@ type Board struct {
 	Parallel    int
 	Pause       string
 	Follow      bool
+	FollowMode  string
+	FollowBotID string
+	ReportMode  string
+	NotifyMode  string
 	ArchiveDone *bool
 	// Worktrees: each card starts in a git worktree and branch of its own.
 	Worktrees *bool
@@ -162,6 +166,10 @@ type Card struct {
 	ComputerID      string
 	Verify          *autopilot.VerifySpec
 	Autopilot       *autopilot.Policy
+	FollowMode      string
+	FollowBotID     string
+	ReportMode      string
+	NotifyMode      string
 	Chat            *Chat
 	LastReply       *string
 	Error           *string
@@ -660,6 +668,7 @@ type Run struct {
 	Workspace, Cwd, Agent, Model *string
 	// Worktree: it runs in a git worktree of its own (Board.Worktrees).
 	Worktree bool
+	Policy   *EffectivePolicy
 }
 
 func pick(run *string, vals ...string) string {
@@ -707,6 +716,9 @@ func CardPrompt(c *Card, b *Board, cards []*Card, column string, run Run) string
 			vLine += " (do NOT modify frozen paths: " + strings.Join(v.FrozenPaths, ", ") + ")"
 		}
 		lines = append(lines, vLine+".")
+	}
+	if run.Policy != nil {
+		lines = append(lines, "Board policy: "+run.Policy.PromptSummary()+".")
 	}
 	var others []*Card
 	for _, o := range cards {

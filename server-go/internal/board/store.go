@@ -34,7 +34,12 @@ func (b *Board) json() *jsonx.Object {
 	o.Set("follow", b.Follow)
 	o.Set("createdAt", b.CreatedAt)
 	o.Set("updatedAt", b.UpdatedAt)
-	for _, f := range [][2]string{{"workspace", b.Workspace}, {"workspaceFolder", b.WorkspaceFolder}, {"cwd", b.Cwd}, {"agent", b.Agent}, {"model", b.Model}} {
+	for _, f := range [][2]string{
+		{"workspace", b.Workspace}, {"workspaceFolder", b.WorkspaceFolder}, {"cwd", b.Cwd},
+		{"agent", b.Agent}, {"model", b.Model},
+		{"followMode", b.FollowMode}, {"followBotId", b.FollowBotID},
+		{"reportMode", b.ReportMode}, {"notifyMode", b.NotifyMode},
+	} {
 		if f[1] != "" {
 			o.Set(f[0], f[1])
 		}
@@ -140,6 +145,8 @@ func (c *Card) fields(view bool) *jsonx.Object {
 		{"agent", c.Agent}, {"model", c.Model}, {"reasoningEffort", c.ReasoningEffort},
 		{"worktreeMode", c.WorktreeMode}, {"worktreePath", c.WorktreePath}, {"worktreeBase", c.WorktreeBase},
 		{"accountId", c.AccountID}, {"computerId", c.ComputerID},
+		{"followMode", c.FollowMode}, {"followBotId", c.FollowBotID},
+		{"reportMode", c.ReportMode}, {"notifyMode", c.NotifyMode},
 	} {
 		if f[1] != "" {
 			o.Set(f[0], f[1])
@@ -243,6 +250,7 @@ func (s *Service) load() {
 		b := &Board{
 			ID: str(o, "id"), Name: str(o, "name"), Workspace: str(o, "workspace"), WorkspaceFolder: str(o, "workspaceFolder"), Cwd: str(o, "cwd"), Agent: str(o, "agent"),
 			Model: str(o, "model"), Parallel: int(num(o, "parallel")), Pause: str(o, "pause"), Follow: o.Val("follow") == true,
+			FollowMode: str(o, "followMode"), FollowBotID: str(o, "followBotId"), ReportMode: str(o, "reportMode"), NotifyMode: str(o, "notifyMode"),
 			CreatedAt: str(o, "createdAt"), UpdatedAt: str(o, "updatedAt"), ProjectDir: str(o, "projectDir"),
 		}
 		if a, ok := o.Val("archiveDone").(bool); ok {
@@ -287,6 +295,10 @@ func (s *Service) load() {
 			ComputerID:      str(o, "computerId"),
 			Verify:          verifyFromAny(o.Val("verify")),
 			Autopilot:       autopilotFromAny(o.Val("autopilot")),
+			FollowMode:      str(o, "followMode"),
+			FollowBotID:     str(o, "followBotId"),
+			ReportMode:      str(o, "reportMode"),
+			NotifyMode:      str(o, "notifyMode"),
 			LastReply:       strPtr(o, "lastReply"), Error: strPtr(o, "error"), CreatedAt: str(o, "createdAt"), UpdatedAt: str(o, "updatedAt"),
 			StartedAt: str(o, "startedAt"), FinishedAt: str(o, "finishedAt"),
 		}

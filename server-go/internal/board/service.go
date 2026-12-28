@@ -61,6 +61,12 @@ type Host interface {
 	Archive(paneID string) error
 }
 
+// botFollowHost is an optional Host capability that resolves a bot's DM thread
+// for boards or cards whose followMode is "bot".
+type botFollowHost interface {
+	BotThread(botID string) string
+}
+
 // Options are BoardServiceOptions.
 type Options struct {
 	// File is boards.json; "" keeps them in memory (tests).
@@ -70,6 +76,9 @@ type Options struct {
 	FilesDir string
 	// Host is herdr, nil while it is not set up here.
 	Host func() Host
+	// Defaults returns the global default board follow/report/notify policy
+	// from Settings (nil uses DefaultPolicy).
+	Defaults func() Defaults
 	// NameCard names a card from its details (the tool model), or "".
 	NameCard func(ctx context.Context, details string) (string, error)
 	// Changed: a board (or, with "", the list) changed.
@@ -526,6 +535,120 @@ func (s *Service) needsYou(c *Card, panes map[string]*Pane) bool {
 	return st == "blocked" && c.Column == "doing"
 }
 
+// Defaults returns the active global default follow/report/notify policy.
+func (s *Service) Defaults() Defaults {
+	if s.o.Defaults == nil {
+		return DefaultPolicy()
+	}
+	return NormalizeDefaults(s.o.Defaults())
+}
+
+func (s *Service) boardPolicyLocked(b *Board) EffectivePolicy {
+	return ResolveBoardPolicy(s.Defaults(), b)
+}
+
+func (s *Service) cardPolicyLocked(c *Card) EffectivePolicy {
+	var b *Board
+	if c != nil {
+		b = s.boardOf(c)
+	}
+	return ResolveCardPolicy(s.Defaults(), b, c)
+}
+
+func (s *Service) batchSummaryLocked(b *Board, panes map[string]*Pane) BatchSummary {
+	bs := BatchSummary{BoardID: b.ID, BoardName: b.Name, AutoRun: b.Parallel > 0}
+	starting := 0
+	runnableTodo := 0
+	for _, c := range s.cards {
+		if c.BoardID != b.ID || !s.shown(c) {
+			continue
+		}
+		switch c.Column {
+		case "todo":
+			bs.Todo++
+			if c.Error == nil && !s.starting[c.ID] {
+				runnableTodo++
+			}
+		case "doing":
+			bs.Doing++
+		case "review":
+			bs.Review++
+		case "done":
+			bs.Done++
+		}
+		if s.starting[c.ID] {
+			starting++
+		}
+		if s.needsYou(c, panes) {
+			bs.NeedsYou++
+		}
+	}
+	willAutoRun := b.Parallel > 0 && !PausedAt(b.Pause, s.now()) && runnableTodo > 0
+	bs.Settled = bs.Doing == 0 && starting == 0 && !willAutoRun
+	return bs
+}
+
+// PolicyForPane returns the live effective policy and batch summary for the
+// board card owning paneID.
+func (s *Service) PolicyForPane(paneID string) (PanePolicy, bool) {
+	s.lock()
+	defer s.unlock()
+	s.syncProjects()
+	id := trim(paneID)
+	if id == "" {
+		return PanePolicy{}, false
+	}
+	var best *Card
+	for _, c := range s.cards {
+		if c.Chat == nil || c.Chat.PaneID != id || !s.shown(c) {
+			continue
+		}
+		if best == nil || c.StartedAt > best.StartedAt {
+			best = c
+		}
+	}
+	if best == nil {
+		return PanePolicy{}, false
+	}
+	b := s.boardOf(best)
+	if b == nil {
+		return PanePolicy{}, false
+	}
+	return PanePolicy{
+		BoardID:    b.ID,
+		BoardName:  b.Name,
+		CardID:     best.ID,
+		CardTitle:  best.Title,
+		CardColumn: best.Column,
+		Policy:     s.cardPolicyLocked(best),
+		Batch:      s.batchSummaryLocked(b, s.panes()),
+	}, true
+}
+
+// PolicyForCard returns the live effective policy and batch summary for a card.
+func (s *Service) PolicyForCard(cardID string) (PanePolicy, bool) {
+	s.lock()
+	defer s.unlock()
+	s.syncProjects()
+	c, err := s.findCard(cardID)
+	if err != nil {
+		return PanePolicy{}, false
+	}
+	b := s.boardOf(c)
+	if b == nil {
+		return PanePolicy{}, false
+	}
+	return PanePolicy{
+		BoardID:    b.ID,
+		BoardName:  b.Name,
+		CardID:     c.ID,
+		CardTitle:  c.Title,
+		CardColumn: c.Column,
+		Policy:     s.cardPolicyLocked(c),
+		Batch:      s.batchSummaryLocked(b, s.panes()),
+	}, true
+}
+
 func (s *Service) cardView(c *Card, panes map[string]*Pane) *jsonx.Object {
 	o := c.fields(true)
 	if c.Chat != nil {
@@ -550,26 +673,44 @@ func (s *Service) cardView(c *Card, panes map[string]*Pane) *jsonx.Object {
 		}
 	}
 	o.Set("needsYou", s.needsYou(c, panes))
+	o.Set("effectivePolicy", s.cardPolicyLocked(c).JSON())
 	return o
 }
 
 func (s *Service) boardView(b *Board, panes map[string]*Pane) *jsonx.Object {
-	counts := map[string]int{}
+	bs := s.batchSummaryLocked(b, panes)
+	eff := s.boardPolicyLocked(b)
+	o := b.json()
+	o.Set("follow", eff.FollowMode != FollowOff)
+	o.Set("effectivePolicy", eff.JSON())
+	co := jsonx.NewRecord(5)
+	co.Set("todo", bs.Todo)
+	co.Set("doing", bs.Doing)
+	co.Set("review", bs.Review)
+	co.Set("done", bs.Done)
+	co.Set("needsYou", bs.NeedsYou)
+	o.Set("counts", co)
+	// Per-pane notification policy for active cards so clients can hard-gate
+	// desktop alerts across every board without extra round trips.
+	panePols := jsonx.NewObject()
+	paneCount := 0
 	for _, c := range s.cards {
-		if c.BoardID != b.ID || !s.shown(c) {
+		if c.BoardID != b.ID || !s.shown(c) || c.Column == "done" || c.Chat == nil || c.Chat.PaneID == "" {
 			continue
 		}
-		counts[c.Column]++
-		if s.needsYou(c, panes) {
-			counts["needsYou"]++
-		}
+		ceff := s.cardPolicyLocked(c)
+		pe := jsonx.NewRecord(5)
+		pe.Set("cardId", c.ID)
+		pe.Set("followMode", ceff.FollowMode)
+		pe.Set("reportMode", ceff.ReportMode)
+		pe.Set("notifyMode", ceff.NotifyMode)
+		pe.Set("batchSettled", bs.Settled)
+		panePols.Set(c.Chat.PaneID, pe)
+		paneCount++
 	}
-	o := b.json()
-	co := jsonx.NewRecord(5)
-	for _, k := range []string{"todo", "doing", "review", "done", "needsYou"} {
-		co.Set(k, counts[k])
+	if paneCount > 0 {
+		o.Set("panePolicies", panePols)
 	}
-	o.Set("counts", co)
 	if b.Issues != nil {
 		o.Set("issueRemote", b.Issues.IssueRemote.json())
 	} else if r, ok := s.remoteOf(b); ok {
@@ -743,7 +884,19 @@ func (s *Service) applyBoard(b *Board, in *jsonx.Object) error {
 		if !ok {
 			return bad("follow is true or false")
 		}
-		b.Follow = f
+		if !in.Has("followMode") {
+			b.Follow = f
+			if f {
+				b.FollowMode = FollowPersonal
+				b.FollowBotID = ""
+			} else {
+				b.FollowMode = FollowOff
+				b.FollowBotID = ""
+			}
+		}
+	}
+	if err := s.applyBoardPolicy(b, in); err != nil {
+		return err
 	}
 	if in.Has("archiveDone") {
 		f, ok := in.Val("archiveDone").(bool)
@@ -958,7 +1111,129 @@ func (s *Service) setPlace(c *Card, in *jsonx.Object) error {
 		}
 		c.Autopilot = p
 	}
-	return s.keepFolder(in, c.Workspace, workspace, c.Cwd, &c.WorkspaceFolder)
+	if err := s.keepFolder(in, c.Workspace, workspace, c.Cwd, &c.WorkspaceFolder); err != nil {
+		return err
+	}
+	return s.applyCardPolicy(c, in)
+}
+
+func (s *Service) applyBoardPolicy(b *Board, in *jsonx.Object) error {
+	fm, err := followModeOf(in)
+	if err != nil {
+		return err
+	}
+	fb, err := followBotIDOf(in)
+	if err != nil {
+		return err
+	}
+	rm, err := reportModeOf(in)
+	if err != nil {
+		return err
+	}
+	nm, err := notifyModeOf(in)
+	if err != nil {
+		return err
+	}
+	nextFM, nextFB := b.FollowMode, b.FollowBotID
+	nextFollow := b.Follow
+	if fm.clear {
+		nextFM = ""
+		nextFB = ""
+		nextFollow = false
+	} else if fm.set {
+		nextFM = fm.v
+		switch fm.v {
+		case FollowBot:
+			fb.apply(&nextFB)
+			if nextFB == "" {
+				return bad("followBotId is required when followMode is bot")
+			}
+			nextFollow = true
+		case FollowPersonal:
+			nextFB = ""
+			nextFollow = true
+		case FollowOff:
+			nextFB = ""
+			nextFollow = false
+		}
+	} else if fb.set {
+		nextFB = fb.v
+		if nextFM == "" || nextFM == FollowOff {
+			nextFM = FollowBot
+			nextFollow = true
+		}
+	} else if fb.clear {
+		nextFB = ""
+		if nextFM == FollowBot {
+			nextFM = ""
+			nextFollow = false
+		}
+	}
+	b.FollowMode = nextFM
+	b.FollowBotID = nextFB
+	b.Follow = nextFollow
+	rm.apply(&b.ReportMode)
+	nm.apply(&b.NotifyMode)
+	return nil
+}
+
+func (s *Service) applyCardPolicy(c *Card, in *jsonx.Object) error {
+	fm, err := followModeOf(in)
+	if err != nil {
+		return err
+	}
+	fb, err := followBotIDOf(in)
+	if err != nil {
+		return err
+	}
+	rm, err := reportModeOf(in)
+	if err != nil {
+		return err
+	}
+	nm, err := notifyModeOf(in)
+	if err != nil {
+		return err
+	}
+	nextFM, nextFB := c.FollowMode, c.FollowBotID
+	if fm.clear {
+		nextFM = ""
+		nextFB = ""
+	} else if fm.set {
+		nextFM = fm.v
+		switch fm.v {
+		case FollowBot:
+			fb.apply(&nextFB)
+			effBot := nextFB
+			if effBot == "" {
+				if b := s.boardOf(c); b != nil {
+					effBot = trim(b.FollowBotID)
+				}
+			}
+			if effBot == "" {
+				effBot = s.Defaults().FollowBotID
+			}
+			if effBot == "" {
+				return bad("followBotId is required when followMode is bot")
+			}
+		case FollowPersonal, FollowOff:
+			nextFB = ""
+		}
+	} else if fb.set {
+		nextFB = fb.v
+		if nextFM == "" || nextFM == FollowOff {
+			nextFM = FollowBot
+		}
+	} else if fb.clear {
+		nextFB = ""
+		if nextFM == FollowBot {
+			nextFM = ""
+		}
+	}
+	c.FollowMode = nextFM
+	c.FollowBotID = nextFB
+	rm.apply(&c.ReportMode)
+	nm.apply(&c.NotifyMode)
+	return nil
 }
 
 // nameCard is a title for a card given only details: the tool model's,
@@ -1204,12 +1479,10 @@ func (s *Service) SendCard(id string, in *jsonx.Object, from From) (*jsonx.Objec
 	body := jsonx.NewObject()
 	body.Set("text", SendText(c, s.boardOf(c), note))
 	body.Set("pane", c.Chat.PaneID)
-	thread, needMain := s.followThread(c, from)
+	thread, needMain, botID := s.followTarget(c, from)
 	task := s.followTask(c, note)
 	s.unlock()
-	if needMain {
-		thread = h.MainThread()
-	}
+	thread = resolveFollowThread(h, thread, needMain, botID)
 	if thread != "" {
 		body.Set("thread_id", thread)
 	}
@@ -1242,17 +1515,56 @@ func (s *Service) liveChat(c *Card) *Pane {
 	return nil
 }
 
-// followThread is the conversation that follows the card's chat: the
-// asker's, else (needMain) the main one for a followed board.
-func (s *Service) followThread(c *Card, from From) (thread string, needMain bool) {
-	if from.ThreadID != "" {
-		return from.ThreadID, false
+// followTarget decides which conversation follows the card's chat:
+//   - followMode=bot: the designated bot's DM thread (falling back to main)
+//   - followMode=personal: the caller's thread if given, else main
+//   - followMode=off: explicit board/card off disables following; inherited global
+//     off preserves caller-initiated CLI following (from.ThreadID).
+func (s *Service) followTarget(c *Card, from From) (thread string, needMain bool, botID string) {
+	eff := s.cardPolicyLocked(c)
+	switch eff.FollowMode {
+	case FollowBot:
+		if eff.FollowBotID != "" {
+			return "", true, eff.FollowBotID
+		}
+		return "", true, ""
+	case FollowPersonal:
+		if from.ThreadID != "" {
+			return from.ThreadID, false, ""
+		}
+		if b := s.boardOf(c); b != nil && b.FollowTarget != "" {
+			return b.FollowTarget, false, ""
+		}
+		return "", true, ""
+	default:
+		if eff.FollowSource == SourceBoard || eff.FollowSource == SourceCard {
+			return "", false, ""
+		}
+		if from.ThreadID != "" {
+			return from.ThreadID, false, ""
+		}
+		if b := s.boardOf(c); b != nil && b.FollowTarget != "" {
+			return b.FollowTarget, false, ""
+		}
+		return "", false, ""
 	}
-	b := s.boardOf(c)
-	if b != nil && b.FollowTarget != "" {
-		return b.FollowTarget, false
+}
+
+func resolveFollowThread(h Host, thread string, needMain bool, botID string) string {
+	if botID != "" {
+		if bh, ok := h.(botFollowHost); ok {
+			if bt := trim(bh.BotThread(botID)); bt != "" {
+				return bt
+			}
+		}
 	}
-	return "", b != nil && b.Follow
+	if thread != "" {
+		return thread
+	}
+	if needMain {
+		return h.MainThread()
+	}
+	return ""
 }
 
 func (s *Service) followTask(c *Card, task string) string {
@@ -1260,7 +1572,8 @@ func (s *Service) followTask(c *Card, task string) string {
 	if b := s.boardOf(c); b != nil {
 		name = b.Name
 	}
-	return task + "\n\n(Card " + c.ID + " on the board “" + name + "”. It moves to Review by itself when the chat stops; when the work is done the way the user counts it, `alma board move " + c.ID + " done`.)"
+	eff := s.cardPolicyLocked(c)
+	return task + "\n\n(Card " + c.ID + " on the board “" + name + "”. It moves to Review by itself when the chat stops; when the work is done the way the user counts it, `alma board move " + c.ID + " done`. Board policy: " + eff.PromptSummary() + ".)"
 }
 
 // fail is startCard's fail: the card keeps the error and leaves doing.
@@ -1362,11 +1675,12 @@ func (s *Service) runStart(c *Card, pane string, from From, h Host) (msg string)
 	if wtBase == "" && b != nil {
 		wtBase = b.WorktreeBase
 	}
+	eff := s.cardPolicyLocked(c)
 	if b != nil {
-		run := Run{Workspace: &to.name, Cwd: &to.cwd, Agent: &agent, Model: &model, Worktree: worktree}
+		run := Run{Workspace: &to.name, Cwd: &to.cwd, Agent: &agent, Model: &model, Worktree: worktree, Policy: &eff}
 		if pane != "" {
 			empty := ""
-			run = Run{Model: &empty}
+			run = Run{Model: &empty, Policy: &eff}
 		}
 		prompt = CardPrompt(c, b, s.cardsOf(b.ID, ""), "doing", run)
 	}
@@ -1402,12 +1716,10 @@ func (s *Service) runStart(c *Card, pane string, from From, h Host) (msg string)
 		body.Set("account", c.AccountID)
 	}
 	body.Set("title", clip(c.Title, 60))
-	thread, needMain := s.followThread(c, from)
+	thread, needMain, botID := s.followTarget(c, from)
 	followTask := s.followTask(c, task)
 	s.unlock()
-	if needMain {
-		thread = h.MainThread()
-	}
+	thread = resolveFollowThread(h, thread, needMain, botID)
 	if thread != "" {
 		body.Set("thread_id", thread)
 	}

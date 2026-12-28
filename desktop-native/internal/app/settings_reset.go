@@ -60,6 +60,7 @@ var settingsResetPaths = map[string][]string{
 		minimizeToTrayPath, "general.closeToTray", "general.analyticsEnabled", "general.startMinimized",
 		"general.hideDockIcon", "general.dockIconWithWindows", "general.hideTrayIcon", "general.trayIconStyle", "general.quickChatInjectScreenContext",
 		"general.quickChatClickThroughDefault", "general.chatNotifications", "general.herdrNotifications", "general.notificationSound", "general.notificationsStay", "general.systemNotifications", leadMutePath, leadNeedsYouPath,
+		bdDefaultFollowModePath, bdDefaultFollowBotIDPath, bdDefaultReportModePath, bdDefaultNotifyModePath,
 		"general.translateTo", "general.keepAwakeWhileAgentsWork", "general.herdrSkipPermissions", "general.herdrShowPermissionButton", "general.herdrDefaultAgent",
 		"general.installAgentSkills", "general.herdrEnabled", "general.almaEnabled", "general.herdrRecaps", "general.herdrNewWorkspacesOnTui", "general.autoResumeUsageLimit", hiddenFeaturesPath,
 	},

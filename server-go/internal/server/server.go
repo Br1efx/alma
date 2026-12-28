@@ -2077,11 +2077,18 @@ func New(cfg Config) *Server {
 			if prev != nil {
 				prev(previous, current)
 			}
-			if s.Threads != nil && projectSortUIChanged(previous, current) {
+			if s.Threads != nil && (projectSortUIChanged(previous, current) || boardDefaultsChanged(previous, current)) {
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
 					_ = s.Threads.Broadcast(ctx, "settings_changed", map[string]any{}, nil)
+				}()
+			}
+			if s.Threads != nil && s.boards != nil && boardDefaultsChanged(previous, current) {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = s.Threads.Broadcast(ctx, "board_changed", map[string]any{}, nil)
 				}()
 			}
 		}

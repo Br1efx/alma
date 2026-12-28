@@ -426,6 +426,9 @@ func (a *App) hdsAlert(al herdr.Alert) {
 	if a.leadMutesHerdr(al.HostID, al.PaneID, al.NeedsYou) { // lead_mute.go: a Lead child's
 		return
 	}
+	if a.bdMutesHerdr(al.HostID, al.PaneID, al.NeedsYou) { // bd_notify.go: board notifyMode hard gate
+		return
+	}
 	if !a.hds.gate.Allow(al, focused) {
 		return
 	}

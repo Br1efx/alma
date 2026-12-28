@@ -56,11 +56,17 @@ func (p leadMutePrefs) muted(child, needsYou bool) bool {
 }
 
 // leadChildPushMuted is mobilepush.Sender.Mute: every phone push (reply,
-// question/approval, herdr agent) of a lead child, by the settings above.
+// question/approval, herdr agent) of a lead child, by the settings above,
+// plus the hard gate for board card notification policy.
 // Legion's own pushes speak for the lead and are never muted.
 func (s *Server) leadChildPushMuted(ctx context.Context, c mobilepush.Content) bool {
 	if c.Kind == "legion" || c.ThreadID == "" {
 		return false
+	}
+	if pane, ok := strings.CutPrefix(c.ThreadID, "herdr:"); ok {
+		if s.boardPanePushMuted(pane, mobilepush.Urgent(c)) {
+			return true
+		}
 	}
 	p := s.leadMutePrefs(ctx)
 	if !p.Mute {
@@ -71,6 +77,19 @@ func (s *Server) leadChildPushMuted(ctx context.Context, c mobilepush.Content) b
 		return false
 	}
 	return p.muted(s.isLeadChildRef(ctx, c.ThreadID), needsYou)
+}
+
+// boardPanePushMuted applies the three-layer board notifyMode hard gate
+// (global -> board -> card) for a herdr pane owned by a board card.
+func (s *Server) boardPanePushMuted(paneID string, needsYou bool) bool {
+	if s.boards == nil || strings.TrimSpace(paneID) == "" {
+		return false
+	}
+	pp, ok := s.boards.PolicyForPane(paneID)
+	if !ok {
+		return false
+	}
+	return !pp.Policy.NotifyAllowed(needsYou, pp.Batch.Settled)
 }
 
 func (s *Server) leadMutePrefs(ctx context.Context) leadMutePrefs {

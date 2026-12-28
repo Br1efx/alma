@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf16"
 
@@ -63,6 +64,9 @@ func (s *Server) boardGoRegister(r *router.Registry) {
 	s.boards = board.New(board.Options{
 		File: filepath.Join(dir, "boards.json"),
 		Host: func() board.Host { return boardHost{s, s.herdrRT, s.herdrSvc} },
+		Defaults: func() board.Defaults {
+			return s.boardPolicyDefaults(context.Background())
+		},
 		NameCard: func(_ context.Context, details string) (string, error) {
 			text, err := ask(slice16G162(details, 2000) + threadshttp.TitleLanguageHint([]string{details}))
 			if err != nil {
@@ -310,6 +314,41 @@ func (h boardHost) MainThread() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return a.MainThreadID(ctx)
+}
+
+func (h boardHost) BotThread(botID string) string {
+	if h.s == nil || h.s.Bots == nil || strings.TrimSpace(botID) == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bot, err := h.s.Bots.Registry.GetBot(ctx, botID)
+	if err != nil || bot == nil {
+		return ""
+	}
+	dm, err := h.s.ensureBotDMThread(ctx, bot)
+	if err != nil {
+		log.Printf("[board] bot follow thread for %s: %v", botID, err)
+		return ""
+	}
+	return dm
+}
+
+func (s *Server) boardPolicyDefaults(ctx context.Context) board.Defaults {
+	if s.Settings == nil {
+		return board.DefaultPolicy()
+	}
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	st, err := s.Settings.Stored(c)
+	if err != nil {
+		return board.DefaultPolicy()
+	}
+	return board.DefaultsFromSettings(st)
+}
+
+func boardDefaultsChanged(previous, current *jsonx.Object) bool {
+	return board.DefaultsFromSettings(previous) != board.DefaultsFromSettings(current)
 }
 
 func (h boardHost) Archive(pane string) error {

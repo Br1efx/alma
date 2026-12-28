@@ -46,18 +46,24 @@ type bdBoard struct {
 	Cwd         string   `json:"cwd"`
 	Agent       string   `json:"agent"`
 	Model       string   `json:"model"`
-	Parallel    int      `json:"parallel"`
-	Pause       string   `json:"pause"` // hours auto-run starts nothing, "14:00-18:00, 20:00-02:00"
-	Follow      bool     `json:"follow"`
-	ArchiveDone  bool               `json:"archiveDone"`          // a card moved to Done has its chat archived
-	Worktrees    bool               `json:"worktrees"`            // each card starts in a git worktree of its own
-	WorktreeBase string             `json:"worktreeBase,omitempty"`
-	FollowTarget string             `json:"followTarget,omitempty"`
-	SquadID      string             `json:"squadId,omitempty"`
-	Verify       *bdVerifySpec      `json:"verify,omitempty"`
-	Autopilot    *bdAutopilotPolicy `json:"autopilot,omitempty"`
-	ProjectDir   string             `json:"projectDir,omitempty"` // the project folder whose .alma/boards.json keeps it; "" = Alma's own file
-	Counts       bdCounts           `json:"counts"`
+	Parallel        int                     `json:"parallel"`
+	Pause           string                  `json:"pause"` // hours auto-run starts nothing, "14:00-18:00, 20:00-02:00"
+	Follow          bool                    `json:"follow"`
+	FollowMode      string                  `json:"followMode,omitempty"`
+	FollowBotID     string                  `json:"followBotId,omitempty"`
+	ReportMode      string                  `json:"reportMode,omitempty"`
+	NotifyMode      string                  `json:"notifyMode,omitempty"`
+	EffectivePolicy *bdEffectivePolicy      `json:"effectivePolicy,omitempty"`
+	PanePolicies    map[string]bdPanePolicy `json:"panePolicies,omitempty"`
+	ArchiveDone     bool                    `json:"archiveDone"` // a card moved to Done has its chat archived
+	Worktrees       bool                    `json:"worktrees"`   // each card starts in a git worktree of its own
+	WorktreeBase    string                  `json:"worktreeBase,omitempty"`
+	FollowTarget    string                  `json:"followTarget,omitempty"`
+	SquadID         string                  `json:"squadId,omitempty"`
+	Verify          *bdVerifySpec           `json:"verify,omitempty"`
+	Autopilot       *bdAutopilotPolicy      `json:"autopilot,omitempty"`
+	ProjectDir      string                  `json:"projectDir,omitempty"` // the project folder whose .alma/boards.json keeps it; "" = Alma's own file
+	Counts          bdCounts                `json:"counts"`
 
 	Issues      *bdIssues    `json:"issues,omitempty"`      // its repo's issues come in as cards (bd_issues.go); nil = off
 	IssueRemote *bdIssueRepo `json:"issueRemote,omitempty"` // the repo of its folder whose issues it can sync; nil = none
@@ -334,6 +340,11 @@ type bdCard struct {
 	Verify          *bdVerifySpec      `json:"verify,omitempty"`
 	Autopilot       *bdAutopilotPolicy `json:"autopilot,omitempty"`
 	RunSummary      *bdRunSummary      `json:"runSummary,omitempty"`
+	FollowMode      string             `json:"followMode,omitempty"`
+	FollowBotID     string             `json:"followBotId,omitempty"`
+	ReportMode      string             `json:"reportMode,omitempty"`
+	NotifyMode      string             `json:"notifyMode,omitempty"`
+	EffectivePolicy *bdEffectivePolicy `json:"effectivePolicy,omitempty"`
 	Chat            *bdChat            `json:"chat"`
 	NeedsYou        bool               `json:"needsYou"`
 	LastReply       string             `json:"lastReply"`
@@ -359,6 +370,10 @@ type bdForm struct {
 	parallel                 int
 	pause                    string // bdBoard.Pause
 	follow                   bool
+	followMode               string // "", "off", "personal", "bot"
+	followBotID              string // bot id/slug when followMode == "bot"
+	reportMode               string // "", "per_card", "batch", "silent"
+	notifyMode               string // "", "all", "blocked_and_batch", "off"
 	archiveDone              bool   // bdBoard.ArchiveDone
 	worktrees                bool   // bdBoard.Worktrees
 	worktreeBase             string // optional base ref (e.g. origin/main)

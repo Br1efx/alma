@@ -37,6 +37,10 @@ func (s *Server) herdrAgentPush(a herdr.AgentAlert) {
 	if s.atDesk() {
 		return
 	}
+	// Hard-gate board card alerts by the card/board/global notifyMode policy.
+	if s.boardPanePushMuted(a.PaneID, a.Actions != "done") {
+		return
+	}
 	c := mobilepush.Content{ThreadID: "herdr:" + a.PaneID, Title: a.Title, Body: a.Body, Kind: "agent", Data: [][2]string{{"paneId", a.PaneID}}}
 	// Buttons on the notification (the phone registers these categories).
 	if a.Actions != "" {
