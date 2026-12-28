@@ -23,6 +23,16 @@ func TestSelectArgUsesBackslashes(t *testing.T) {
 	}
 }
 
+func TestExplorerCommandDisablesHandleInheritance(t *testing.T) {
+	cmd := explorerCommand(selectArg(`C:\Temp\report.xlsx`))
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.NoInheritHandles {
+		t.Fatalf("expected NoInheritHandles=true on explorer command, got %+v", cmd.SysProcAttr)
+	}
+	if !strings.HasSuffix(cmd.SysProcAttr.CmdLine, ` /select,"C:\Temp\report.xlsx"`) {
+		t.Fatalf("unexpected CmdLine: %q", cmd.SysProcAttr.CmdLine)
+	}
+}
+
 // A folder, as a path or a file:// URL, opens through explorer.exe; a
 // file, a missing path or a web link goes on to ShellExecute (X: @Cliper_M).
 func TestLocalFolder(t *testing.T) {

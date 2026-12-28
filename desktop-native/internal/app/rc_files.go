@@ -105,6 +105,82 @@ func rcBase(p string) string {
 	return p
 }
 
+// rcSafeLocalName makes a remote basename safe for Windows filesystems:
+// replaces forbidden characters and ASCII controls, strips trailing dots
+// and spaces, and prefixes reserved DOS device names (CON, PRN, AUX, NUL,
+// COM1-9, LPT1-9).
+func rcSafeLocalName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimRight(b.String(), " .")
+	if s == "" || s == "." || s == ".." {
+		return "file"
+	}
+	stem := s
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	if rcWinReservedDevice(stem) {
+		return "_" + s
+	}
+	return s
+}
+
+func rcWinReservedDevice(stem string) bool {
+	switch strings.ToUpper(strings.TrimRight(stem, " ")) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+// rcReplaceLocked reports whether saving to target failed because the
+// existing local cache entry could not be replaced (e.g. Explorer's
+// preview pane or Office holding a lock without FILE_SHARE_DELETE on Windows).
+func rcReplaceLocked(err error, target string) bool {
+	if err == nil {
+		return false
+	}
+	var he *api.Error
+	if errors.As(err, &he) {
+		return false
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return true
+	}
+	if errors.Is(err, os.ErrPermission) {
+		if _, serr := os.Stat(target); serr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	rcShellOpenPath = func(p string) error {
+		if !mygo.App.IsReady() {
+			return nil
+		}
+		return mygo.Shell.OpenPath(p)
+	}
+	rcShellShowInFolder = func(p string) {
+		if !mygo.App.IsReady() {
+			return
+		}
+		mygo.Shell.ShowItemInFolder(p)
+	}
+)
+
 // rcLocalCopy downloads the remote file p into this computer's cache,
 // where the system can open or show it; the same file goes to the same
 // place, so opening it twice does not pile up copies.
@@ -112,26 +188,53 @@ func (a *App) rcLocalCopy(p string) (string, error) { return a.sideLocalCopy(a.r
 
 func (a *App) sideLocalCopy(sd rcSide, p string) (string, error) {
 	sum := sha256.Sum256([]byte(sd.host + "\x00" + p))
-	dir := filepath.Join(os.TempDir(), "alma-remote", hex.EncodeToString(sum[:8]))
+	cacheRoot := filepath.Join(os.TempDir(), "alma-remote")
+	prefix := hex.EncodeToString(sum[:8])
+	dir := filepath.Join(cacheRoot, prefix)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	name := rcBase(p)
-	if name == "" || name == "." || name == ".." {
-		name = "file"
-	}
+	name := rcSafeLocalName(rcBase(p))
 	out := filepath.Join(dir, name)
 	if !sd.remote {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return "", err
 		}
-		return out, os.WriteFile(out, b, 0o600)
+		if err := os.WriteFile(out, b, 0o600); err != nil {
+			if rcReplaceLocked(err, out) {
+				if fresh, merr := os.MkdirTemp(cacheRoot, prefix+"-*"); merr == nil {
+					alt := filepath.Join(fresh, name)
+					if werr := os.WriteFile(alt, b, 0o600); werr == nil {
+						return alt, nil
+					}
+					_ = os.RemoveAll(fresh)
+				}
+			}
+			return "", err
+		}
+		return out, nil
 	}
 	if sd.cl == nil {
 		return "", os.ErrNotExist
 	}
-	return out, sd.cl.DownloadFile(a.ctx, rcAbsURL(sd.cl, p), out)
+	u := rcAbsURL(sd.cl, p)
+	err := sd.cl.DownloadFile(a.ctx, u, out)
+	if err == nil {
+		return out, nil
+	}
+	if (a.ctx == nil || a.ctx.Err() == nil) && rcReplaceLocked(err, out) {
+		if fresh, merr := os.MkdirTemp(cacheRoot, prefix+"-*"); merr == nil {
+			alt := filepath.Join(fresh, name)
+			if ferr := sd.cl.DownloadFile(a.ctx, u, alt); ferr == nil {
+				return alt, nil
+			} else {
+				_ = os.RemoveAll(fresh)
+				return "", ferr
+			}
+		}
+	}
+	return "", err
 }
 
 // rcOpenPath opens the file p in the system's app for it: a remote chat's
@@ -152,7 +255,7 @@ func (a *App) sideOpenPath(sd rcSide, p string) error {
 			a.update(func() { a.sideFileError(sd, p, err) })
 			return
 		}
-		a.update(func() { _ = mygo.Shell.OpenPath(local) })
+		_ = rcShellOpenPath(local)
 	}()
 	return nil
 }
@@ -176,7 +279,7 @@ func (a *App) sideReveal(sd rcSide, p string) {
 			a.update(func() { a.sideFileError(sd, p, err) })
 			return
 		}
-		a.update(func() { mygo.Shell.ShowItemInFolder(local) })
+		rcShellShowInFolder(local)
 	}()
 }
 
@@ -187,7 +290,7 @@ func (a *App) sideFileError(sd rcSide, p string, err error) {
 	if !sd.remote {
 		name = a.rcHostName()
 	}
-	a.showError(fmt.Sprintf(i18n.T("remoteChat.fileFailed", "Couldn't get %[1]q from %[2]s: %[3]v"), rcBase(p), name, err))
+	a.rcRoot().showError(fmt.Sprintf(i18n.T("remoteChat.fileFailed", "Couldn't get %[1]q from %[2]s: %[3]v"), rcBase(p), name, err))
 }
 
 // rcAttachFile sends a file of this computer to the remote chat's

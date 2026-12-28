@@ -388,7 +388,8 @@ func (shell) OpenPath(path string) error {
 }
 
 func (shell) ShowItemInFolder(path string) {
-	_ = startExplorer(selectArg(path))
+	procAllowSetForegroundWindow.Call(^uintptr(0))
+	go func() { _ = startExplorer(selectArg(path)) }()
 }
 
 // localFolder is the folder on this computer a path or file:// URL names,
@@ -426,6 +427,16 @@ func localFolder(target string) string {
 // YunShellExt while BaiduNetdisk.exe is not running) hung there; started
 // this way they load in Explorer only, and Alma waits for nothing.
 func startExplorer(args string) error {
+	cmd := explorerCommand(args)
+	procAllowSetForegroundWindow.Call(^uintptr(0)) // its window comes to the front
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("mygo: cannot open %s: %w", args, err)
+	}
+	go cmd.Wait() // it hands the window to the running shell and exits
+	return nil
+}
+
+func explorerCommand(args string) *exec.Cmd {
 	exe := "explorer.exe"
 	if win := os.Getenv("WINDIR"); win != "" {
 		exe = filepath.Join(win, "explorer.exe")
@@ -433,13 +444,11 @@ func startExplorer(args string) error {
 	cmd := exec.Command(exe)
 	// Explorer reads its command line itself: /select,"C:\a b" must reach
 	// it as written, not re-quoted the way exec quotes arguments.
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + exe + `" ` + args}
-	procAllowSetForegroundWindow.Call(^uintptr(0)) // its window comes to the front
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("mygo: cannot open %s: %w", args, err)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:          `"` + exe + `" ` + args,
+		NoInheritHandles: true,
 	}
-	go cmd.Wait() // it hands the window to the running shell and exits
-	return nil
+	return cmd
 }
 
 // quoteArg is a path as one Explorer argument.

@@ -403,7 +403,7 @@ func (a *App) artRowMenu(c *ui.Context, m *ui.Menu, s *artState, n *api.ArtFileN
 	if webFileUI && !dir && m.Item(webDownloadLabel()).Chosen() {
 		a.webDownloadArtFile(s, n.Path)
 	}
-	if a.artCanReveal(s) && m.Item(artRevealLabel()).Chosen() {
+	if a.artCanReveal(s) && (!dir || !a.artSide(s).remote) && m.Item(artRevealLabel()).Chosen() {
 		a.artRevealInFolder(s, n.Path)
 	}
 	m.Separator()
@@ -432,6 +432,9 @@ var artRevealHook func(string)
 // artRevealInFolder shows s's wsPath/rel in the file manager: a remote
 // chat's or remote herdr pane's file as its fetched copy (artSide).
 func (a *App) artRevealInFolder(s *artState, rel string) {
+	if a.artSide(s).remote && a.artPathIsDir(s, rel) {
+		return
+	}
 	wsPath := s.wsPath
 	if artRevealHook != nil && wsPath != "" {
 		artRevealHook(rcJoin(wsPath, rel))
