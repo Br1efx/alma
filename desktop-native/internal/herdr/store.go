@@ -2124,6 +2124,37 @@ func (s *Store) RefreshAgentsAt(dir string) {
 	s.refreshAgentsQuery(q)
 }
 
+// FolderAgents are the agents installed for folder (on Windows, a WSL path's
+// distro has its own); nil when it can't say. Unlike RefreshAgentsAt, it does
+// not overwrite the host's shared State.Installed.
+func (s *Store) FolderAgents(ctx context.Context, folder string) []AgentKind {
+	if s == nil || s.Backend == nil {
+		return nil
+	}
+	q := ""
+	if folder != "" {
+		q = "?folder=" + url.QueryEscape(folder)
+	}
+	r, err := s.Backend.Get(ctx, "/api/herdr/agents"+q)
+	if err != nil || !r.OK {
+		return nil
+	}
+	l, ok := jobj(r.JSON)["installed"].([]any)
+	if !ok {
+		return nil
+	}
+	kinds := make([]AgentKind, 0, len(l))
+	for _, v := range l {
+		if k, ok := v.(string); ok && k != "" {
+			kinds = append(kinds, AgentKind(k))
+		}
+	}
+	if len(kinds) == 0 {
+		return nil
+	}
+	return kinds
+}
+
 func (s *Store) refreshAgentsQuery(q string) {
 	if s.State().Available != AvailYes {
 		return

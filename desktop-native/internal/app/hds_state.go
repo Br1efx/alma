@@ -282,6 +282,7 @@ type hdsState struct {
 	newWsErr               string
 	newWsStore             *herdr.Store
 	newWsMachine           string      // the ssh computer it is made on; "" for the store's
+	newWsWslAsked          string      // last WSL distro key asked for in this open dialog
 	ssh                    hdsMachines // hds_machines.go
 	newWsDirs              []string    // more folders (hds_folders.go)
 	newWsDirIn             string

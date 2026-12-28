@@ -370,3 +370,180 @@ func TestHdsMachinesFlow(t *testing.T) {
 		t.Errorf("calls %v", box.calls)
 	}
 }
+
+func TestHdsWslDistro(t *testing.T) {
+	for in, want := range map[string]string{
+		`\\wsl.localhost\Ubuntu\home\kinglee\code\hwmall`: "Ubuntu",
+		`\\wsl.localhost\Ubuntu`:                          "Ubuntu",
+		`\\wsl.localhost\Ubuntu\`:                         "Ubuntu",
+		`\\WSL.LOCALHOST\Ubuntu-24.04\home\u`:             "Ubuntu-24.04",
+		`\\wsl$\Debian\srv`:                               "Debian",
+		`//wsl.localhost/Ubuntu/home/u`:                   "Ubuntu",
+		`//wsl$/Arch/home/u`:                              "Arch",
+		`  \\wsl.localhost\Ubuntu\home  `:                 "Ubuntu",
+		`\\wsl.localhost\`:                                "",
+		`\\wsl.localhost`:                                 "",
+		`\\wsl.localhost\\Ubuntu`:                         "",
+		`\\wsl.localhost.example.com\share\a`:             "",
+		`\\server\share\dir`:                              "",
+		`C:\code\app`:                                     "",
+		`/home/kinglee/code`:                              "",
+		"":                                                "",
+	} {
+		if got := hdsWslDistro(in); got != want {
+			t.Errorf("hdsWslDistro(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// New workspace on This computer with a WSL folder asks /api/herdr/agents?folder=
+// for the distro's agents without overwriting the host's shared State.Installed
+// (GitHub: alma#882).
+func TestHdsNewWorkspaceWslAgents(t *testing.T) {
+	const (
+		ubuntuFolder = `\\wsl.localhost\Ubuntu\home\kinglee\code\hwmall`
+		ubuntuOther  = `\\wsl.localhost\Ubuntu\home\kinglee\code\other`
+		debianFolder = `\\wsl$\Debian\srv\app`
+		brokenFolder = `\\wsl.localhost\Broken\home`
+	)
+	var mu sync.Mutex
+	var folderReqs []string
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/herdr/info":
+			_, _ = w.Write([]byte(`{"online":true}`))
+		case "/api/herdr/agents":
+			folder := r.URL.Query().Get("folder")
+			if folder == "" {
+				_, _ = w.Write([]byte(`{"installed":["claude","codex"],"installable":["claude","codex"]}`))
+				return
+			}
+			mu.Lock()
+			folderReqs = append(folderReqs, folder)
+			mu.Unlock()
+			switch folder {
+			case ubuntuFolder:
+				<-gate
+				_, _ = w.Write([]byte(`{"installed":["claude","codex","pi"],"wsl":"Ubuntu"}`))
+			case debianFolder:
+				_, _ = w.Write([]byte(`{"installed":["opencode"],"wsl":"Debian"}`))
+			case brokenFolder:
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				_, _ = w.Write([]byte(`{"installed":["claude","codex"]}`))
+			}
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := New()
+	t.Cleanup(a.Close)
+	updates := make(chan func(), 64)
+	a.post = func(fn func()) { updates <- fn }
+	st := herdr.NewStore(herdr.BackendFor(herdr.LocalHostID, srv.URL, ""))
+	st.Start()
+	t.Cleanup(st.Stop)
+
+	waitInstalled := func() {
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if slices.Equal(st.State().Installed, []herdr.AgentKind{"claude", "codex"}) {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for Windows installed agents; got %v", st.State().Installed)
+	}
+	waitInstalled()
+
+	p := theme.Light()
+	sel := hdsSel{Store: st, State: st.State()}
+	draw := func(c *ui.Context) {
+		sel.State = st.State()
+		ui.Box(c).Fill().Background(p.Background)
+		a.hdsNewWorkspaceDialog(c, p, sel)
+	}
+	tt := ui.NewTester(draw, 560, 520)
+	step := func() {
+		for len(updates) > 0 {
+			(<-updates)()
+		}
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	waitFor := func(desc string, fn func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(3 * time.Millisecond) {
+			if step(); fn() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s; texts=%v", desc, tt.Texts())
+	}
+
+	// Open New workspace on This computer: Windows agents only.
+	a.hdsOpenNewWorkspace(sel)
+	for range 8 {
+		step()
+	}
+	if !tt.HasText("Claude Code") || !tt.HasText("Codex") || tt.HasText("pi") {
+		t.Fatalf("initial Windows Start chips = %v", tt.Texts())
+	}
+
+	// Enter a WSL Ubuntu folder: asks /api/herdr/agents?folder= and holds Create while loading.
+	a.hds.newWsFolder = ubuntuFolder
+	step()
+	if tt.HasText("Claude Code") || tt.HasText("pi") || !tt.HasText("Nothing") {
+		t.Fatalf("while asking WSL agents: %v", tt.Texts())
+	}
+	if err := tt.Click("Create"); err != nil {
+		t.Fatalf("click Create: %v", err)
+	}
+	step()
+	if a.hds.newWsBusy {
+		t.Fatal("created before WSL agents were known")
+	}
+
+	// Server answers with Ubuntu's agents including pi.
+	close(gate)
+	waitFor("Ubuntu WSL agents", func() bool { return tt.HasText("Claude Code") && tt.HasText("Codex") && tt.HasText("pi") })
+	if got := st.State().Installed; !slices.Equal(got, []herdr.AgentKind{"claude", "codex"}) {
+		t.Fatalf("shared State.Installed polluted: %v", got)
+	}
+
+	// Another path inside the same distro reuses the distro's agents without re-querying.
+	a.hds.newWsFolder = ubuntuOther
+	for range 3 {
+		step()
+	}
+	mu.Lock()
+	gotReqs := slices.Clone(folderReqs)
+	mu.Unlock()
+	if !slices.Equal(gotReqs, []string{ubuntuFolder}) {
+		t.Fatalf("folder agent requests = %v, want [%q]", gotReqs, ubuntuFolder)
+	}
+
+	// Picking pi and switching back to a Windows path hides pi and fits newWsAgent back to Windows.
+	a.hds.newWsAgent = "pi"
+	a.hds.newWsFolder = `C:\code\app`
+	step()
+	if tt.HasText("pi") || !tt.HasText("Claude Code") || !tt.HasText("Codex") {
+		t.Fatalf("back on Windows: %v", tt.Texts())
+	}
+	if a.hds.newWsAgent != "claude" {
+		t.Fatalf("newWsAgent after leaving WSL = %q, want claude", a.hds.newWsAgent)
+	}
+
+	// Switching to another WSL distro fetches that distro's agents and fits newWsAgent.
+	a.hds.newWsFolder = debianFolder
+	waitFor("Debian WSL agents", func() bool { return tt.HasText("OpenCode") && !tt.HasText("Claude Code") && !tt.HasText("pi") })
+	if a.hds.newWsAgent != "opencode" {
+		t.Fatalf("newWsAgent on Debian = %q, want opencode", a.hds.newWsAgent)
+	}
+
+	// A failing /api/herdr/agents?folder= call does not stick on a spinner; it falls back to Windows agents.
+	a.hds.newWsFolder = brokenFolder
+	waitFor("fallback after error", func() bool { return tt.HasText("Claude Code") && tt.HasText("Codex") })
+}

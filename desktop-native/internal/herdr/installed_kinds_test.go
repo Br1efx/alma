@@ -82,3 +82,36 @@ func (s *Store) askCount() int {
 	defer s.mu.Unlock()
 	return s.agentsAsk
 }
+
+func TestFolderAgents(t *testing.T) {
+	const wslFolder = `\\wsl.localhost\Ubuntu\home\kinglee\code\hwmall`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("folder") {
+		case wslFolder:
+			_, _ = w.Write([]byte(`{"installed":["claude","codex","pi"],"wsl":"Ubuntu"}`))
+		case `\\wsl.localhost\Empty\home`:
+			_, _ = w.Write([]byte(`{"installed":[]}`))
+		case `\\wsl.localhost\Err\home`:
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			_, _ = w.Write([]byte(`{"installed":["claude","codex"]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	s := NewStore(BackendFor(LocalHostID, srv.URL, ""))
+	s.takeAgents(map[string]any{"installed": []any{"claude", "codex"}})
+
+	ctx := context.Background()
+	if got := s.FolderAgents(ctx, wslFolder); !slices.Equal(got, []AgentKind{"claude", "codex", "pi"}) {
+		t.Fatalf("FolderAgents(wsl) = %v", got)
+	}
+	if got := s.State().Installed; !slices.Equal(got, []AgentKind{"claude", "codex"}) {
+		t.Fatalf("FolderAgents mutated shared Installed = %v", got)
+	}
+	if got := s.FolderAgents(ctx, `\\wsl.localhost\Empty\home`); got != nil {
+		t.Fatalf("FolderAgents(empty) = %v, want nil", got)
+	}
+	if got := s.FolderAgents(ctx, `\\wsl.localhost\Err\home`); got != nil {
+		t.Fatalf("FolderAgents(err) = %v, want nil", got)
+	}
+}

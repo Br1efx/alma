@@ -27,6 +27,10 @@ type hdsMachines struct {
 	// kinds are the agents on one, by hdsMachineKey; asked while being read.
 	kinds map[string][]herdr.AgentKind
 	asked map[string]bool
+	// wslKinds are the agents in a Windows WSL distro, by hdsWslKey;
+	// wslAsked while being read.
+	wslKinds map[string][]herdr.AgentKind
+	wslAsked map[string]bool
 }
 
 func hdsMachineKey(st *herdr.Store, name string) string {
@@ -94,7 +98,7 @@ func (a *App) hdsPickMachine(st *herdr.Store, name string) {
 	if s.newWsMachine == name {
 		return
 	}
-	s.newWsMachine, s.newWsErr = name, ""
+	s.newWsMachine, s.newWsWslAsked, s.newWsErr = name, "", ""
 	s.newWsFolder, s.newWsDirs, s.newWsDirIn, s.newWsDirsOpen = "", nil, "", false
 	if name != "" {
 		a.hdsAskMachineAgents(st, name)
@@ -130,11 +134,98 @@ func (a *App) hdsAskMachineAgents(st *herdr.Store, name string) {
 	}()
 }
 
+// hdsWslDistro returns the WSL distro named by a Windows WSL UNC path
+// (\\wsl.localhost\<distro>\… or \\wsl$\<distro>\…), or "" for any other path.
+func hdsWslDistro(folder string) string {
+	p := strings.TrimSpace(folder)
+	if len(p) < 2 || (p[0] != '\\' && p[0] != '/') || (p[1] != '\\' && p[1] != '/') {
+		return ""
+	}
+	rest := p[2:]
+	i := strings.IndexAny(rest, `\/`)
+	if i < 0 {
+		return ""
+	}
+	host := strings.ToLower(rest[:i])
+	if host != "wsl.localhost" && host != "wsl$" {
+		return ""
+	}
+	rest = rest[i+1:]
+	if j := strings.IndexAny(rest, `\/`); j >= 0 {
+		rest = rest[:j]
+	}
+	return rest
+}
+
+func hdsWslKey(st *herdr.Store, distro string) string {
+	return hdsMachineKey(st, strings.ToLower(distro))
+}
+
+// hdsAskWslAgents asks which agents are installed in the WSL distro of folder.
+func (a *App) hdsAskWslAgents(st *herdr.Store, folder, distro string) {
+	m, key := &a.hds.ssh, hdsWslKey(st, distro)
+	if st == nil || st.Backend == nil || m.wslAsked[key] {
+		return
+	}
+	if m.wslAsked == nil {
+		m.wslAsked, m.wslKinds = map[string]bool{}, map[string][]herdr.AgentKind{}
+	}
+	m.wslAsked[key] = true
+	wait := hdsMachineAgentsWait
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctxOrBg(), wait)
+		defer cancel()
+		kinds := st.FolderAgents(ctx, folder)
+		a.update(func() {
+			delete(m.wslAsked, key)
+			if kinds != nil {
+				m.wslKinds[key] = kinds
+			}
+			if a.hds.newWsStore == st && a.hds.newWsMachine == "" && strings.EqualFold(hdsWslDistro(a.hds.newWsFolder), distro) {
+				a.hdsFitNewWsAgent(st)
+			}
+		})
+	}()
+}
+
+// hdsSyncNewWsFolderAgents keeps New workspace's Start row in step with
+// newWsFolder when it points into a WSL distro on this computer.
+func (a *App) hdsSyncNewWsFolderAgents(st *herdr.Store) {
+	s := &a.hds
+	if !s.newWs || s.newWsMachine != "" {
+		return
+	}
+	distro := hdsWslDistro(s.newWsFolder)
+	if distro == "" {
+		if s.newWsWslAsked != "" {
+			s.newWsWslAsked = ""
+			a.hdsFitNewWsAgent(st)
+		}
+		return
+	}
+	key := hdsWslKey(st, distro)
+	if s.newWsWslAsked == key {
+		return
+	}
+	s.newWsWslAsked = key
+	a.hdsAskWslAgents(st, strings.TrimSpace(s.newWsFolder), distro)
+	a.hdsFitNewWsAgent(st)
+}
+
 // hdsNewWsKinds are the agents New workspace offers, those of the computer
-// chosen; ok is false while they are asked for.
+// (or WSL distro) chosen; ok is false while they are asked for.
 func (a *App) hdsNewWsKinds(st *herdr.Store) (kinds []herdr.AgentKind, ok bool) {
 	name := a.hds.newWsMachine
 	if name == "" {
+		if distro := hdsWslDistro(a.hds.newWsFolder); distro != "" {
+			key := hdsWslKey(st, distro)
+			if kinds, ok = a.hds.ssh.wslKinds[key]; ok {
+				return kinds, true
+			}
+			if a.hds.ssh.wslAsked[key] {
+				return nil, false
+			}
+		}
 		return hdsInstalled(st), true
 	}
 	key := hdsMachineKey(st, name)

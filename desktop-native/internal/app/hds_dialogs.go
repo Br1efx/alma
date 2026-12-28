@@ -50,7 +50,7 @@ func (a *App) hdsOpenNewWorkspace(sel hdsSel) {
 	s.newWsBusy, s.newWsErr = false, ""
 	s.newWsDirs, s.newWsDirIn, s.newWsDirsOpen = nil, "", false
 	s.browse.open = false
-	s.newWsMachine = ""
+	s.newWsMachine, s.newWsWslAsked = "", ""
 	a.hdsLoadMachines(sel.Store)
 }
 
@@ -372,6 +372,7 @@ func (a *App) hdsNewWorkspaceDialog(c *ui.Context, p *theme.Palette, sel hdsSel)
 	if st == nil {
 		return
 	}
+	a.hdsSyncNewWsFolderAgents(st)
 	cancel := func() {
 		switch {
 		case s.browse.naming:
@@ -459,6 +460,7 @@ func (a *App) hdsNewWorkspaceDialog(c *ui.Context, p *theme.Palette, sel hdsSel)
 						in.Focus()
 					}
 					if in.Submitted() {
+						a.hdsSyncNewWsFolderAgents(st)
 						create()
 					}
 				})
@@ -508,6 +510,7 @@ func (a *App) hdsNewWorkspaceDialog(c *ui.Context, p *theme.Palette, sel hdsSel)
 					create()
 				}
 			})
+			a.hdsSyncNewWsFolderAgents(st)
 			ui.Column(c).Gap(4.875).Children(func() {
 				label(i18n.T("herdr.newWorkspace.start", "Start"))
 				ui.Row(c).Gap(4.875).Wrap().AlignItems(ui.Center).Children(func() {
