@@ -76,16 +76,150 @@ export function agyPaneOf(command: string): string | null {
     return /(?:^|\s)HERDR_PANE_ID=(\S+)/.exec(command)?.[1] ?? null;
 }
 
-/** `ps -ww -E -o pid=,command=` output → PID → pane. */
-export function parseAgyPs(text: string): Map<string, string> {
-    const out = new Map<string, string>();
+const RE_AGY_PS_LSTART = /^\s*(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})\s+(.*)$/;
+const RE_ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+const AGY_HEADLESS_FLAGS = new Set([
+    '-p',
+    '--print',
+    '-print',
+    '--prompt',
+    '-prompt',
+    '--output-format',
+    '-output-format',
+    '--input-format',
+    '-input-format',
+    '--print-timeout',
+    '-print-timeout',
+    '--disable-slash-commands',
+    '-disable-slash-commands',
+]);
+
+const AGY_INTERACTIVE_PROMPT_FLAGS = new Set(['-i', '--prompt-interactive', '-prompt-interactive']);
+
+const AGY_VALUE_FLAGS = new Set([
+    '--add-dir',
+    '-add-dir',
+    '--agent',
+    '-agent',
+    '--conversation',
+    '-conversation',
+    '--effort',
+    '-effort',
+    '--hub-port',
+    '-hub-port',
+    '--json-schema',
+    '-json-schema',
+    '--log-file',
+    '-log-file',
+    '--mode',
+    '-mode',
+    '--model',
+    '-model',
+    '--project',
+    '-project',
+    '-r',
+    '--resume',
+    '-resume',
+    '--settings',
+    '-settings',
+]);
+
+function flagNameOf(tok: string): string {
+    const eq = tok.indexOf('=');
+    return eq > 0 ? tok.slice(0, eq) : tok;
+}
+
+/** Whether an agy argv array invokes non-interactive/headless print or ACP mode. */
+export function isHeadlessAgyArgv(argv: string[]): boolean {
+    for (let i = 1; i < argv.length; i++) {
+        const tok = argv[i];
+        if (tok === '--') return false;
+        if (i === 1 && tok === 'acp') return true;
+        if (AGY_HEADLESS_FLAGS.has(flagNameOf(tok))) return true;
+        if (AGY_VALUE_FLAGS.has(tok) || AGY_INTERACTIVE_PROMPT_FLAGS.has(tok)) i++;
+    }
+    return false;
+}
+
+/** Whether a `ps -ww -E` command+env line invokes non-interactive/headless agy. */
+export function isHeadlessAgyCommand(command: string): boolean {
+    const re = /\S+/g;
+    let index = 0;
+    let skipNext = false;
+    for (let m = re.exec(command); m; m = re.exec(command), index++) {
+        const tok = m[0];
+        if (index === 0) continue;
+        if (skipNext) {
+            skipNext = false;
+            continue;
+        }
+        if (tok === '--' || RE_ENV_ASSIGN.test(tok)) return false;
+        if (index === 1 && tok === 'acp') return true;
+        const flag = flagNameOf(tok);
+        if (AGY_HEADLESS_FLAGS.has(flag)) return true;
+        if (AGY_INTERACTIVE_PROMPT_FLAGS.has(flag)) return false;
+        if (AGY_VALUE_FLAGS.has(tok)) skipNext = true;
+    }
+    return false;
+}
+
+/** One parsed row from `ps -ww -E -o pid=,lstart=,command=` (or `pid=,command=`). */
+export interface AgyPsEntry {
+    pid: string;
+    pane: string;
+    /** Process start time in ms, or NaN when `lstart` was not present. */
+    started: number;
+}
+
+/**
+ * `ps -ww -E -o pid=,lstart=,command=` (or `pid=,command=`) output →
+ * interactive agy processes with their pane and start time. Headless child
+ * processes (`-p`, `--print`, `--output-format`, etc.) are excluded.
+ */
+export function parseAgyPsEntries(text: string): Map<string, AgyPsEntry> {
+    const out = new Map<string, AgyPsEntry>();
     for (const line of text.split('\n')) {
-        const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-        if (!m) continue;
-        const pane = agyPaneOf(m[2]);
-        if (pane) out.set(m[1], pane);
+        let pid: string;
+        let command: string;
+        let started = NaN;
+        const withStart = RE_AGY_PS_LSTART.exec(line);
+        const parsedStart = withStart ? Date.parse(withStart[2]) : NaN;
+        if (withStart && Number.isFinite(parsedStart)) {
+            pid = withStart[1];
+            started = parsedStart;
+            command = withStart[3];
+        } else {
+            const plain = /^\s*(\d+)\s+(.*)$/.exec(line);
+            if (!plain) continue;
+            pid = plain[1];
+            command = plain[2];
+        }
+        if (isHeadlessAgyCommand(command)) continue;
+        const pane = agyPaneOf(command);
+        if (pane) out.set(pid, { pid, pane, started });
     }
     return out;
+}
+
+/** `ps -ww -E -o pid=,lstart=,command=` (or `pid=,command=`) output → PID → pane. */
+export function parseAgyPs(text: string): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const [pid, entry] of parseAgyPsEntries(text)) out.set(pid, entry.pane);
+    return out;
+}
+
+/**
+ * Whether process `(started, pid)` is older than `(hadStarted, hadPid)`.
+ * Compares process start time rather than numeric PID so PID wrap-around
+ * cannot let a newly spawned child override an older interactive agy.
+ */
+function isOlderAgyProcess(started: number, pid: number, hadStarted: number, hadPid: number): boolean {
+    const has = Number.isFinite(started);
+    const hadHas = Number.isFinite(hadStarted);
+    if (has !== hadHas) return has;
+    if (has && started !== hadStarted) return started < hadStarted;
+    return pid < hadPid;
 }
 
 /**
@@ -364,12 +498,18 @@ export async function agyConversations(processes?: () => Map<string, AgyProcess[
     };
     const pids = new Set((await stdout('pgrep', ['-f', AGY_COMMAND])).split('\n').filter(Boolean));
     if (process.platform === 'linux') {
-        const bestPid = new Map<string, number>();
+        const bestProc = new Map<string, { started: number; pid: number }>();
         for (const pid of pids) {
             try {
                 const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').join(' ');
                 const pane = agyPaneOf(env);
                 if (!pane) continue;
+                try {
+                    const cmdRaw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+                    if (isHeadlessAgyArgv(cmdRaw.split('\0').filter(Boolean))) continue;
+                } catch {
+                    /* cmdline unreadable: keep going */
+                }
                 out.panes.add(pane);
                 let best: { id: string; at: number } | null = null;
                 for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
@@ -386,10 +526,22 @@ export async function agyConversations(processes?: () => Map<string, AgyProcess[
                     if (!best || at > best.at) best = { id, at };
                 }
                 if (best) {
+                    let started = NaN;
+                    try {
+                        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+                        const close = stat.lastIndexOf(')');
+                        if (close >= 0) {
+                            const raw = stat.slice(close + 2).split(' ')[19]?.trim();
+                            if (raw && /^\d+$/.test(raw)) started = Number(raw);
+                        }
+                    } catch {
+                        /* stat unreadable: fall back to pid */
+                    }
                     const n = Number(pid);
-                    const hadPid = bestPid.get(pane);
-                    if (hadPid === undefined || (Number.isFinite(n) && n > 0 && n < hadPid)) {
-                        bestPid.set(pane, Number.isFinite(n) && n > 0 ? n : Number.MAX_SAFE_INTEGER);
+                    const pidNum = Number.isFinite(n) && n > 0 ? n : Number.MAX_SAFE_INTEGER;
+                    const had = bestProc.get(pane);
+                    if (!had || isOlderAgyProcess(started, pidNum, had.started, had.pid)) {
+                        bestProc.set(pane, { started, pid: pidNum });
                         out.conversations.set(pane, best.id);
                     }
                 }
@@ -412,17 +564,18 @@ export async function agyConversations(processes?: () => Map<string, AgyProcess[
     for (const pid of lockScan.pids) pids.add(pid);
     if (pids.size === 0) return out;
     const held = parseLsofPresence(await stdout('lsof', ['-a', '-p', [...pids].join(','), '-d', '0-999', '-Fpn']));
-    const panes = parseAgyPs(await stdout('ps', ['-ww', '-E', '-o', 'pid=,command=', '-p', [...pids].join(',')]));
-    const bestPid = new Map<string, number>();
-    for (const [pid, pane] of panes) {
-        out.panes.add(pane);
+    const panes = parseAgyPsEntries(await stdout('ps', ['-ww', '-E', '-o', 'pid=,lstart=,command=', '-p', [...pids].join(',')]));
+    const bestProc = new Map<string, { started: number; pid: number }>();
+    for (const [pid, entry] of panes) {
+        out.panes.add(entry.pane);
         const id = held.get(pid);
         if (id) {
             const n = Number(pid);
-            const hadPid = bestPid.get(pane);
-            if (hadPid === undefined || (Number.isFinite(n) && n > 0 && n < hadPid)) {
-                bestPid.set(pane, Number.isFinite(n) && n > 0 ? n : Number.MAX_SAFE_INTEGER);
-                out.conversations.set(pane, id);
+            const pidNum = Number.isFinite(n) && n > 0 ? n : Number.MAX_SAFE_INTEGER;
+            const had = bestProc.get(entry.pane);
+            if (!had || isOlderAgyProcess(entry.started, pidNum, had.started, had.pid)) {
+                bestProc.set(entry.pane, { started: entry.started, pid: pidNum });
+                out.conversations.set(entry.pane, id);
             }
         }
     }

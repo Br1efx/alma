@@ -613,3 +613,225 @@ func TestAgyRecentKept(t *testing.T) {
 		t.Fatalf("after its time moved = %q", got)
 	}
 }
+
+func TestIsHeadlessAgyCommandAndArgv(t *testing.T) {
+	headlessCmds := []string{
+		`agy --agent memsearch-helper -p "summarize" --model gemini-3-flash --output-format json --disable-slash-commands HC_TERMINAL_ID=t9`,
+		`/usr/local/bin/agy -p REPRO --print-timeout 20s HC_TERMINAL_ID=t9`,
+		`agy -p=hello HC_TERMINAL_ID=t9`,
+		`agy --print hello HC_TERMINAL_ID=t9`,
+		`agy --print=hello HC_TERMINAL_ID=t9`,
+		`agy --prompt hello HC_TERMINAL_ID=t9`,
+		`agy --output-format json HC_TERMINAL_ID=t9`,
+		`agy --output-format=stream-json --input-format=stream-json HC_TERMINAL_ID=t9`,
+		`agy --input-format stream-json HC_TERMINAL_ID=t9`,
+		`agy --disable-slash-commands HC_TERMINAL_ID=t9`,
+		`agy --print-timeout=15s HC_TERMINAL_ID=t9`,
+		`agy acp HC_TERMINAL_ID=t9`,
+		`/opt/bin/agy --settings {"a":1} -p hi HC_TERMINAL_ID=t9`,
+	}
+	for _, cmd := range headlessCmds {
+		if !IsHeadlessAgyCommand(cmd) {
+			t.Errorf("IsHeadlessAgyCommand(%q) = false, want true", cmd)
+		}
+	}
+
+	interactiveCmds := []string{
+		`agy HC_TERMINAL_ID=t9`,
+		`/usr/local/bin/agy --resume 71afa39f-1757-46c6-a436-42703bc9e5d0 --model gemini-4-neon --effort high --dangerously-skip-permissions TERM=xterm HC_TERMINAL_ID=t9`,
+		`agy -i explain -p and --output-format flags TERM=xterm HC_TERMINAL_ID=t9`,
+		`agy --prompt-interactive=explain -p flag TERM=xterm HC_TERMINAL_ID=t9`,
+		`agy --resume abc TERM=xterm LESS=-R -p foo --print bar HC_TERMINAL_ID=t9`,
+		`agy --agent -p TERM=xterm HC_TERMINAL_ID=t9`,
+		`agy -- -p HC_TERMINAL_ID=t9`,
+	}
+	for _, cmd := range interactiveCmds {
+		if IsHeadlessAgyCommand(cmd) {
+			t.Errorf("IsHeadlessAgyCommand(%q) = true, want false", cmd)
+		}
+	}
+
+	if !IsHeadlessAgyArgv([]string{"agy", "--agent", "memsearch-helper", "-p", "summarize", "--output-format", "json"}) {
+		t.Fatal("IsHeadlessAgyArgv should detect -p")
+	}
+	if !IsHeadlessAgyArgv([]string{"agy", "--print=ok"}) {
+		t.Fatal("IsHeadlessAgyArgv should detect --print=")
+	}
+	if !IsHeadlessAgyArgv([]string{"agy", "acp"}) {
+		t.Fatal("IsHeadlessAgyArgv should detect acp")
+	}
+	if IsHeadlessAgyArgv([]string{"agy", "-i", "explain -p and --print"}) {
+		t.Fatal("IsHeadlessAgyArgv should not flag -i prompt text")
+	}
+	if IsHeadlessAgyArgv([]string{"agy", "-i", "-p"}) {
+		t.Fatal("IsHeadlessAgyArgv should skip value of -i")
+	}
+	if IsHeadlessAgyArgv([]string{"agy", "--resume", "71afa39f-1757-46c6-a436-42703bc9e5d0"}) {
+		t.Fatal("IsHeadlessAgyArgv should not flag interactive --resume")
+	}
+}
+
+func TestAgyConversationsDarwinHeadlessAndPidWrap(t *testing.T) {
+	agyResetForTest()
+	t.Cleanup(agyResetForTest)
+	mainID := "71afa39f-1757-46c6-a436-42703bc9e5d0"
+	headlessID := "81f45287-0c49-4fb5-a892-4559f0bfd27d"
+	newerChildID := "bbbbbbbb-2222-4333-8444-555566667777"
+
+	dir := t.TempDir()
+	// 1) Interactive agy at high PID 96989 started earlier; headless Stop-hook
+	//    child at wrapped low PID 13909 AND a second non-headless child at
+	//    wrapped low PID 14000 started later. Interactive 96989 must win.
+	s := AgyScan{
+		GOOS:   "darwin",
+		Now:    func() float64 { return 1_000_000 },
+		Home:   filepath.Join(dir, "home"),
+		Getenv: func(string) string { return "" },
+		Zone:   time.UTC,
+		Run: func(name string, args ...string) string {
+			line := name + " " + strings.Join(args, " ")
+			switch line {
+			case "pgrep -f " + AgyCommand:
+				return "13909\n14000\n96989\n"
+			case "lsof -a -p 13909,14000,96989 -d 0-999 -Fpn":
+				return "p13909\nn/u/.gemini/antigravity-cli/presence/" + headlessID + ".lock\n" +
+					"p14000\nn/u/.gemini/antigravity-cli/presence/" + newerChildID + ".lock\n" +
+					"p96989\nn/u/.gemini/antigravity-cli/presence/" + mainID + ".lock\n"
+			case "ps -ww -E -o pid=,lstart=,command= -p 13909,14000,96989":
+				return "13909 Mon Dec 28 10:05:12 2026     agy --agent memsearch-helper -p summarize --output-format json --disable-slash-commands HC_TERMINAL_ID=t9\n" +
+					"14000 Mon Dec 28 10:05:13 2026     agy HC_TERMINAL_ID=t9\n" +
+					"96989 Mon Dec 28 10:00:00 2026     agy --resume " + mainID + " HC_TERMINAL_ID=t9\n"
+			default:
+				return ""
+			}
+		},
+	}
+	look := AgyConversations(s, nil)
+	if got, ok := look.Conversation("hc:t9"); !ok || got != mainID {
+		t.Fatalf("hc:t9 conversation = (%q, %v), want (%q, true)", got, ok, mainID)
+	}
+
+	// 2) Only a headless child is running in a pane: it must not claim the
+	//    pane or populate Panes.
+	agyResetForTest()
+	sOnlyHeadless := AgyScan{
+		GOOS:   "darwin",
+		Now:    func() float64 { return 2_000_000 },
+		Home:   filepath.Join(dir, "home"),
+		Getenv: func(string) string { return "" },
+		Zone:   time.UTC,
+		Run: func(name string, args ...string) string {
+			line := name + " " + strings.Join(args, " ")
+			switch line {
+			case "pgrep -f " + AgyCommand:
+				return "13909\n"
+			case "lsof -a -p 13909 -d 0-999 -Fpn":
+				return "p13909\nn/u/.gemini/antigravity-cli/presence/" + headlessID + ".lock\n"
+			case "ps -ww -E -o pid=,lstart=,command= -p 13909":
+				return "13909 Mon Dec  7 09:05:00 2026     agy -p hello --output-format json HC_TERMINAL_ID=t9\n"
+			default:
+				return ""
+			}
+		},
+	}
+	look2 := AgyConversations(sOnlyHeadless, nil)
+	if look2.HasPane("hc:t9") || len(look2.Conversations) != 0 {
+		t.Fatalf("headless child leaked into look: %+v", look2)
+	}
+
+	// 3) Same lstart timestamp: tie-breaks deterministically by smaller PID.
+	agyResetForTest()
+	sTie := AgyScan{
+		GOOS:   "darwin",
+		Now:    func() float64 { return 3_000_000 },
+		Home:   filepath.Join(dir, "home"),
+		Getenv: func(string) string { return "" },
+		Zone:   time.UTC,
+		Run: func(name string, args ...string) string {
+			line := name + " " + strings.Join(args, " ")
+			switch line {
+			case "pgrep -f " + AgyCommand:
+				return "500\n200\n"
+			case "lsof -a -p 500,200 -d 0-999 -Fpn":
+				return "p500\nn/u/.gemini/antigravity-cli/presence/" + newerChildID + ".lock\n" +
+					"p200\nn/u/.gemini/antigravity-cli/presence/" + mainID + ".lock\n"
+			case "ps -ww -E -o pid=,lstart=,command= -p 500,200":
+				return "  500 Mon Dec 28 10:00:00 2026     agy HC_TERMINAL_ID=t9\n" +
+					"  200 Mon Dec 28 10:00:00 2026     agy HC_TERMINAL_ID=t9\n"
+			default:
+				return ""
+			}
+		},
+	}
+	look3 := AgyConversations(sTie, nil)
+	if got, ok := look3.Conversation("hc:t9"); !ok || got != mainID {
+		t.Fatalf("tie-break hc:t9 = (%q, %v), want (%q, true)", got, ok, mainID)
+	}
+}
+
+func TestAgyLinuxProcHeadlessAndPidWrap(t *testing.T) {
+	agyResetForTest()
+	t.Cleanup(agyResetForTest)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainID := "71afa39f-1757-46c6-a436-42703bc9e5d0"
+	headlessID := "81f45287-0c49-4fb5-a892-4559f0bfd27d"
+	newerChildID := "bbbbbbbb-2222-4333-8444-555566667777"
+	data := filepath.Join(dir, "custom")
+	lock := func(id string) string {
+		p := filepath.Join(data, "presence", id+".lock")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	proc := filepath.Join(dir, "proc")
+	statLine := func(pid string, startTicks int64) string {
+		// pid (comm) state + 18 fields + starttime (index 19 after ") ")
+		fields := make([]string, 20)
+		fields[0] = "S"
+		for i := 1; i < 19; i++ {
+			fields[i] = "0"
+		}
+		fields[19] = strconv.FormatInt(startTicks, 10)
+		return pid + " (agy) " + strings.Join(fields, " ") + "\n"
+	}
+	mkPid := func(n string, argv []string, env string, startTicks int64, lockFile string) {
+		p := filepath.Join(proc, n)
+		if err := os.MkdirAll(filepath.Join(p, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "environ"), []byte(env), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "cmdline"), []byte(strings.Join(argv, "\x00")+"\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "stat"), []byte(statLine(n, startTicks)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(lockFile, filepath.Join(p, "fd", "3")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	mkPid("13909", []string{"agy", "--agent", "memsearch-helper", "-p", "summarize", "--output-format", "json"}, "HC_TERMINAL_ID=t9\x00", 5000, lock(headlessID))
+	mkPid("14000", []string{"agy"}, "HC_TERMINAL_ID=t9\x00", 6000, lock(newerChildID))
+	mkPid("96989", []string{"agy", "--resume", mainID}, "HC_TERMINAL_ID=t9\x00", 1000, lock(mainID))
+
+	s := AgyScan{
+		GOOS:   "linux",
+		Run:    func(string, ...string) string { return "13909\n14000\n96989\n" },
+		Proc:   proc,
+		Home:   filepath.Join(dir, "home"),
+		Getenv: func(string) string { return "" },
+	}
+	look := AgyConversations(s, nil)
+	if got, ok := look.Conversation("hc:t9"); !ok || got != mainID {
+		t.Fatalf("linux hc:t9 = (%q, %v), want (%q, true)", got, ok, mainID)
+	}
+}

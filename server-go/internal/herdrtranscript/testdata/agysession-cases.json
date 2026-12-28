@@ -853,7 +853,7 @@
         "p111\nf3\nn@DIR@/gem/antigravity-cli/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\nn@DIR@/gem/antigravity-cli/presence/BBBBBBBB-2222-4333-8444-555566667777.lock\np333\nn@DIR@/gem/x/presence/c0ffee00-3333-4444-8555-666677778888.lock\np222\nn/dev/null\nn@DIR@/elsewhere/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\n"
        ],
        [
-        "ps -ww -E -o pid=,command= -p 111,222,333",
+        "ps -ww -E -o pid=,lstart=,command= -p 111,222,333",
         "  111 agy HERDR_PANE_ID=p1\n  222 agy HC_TERMINAL_ID=t2\n  333 antigravity FOO=1\n"
        ]
       ]
@@ -880,7 +880,7 @@
         "p111\nf3\nn@DIR@/gem/antigravity-cli/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\nn@DIR@/gem/antigravity-cli/presence/BBBBBBBB-2222-4333-8444-555566667777.lock\np333\nn@DIR@/gem/x/presence/c0ffee00-3333-4444-8555-666677778888.lock\np222\nn/dev/null\nn@DIR@/elsewhere/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\n"
        ],
        [
-        "ps -ww -E -o pid=,command= -p 111,222,333",
+        "ps -ww -E -o pid=,lstart=,command= -p 111,222,333",
         "  111 agy HERDR_PANE_ID=p1\n  222 agy HC_TERMINAL_ID=t2\n  333 antigravity FOO=1\n"
        ]
       ]
@@ -907,7 +907,7 @@
         "p111\nf3\nn@DIR@/gem/antigravity-cli/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\nn@DIR@/gem/antigravity-cli/presence/BBBBBBBB-2222-4333-8444-555566667777.lock\np333\nn@DIR@/gem/x/presence/c0ffee00-3333-4444-8555-666677778888.lock\np222\nn/dev/null\nn@DIR@/elsewhere/presence/0a1b2c3d-1111-4222-8333-444455556666.lock\n"
        ],
        [
-        "ps -ww -E -o pid=,command= -p 111,222,333",
+        "ps -ww -E -o pid=,lstart=,command= -p 111,222,333",
         "  111 agy HERDR_PANE_ID=p1\n  222 agy HC_TERMINAL_ID=t2\n  333 antigravity FOO=1\n"
        ]
       ]
@@ -1003,7 +1003,7 @@
         "p5\nn@DIR@/home/.gemini/antigravity-cli/presence/d0d0d0d0-4444-4555-8666-777788889999.lock\n"
        ],
        [
-        "ps -ww -E -o pid=,command= -p 5",
+        "ps -ww -E -o pid=,lstart=,command= -p 5",
         "5 agy HERDR_PANE_ID=w\n"
        ]
       ]
@@ -1865,6 +1865,37 @@
     },
     {
      "live": "elsewhere/brain/7d1c3b52-6a0e-4c4f-9a51-2f3e8d9b0a11/.system_generated/logs/transcript.jsonl"
+    }
+   ]
+  },
+  {
+   "name": "conv: macOS skips headless children and keeps older agy on PID wrap-around",
+   "steps": [
+    {
+     "ps": " 13909 Mon Dec 28 10:05:12 2026     agy --agent memsearch-helper -p summarize --output-format json --disable-slash-commands HC_TERMINAL_ID=t9\n 96989 Mon Dec 28 10:00:00 2026     /usr/local/bin/agy --resume 71afa39f-1757-46c6-a436-42703bc9e5d0 HC_TERMINAL_ID=t9\n 20001 Mon Dec 28 10:02:00 2026     agy -i explain -p flag HC_TERMINAL_ID=t10\n"
+    },
+    {
+     "conv": {
+      "platform": "darwin",
+      "now": 1000000,
+      "env": {
+       "ANTIGRAVITY_GEMINI_DIR": "@DIR@/empty"
+      },
+      "run": [
+       [
+        "pgrep -f (^|/)(agy|antigravity|antigravity-cli)( |$)",
+        "13909\n14000\n96989\n"
+       ],
+       [
+        "lsof -a -p 13909,14000,96989 -d 0-999 -Fpn",
+        "p13909\nn/u/.gemini/antigravity-cli/presence/81f45287-0c49-4fb5-a892-4559f0bfd27d.lock\np14000\nn/u/.gemini/antigravity-cli/presence/bbbbbbbb-2222-4333-8444-555566667777.lock\np96989\nn/u/.gemini/antigravity-cli/presence/71afa39f-1757-46c6-a436-42703bc9e5d0.lock\n"
+       ],
+       [
+        "ps -ww -E -o pid=,lstart=,command= -p 13909,14000,96989",
+        " 13909 Mon Dec 28 10:05:12 2026     agy -p REPRO --output-format json --disable-slash-commands HC_TERMINAL_ID=t9\n 14000 Mon Dec 28 10:05:13 2026     agy HC_TERMINAL_ID=t9\n 96989 Mon Dec 28 10:00:00 2026     agy --resume 71afa39f-1757-46c6-a436-42703bc9e5d0 HC_TERMINAL_ID=t9\n"
+       ]
+      ]
+     }
     }
    ]
   }

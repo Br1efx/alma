@@ -14,7 +14,10 @@ import {
     agyTime,
     findAgyTranscript,
     guessAgyConversations,
+    isHeadlessAgyArgv,
+    isHeadlessAgyCommand,
     parseAgyPs,
+    parseAgyPsEntries,
     parseLsofPresence,
     presenceConversation,
     type AgyLook,
@@ -433,6 +436,41 @@ describe('agy sessions', () => {
         expect(agyPaneOf('agy HC_TERMINAL_ID=t42 HOME=/u')).toBe('hc:t42');
         expect(agyPaneOf('agy HOME=/u')).toBeNull();
         expect(parseAgyPs(' 31679 agy HERDR_PANE_ID=p1\n 400 agy HOME=/u\n')).toEqual(new Map([['31679', 'p1']]));
+    });
+
+    it('excludes headless agy child processes and parses lstart timestamps', () => {
+        expect(isHeadlessAgyCommand('agy --agent memsearch-helper -p summarize --output-format json --disable-slash-commands HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy --print hello HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy --prompt=hello HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy --input-format stream-json --output-format stream-json HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy --print-timeout 20s HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy acp HC_TERMINAL_ID=t9')).toBe(true);
+        expect(isHeadlessAgyCommand('agy --resume 71afa39f-1757-46c6-a436-42703bc9e5d0 TERM=xterm LESS=-R -p foo HC_TERMINAL_ID=t9')).toBe(false);
+        expect(isHeadlessAgyCommand('agy -i explain -p flag TERM=xterm HC_TERMINAL_ID=t9')).toBe(false);
+        expect(isHeadlessAgyCommand('agy --prompt-interactive=explain --print HC_TERMINAL_ID=t9')).toBe(false);
+
+        expect(isHeadlessAgyArgv(['agy', '-p', 'REPRO', '--output-format', 'json'])).toBe(true);
+        expect(isHeadlessAgyArgv(['agy', 'acp'])).toBe(true);
+        expect(isHeadlessAgyArgv(['agy', '-i', 'explain -p flag'])).toBe(false);
+        expect(isHeadlessAgyArgv(['agy', '--resume', id])).toBe(false);
+
+        const ps = [
+            '13909 Mon Dec 28 10:05:12 2026     agy --agent memsearch-helper -p summarize --output-format json HC_TERMINAL_ID=t9',
+            `96989 Mon Dec 28 10:00:00 2026     /usr/local/bin/agy --resume ${id} HC_TERMINAL_ID=t9`,
+            '20001 Mon Dec  7 09:05:00 2026     agy -i explain -p flag HC_TERMINAL_ID=t10',
+        ].join('\n');
+        const entries = parseAgyPsEntries(ps);
+        expect([...entries.keys()]).toEqual(['96989', '20001']);
+        expect(entries.get('96989')?.pane).toBe('hc:t9');
+        expect(entries.get('96989')?.started).toBe(Date.parse('Mon Dec 28 10:00:00 2026'));
+        expect(entries.get('20001')?.pane).toBe('hc:t10');
+        expect(entries.get('20001')?.started).toBe(Date.parse('Mon Dec  7 09:05:00 2026'));
+        expect(parseAgyPs(ps)).toEqual(
+            new Map([
+                ['96989', 'hc:t9'],
+                ['20001', 'hc:t10'],
+            ])
+        );
     });
 
     it('takes the lock written last when a process holds several', () => {

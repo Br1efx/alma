@@ -42,6 +42,7 @@ const agyUUID = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 var (
 	agyUUIDRe      = lazyre.New(`^` + agyUUID + `$`)
 	agyPresenceRe  = lazyre.New(`[\\/]presence[\\/]([^\\/]+)\.lock$`)
+	agyPsLstartRe  = lazyre.New(`^` + jsS + `*(\d+)` + jsS + `+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})` + jsS + `+(` + jsDot + `*)$`)
 	agyPsRe        = lazyre.New(`^` + jsS + `*(\d+)` + jsS + `+(` + jsDot + `*)$`)
 	agyLogPidRe    = lazyre.New(`Starting language server process with pid (\d+)`)
 	agyLogStreamRe = lazyre.New(`\] [Ss][Tt][Rr][Ee][Aa][Mm][Ii][Nn][Gg] [Cc][Oo][Nn][Vv][Ee][Rr][Ss][Aa][Tt][Ii][Oo][Nn] (` + agyUUID + `)\b`)
@@ -163,20 +164,228 @@ func AgyPaneOf(command string) string {
 	return ""
 }
 
-// ParseAgyPs is parseAgyPs: `ps -ww -E -o pid=,command=` output as PID →
-// pane.
-func ParseAgyPs(text string) []AgyPair {
-	var out []AgyPair
-	for _, line := range strings.Split(text, "\n") {
-		m := agyPsRe.FindStringSubmatch(line)
-		if m == nil {
+// AgyPsEntry is one parsed row from `ps -ww -E -o pid=,lstart=,command=`
+// (or `pid=,command=`). Started is NaN when lstart was not present.
+type AgyPsEntry struct {
+	Pid     string
+	Pane    string
+	Started float64
+}
+
+func agySetPsEntry(ps []AgyPsEntry, e AgyPsEntry) []AgyPsEntry {
+	for i := range ps {
+		if ps[i].Pid == e.Pid {
+			ps[i] = e
+			return ps
+		}
+	}
+	return append(ps, e)
+}
+
+func isEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func agyFlagName(tok string) string {
+	if eq := strings.IndexByte(tok, '='); eq > 0 {
+		return tok[:eq]
+	}
+	return tok
+}
+
+func isHeadlessAgyFlag(tok string) bool {
+	switch agyFlagName(tok) {
+	case "-p", "--print", "-print", "--prompt", "-prompt",
+		"--output-format", "-output-format",
+		"--input-format", "-input-format",
+		"--print-timeout", "-print-timeout",
+		"--disable-slash-commands", "-disable-slash-commands":
+		return true
+	}
+	return false
+}
+
+func isInteractiveAgyPromptFlag(tok string) bool {
+	switch agyFlagName(tok) {
+	case "-i", "--prompt-interactive", "-prompt-interactive":
+		return true
+	}
+	return false
+}
+
+func isAgyValueFlag(tok string) bool {
+	switch tok {
+	case "--add-dir", "-add-dir",
+		"--agent", "-agent",
+		"--conversation", "-conversation",
+		"--effort", "-effort",
+		"--hub-port", "-hub-port",
+		"--json-schema", "-json-schema",
+		"--log-file", "-log-file",
+		"--mode", "-mode",
+		"--model", "-model",
+		"--project", "-project",
+		"-r",
+		"--resume", "-resume",
+		"--settings", "-settings":
+		return true
+	}
+	return false
+}
+
+// IsHeadlessAgyArgv reports whether an agy argv array invokes non-interactive
+// print or ACP mode.
+func IsHeadlessAgyArgv(argv []string) bool {
+	for i := 1; i < len(argv); i++ {
+		tok := argv[i]
+		if tok == "--" {
+			return false
+		}
+		if i == 1 && tok == "acp" {
+			return true
+		}
+		if isHeadlessAgyFlag(tok) {
+			return true
+		}
+		if isAgyValueFlag(tok) || tok == "-i" || tok == "--prompt-interactive" || tok == "-prompt-interactive" {
+			i++
+		}
+	}
+	return false
+}
+
+// IsHeadlessAgyCommand reports whether a `ps -ww -E` command+env line invokes
+// non-interactive/headless agy.
+func IsHeadlessAgyCommand(command string) bool {
+	i := 0
+	n := len(command)
+	index := 0
+	skipNext := false
+	for i < n {
+		for i < n {
+			r, w := utf8.DecodeRuneInString(command[i:])
+			if !isJSSpace(r) {
+				break
+			}
+			i += w
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n {
+			r, w := utf8.DecodeRuneInString(command[i:])
+			if isJSSpace(r) {
+				break
+			}
+			i += w
+		}
+		tok := command[start:i]
+		cur := index
+		index++
+		if cur == 0 {
 			continue
 		}
-		if pane := AgyPaneOf(m[2]); pane != "" {
-			out = agySetPair(out, m[1], pane)
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if tok == "--" || isEnvAssign(tok) {
+			return false
+		}
+		if cur == 1 && tok == "acp" {
+			return true
+		}
+		if isHeadlessAgyFlag(tok) {
+			return true
+		}
+		if isInteractiveAgyPromptFlag(tok) {
+			return false
+		}
+		if isAgyValueFlag(tok) {
+			skipNext = true
+		}
+	}
+	return false
+}
+
+// ParseAgyPsEntries is parseAgyPsEntries: `ps -ww -E -o pid=,lstart=,command=`
+// (or `pid=,command=`) output as interactive agy processes with pane and start
+// time. Headless child processes (`-p`, `--print`, `--output-format`, etc.)
+// are excluded.
+func ParseAgyPsEntries(text string, zone *time.Location) []AgyPsEntry {
+	if zone == nil {
+		zone = time.Local
+	}
+	var out []AgyPsEntry
+	for _, line := range strings.Split(text, "\n") {
+		var pid, command string
+		started := math.NaN()
+		if m := agyPsLstartRe.FindStringSubmatch(line); m != nil {
+			if parsed, ok := parseLstart(m[2], zone); ok {
+				pid, started, command = m[1], parsed, m[3]
+			}
+		}
+		if pid == "" {
+			m := agyPsRe.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			pid, command = m[1], m[2]
+		}
+		if IsHeadlessAgyCommand(command) {
+			continue
+		}
+		if pane := AgyPaneOf(command); pane != "" {
+			out = agySetPsEntry(out, AgyPsEntry{Pid: pid, Pane: pane, Started: started})
 		}
 	}
 	return out
+}
+
+// ParseAgyPs is parseAgyPs: `ps -ww -E -o pid=,lstart=,command=` (or
+// `pid=,command=`) output as PID → pane.
+func ParseAgyPs(text string) []AgyPair {
+	entries := ParseAgyPsEntries(text, time.Local)
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]AgyPair, len(entries))
+	for i, e := range entries {
+		out[i] = AgyPair{Key: e.Pid, Value: e.Pane}
+	}
+	return out
+}
+
+type agyProcAge struct {
+	started float64
+	pid     int
+}
+
+// isOlderAgyProcess reports whether (started, pid) is older than
+// (hadStarted, hadPid), comparing process start time before numeric PID so
+// PID wrap-around cannot let a newly spawned child override an interactive agy.
+func isOlderAgyProcess(started float64, pid int, hadStarted float64, hadPid int) bool {
+	has := !math.IsNaN(started) && !math.IsInf(started, 0)
+	hadHas := !math.IsNaN(hadStarted) && !math.IsInf(hadStarted, 0)
+	if has != hadHas {
+		return has
+	}
+	if has && started != hadStarted {
+		return started < hadStarted
+	}
+	return pid < hadPid
 }
 
 // agyMtime is mtime: a file's mtimeMs, 0 when it can't be read.
@@ -596,6 +805,8 @@ type AgyScan struct {
 	// Held is whether a process holds a lock on file (ok false: can't
 	// tell). nil: lsof is asked about every lock file.
 	Held func(file string) (held, ok bool)
+	// Zone is ps' lstart zone, time.Local.
+	Zone *time.Location
 }
 
 func (s AgyScan) withDefaults() AgyScan {
@@ -613,6 +824,9 @@ func (s AgyScan) withDefaults() AgyScan {
 	}
 	if s.Now == nil {
 		s.Now = func() float64 { return float64(time.Now().UnixMilli()) }
+	}
+	if s.Zone == nil {
+		s.Zone = time.Local
 	}
 	return s
 }
@@ -686,9 +900,9 @@ func AgyConversations(s AgyScan, processes func() []AgyPaneProcs) AgyLook {
 		}
 	}
 	if s.GOOS == "linux" {
-		bestPid := map[string]int{}
+		bestProc := map[string]agyProcAge{}
 		for _, pid := range pids {
-			s.linuxPid(pid, &out, bestPid)
+			s.linuxPid(pid, &out, bestProc)
 		}
 		return out
 	}
@@ -715,17 +929,17 @@ func AgyConversations(s AgyScan, processes func() []AgyPaneProcs) AgyLook {
 	}
 	list := strings.Join(pids, ",")
 	held := ParseLsofPresence(s.Run("lsof", "-a", "-p", list, "-d", "0-999", "-Fpn"), nil)
-	bestPid := map[string]int{}
-	for _, p := range ParseAgyPs(s.Run("ps", "-ww", "-E", "-o", "pid=,command=", "-p", list)) {
-		out.addPane(p.Value)
-		if id, ok := agyPairGet(held, p.Key); ok && id != "" {
-			n, err := strconv.Atoi(p.Key)
+	bestProc := map[string]agyProcAge{}
+	for _, p := range ParseAgyPsEntries(s.Run("ps", "-ww", "-E", "-o", "pid=,lstart=,command=", "-p", list), s.Zone) {
+		out.addPane(p.Pane)
+		if id, ok := agyPairGet(held, p.Pid); ok && id != "" {
+			n, err := strconv.Atoi(p.Pid)
 			if err != nil || n <= 0 {
 				n = math.MaxInt
 			}
-			if had, ok := bestPid[p.Value]; !ok || n < had {
-				bestPid[p.Value] = n
-				out.setConversation(p.Value, id)
+			if had, ok := bestProc[p.Pane]; !ok || isOlderAgyProcess(p.Started, n, had.started, had.pid) {
+				bestProc[p.Pane] = agyProcAge{started: p.Started, pid: n}
+				out.setConversation(p.Pane, id)
 			}
 		}
 	}
@@ -766,7 +980,7 @@ func (s AgyScan) locksToAsk(locks, pids []string) []string {
 
 // linuxPid is one pgrep pid on Linux: its pane from /proc/PID/environ, and
 // the lock among its open files written last.
-func (s AgyScan) linuxPid(pid string, out *AgyLook, bestPid map[string]int) {
+func (s AgyScan) linuxPid(pid string, out *AgyLook, bestProc map[string]agyProcAge) {
 	dir := s.Proc + "/" + pid
 	env, err := os.ReadFile(dir + "/environ")
 	if err != nil {
@@ -775,6 +989,17 @@ func (s AgyScan) linuxPid(pid string, out *AgyLook, bestPid map[string]int) {
 	pane := AgyPaneOf(strings.ReplaceAll(decode(env), "\x00", " "))
 	if pane == "" {
 		return
+	}
+	if cmdRaw, err := os.ReadFile(dir + "/cmdline"); err == nil {
+		var argv []string
+		for _, a := range strings.Split(decode(cmdRaw), "\x00") {
+			if a != "" {
+				argv = append(argv, a)
+			}
+		}
+		if IsHeadlessAgyArgv(argv) {
+			return
+		}
 	}
 	out.addPane(pane)
 	fds, err := os.ReadDir(dir + "/fd")
@@ -799,12 +1024,24 @@ func (s AgyScan) linuxPid(pid string, out *AgyLook, bestPid map[string]int) {
 		}
 	}
 	if best != "" {
+		started := math.NaN()
+		if statRaw, err := os.ReadFile(dir + "/stat"); err == nil {
+			stat := string(statRaw)
+			if closeIdx := strings.LastIndexByte(stat, ')'); closeIdx >= 0 && closeIdx+2 <= len(stat) {
+				fields := strings.Split(stat[closeIdx+2:], " ")
+				if len(fields) > 19 {
+					if ticks, err := strconv.ParseUint(strings.TrimSpace(fields[19]), 10, 64); err == nil {
+						started = float64(ticks)
+					}
+				}
+			}
+		}
 		n, err := strconv.Atoi(pid)
 		if err != nil || n <= 0 {
 			n = math.MaxInt
 		}
-		if had, ok := bestPid[pane]; !ok || n < had {
-			bestPid[pane] = n
+		if had, ok := bestProc[pane]; !ok || isOlderAgyProcess(started, n, had.started, had.pid) {
+			bestProc[pane] = agyProcAge{started: started, pid: n}
 			out.setConversation(pane, best)
 		}
 	}
