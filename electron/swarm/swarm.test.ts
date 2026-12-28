@@ -409,4 +409,58 @@ describe('SwarmService', () => {
         const snap = svc.snapshot({ pane: 'w1:p1' }) as { members: { name: string; pane?: string }[] };
         expect(snap.members.find(m => m.name === 'parser')?.pane).toBe('hc:t42');
     });
+
+    it('supports explicit --agent agy without leaking coordinator model, inherits for helpers, revives with agy/model, and rejects unknown agents', async () => {
+        await svc.add({ pane: 'w1:p1', name: 'seed', brief: 'b' });
+        herdr.set('w1:p1', 'idle');
+        await svc.model({ pane: 'w1:p1', name: 'coordinator', model: 'opus' });
+        herdr.starts.length = 0;
+
+        // Explicit --agent agy from claude+opus coordinator does not leak opus.
+        const addedDefault = await svc.add({ pane: 'w1:p1', name: 'auditor', brief: 'check default model', agent: 'agy' });
+        expect(addedDefault.added).toHaveLength(1);
+        expect(herdr.starts[0]).toMatchObject({ agent: 'agy', title: 'auditor' });
+        expect(herdr.starts[0].args).toBeUndefined();
+        let snap = svc.snapshot({ pane: 'w1:p1' }) as {
+            members: { name: string; pane: string; agent: string; model: string | null; parent: string | null }[];
+        };
+        expect(snap.members.find(m => m.name === 'auditor')).toMatchObject({ agent: 'agy', model: null });
+
+        // Explicit --agent agy --model passes --model; helper spawned without --agent inherits agy + model.
+        herdr.starts.length = 0;
+        const addedReviewer = await svc.add({ pane: 'w1:p1', name: 'reviewer', brief: 'review diff', agent: 'agy', model: 'gemini-4-neon-high' });
+        const reviewerPane = addedReviewer.added[0].pane;
+        expect(herdr.starts[0]).toMatchObject({ agent: 'agy', title: 'reviewer', args: ['--model', 'gemini-4-neon-high'] });
+
+        herdr.starts.length = 0;
+        await svc.add({ pane: reviewerPane, name: 'helper', brief: 'help reviewer' });
+        expect(herdr.starts[0]).toMatchObject({ agent: 'agy', title: 'helper', args: ['--model', 'gemini-4-neon-high'] });
+        snap = svc.snapshot({ pane: 'w1:p1' }) as typeof snap;
+        expect(snap.members.find(m => m.name === 'helper')).toMatchObject({ agent: 'agy', model: 'gemini-4-neon-high', parent: 'reviewer' });
+
+        // Reviving stopped reviewer preserves agy + model and rebinds pane.
+        herdr.panes = herdr.panes.filter(p => p.pane_id !== reviewerPane);
+        now += 120_000;
+        svc.post({ pane: 'w1:p1', text: '@reviewer please check one more edge case' });
+        herdr.starts.length = 0;
+        svc.sweep();
+        await flush();
+        expect(herdr.starts).toHaveLength(1);
+        expect(herdr.starts[0].pane).toBeUndefined();
+        expect(herdr.starts[0]).toMatchObject({ agent: 'agy', title: 'reviewer', args: ['--model', 'gemini-4-neon-high'] });
+        snap = svc.snapshot({ pane: 'w1:p1' }) as typeof snap;
+        const revivedPane = snap.members.find(m => m.name === 'reviewer')!.pane;
+        expect(revivedPane).toBeTruthy();
+        expect(revivedPane).not.toBe(reviewerPane);
+
+        // Invalid --agent rejects with bad_agent and updated allowlist message.
+        let err: unknown;
+        try {
+            await svc.add({ pane: 'w1:p1', name: 'bad', brief: 'b', agent: 'gemini' });
+        } catch (e) {
+            err = e;
+        }
+        expect(err).toBeInstanceOf(SwarmError);
+        expect(err).toMatchObject({ code: 'bad_agent', message: '--agent is one of claude, codex, pi, codebuddy, agy' });
+    });
 });

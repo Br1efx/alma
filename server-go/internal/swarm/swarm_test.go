@@ -732,6 +732,115 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+func TestAddExplicitAgyMember(t *testing.T) {
+	r := newRig(t)
+	seed := r.add("pane", "w1:p1", "name", "seed", "brief", "b")
+	r.herdr.set("w1:p1", "idle")
+	if _, err := r.svc.Model(obj("pane", "w1:p1", "name", "coordinator", "model", "opus")); err != nil {
+		t.Fatal(err)
+	}
+	r.herdr.resetStarts()
+
+	// Explicit --agent agy from claude+opus coordinator succeeds without leaking opus.
+	addedDefault := r.add("pane", "w1:p1", "name", "auditor", "brief", "check default model", "agent", "agy")
+	if len(addedDefault.Added) != 1 {
+		t.Fatalf("expected 1 added, got %+v", addedDefault)
+	}
+	st := r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Val("agent") != "agy" || st[0].Val("title") != "auditor" || st[0].Has("args") {
+		t.Fatalf("unexpected start for auditor: %s", jsonx.MarshalString(st))
+	}
+	if m := member(r.snap("pane", "w1:p1"), "auditor"); m["agent"] != "agy" || m["model"] != nil {
+		t.Fatalf("unexpected auditor member: %+v", m)
+	}
+
+	// Explicit --agent agy --model passes --model; helper spawned without --agent inherits agy + model.
+	r.herdr.resetStarts()
+	addedReviewer := r.add("pane", "w1:p1", "name", "reviewer", "brief", "review diff", "agent", "agy", "model", "gemini-4-neon-high")
+	reviewerPane := addedReviewer.Added[0].Pane
+	wantArgs := []any{"--model", "gemini-4-neon-high"}
+	st = r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Val("agent") != "agy" || st[0].Val("title") != "reviewer" || !reflect.DeepEqual(st[0].Val("args"), wantArgs) {
+		t.Fatalf("unexpected start for reviewer: %s", jsonx.MarshalString(st))
+	}
+
+	r.herdr.resetStarts()
+	r.add("pane", reviewerPane, "name", "helper", "brief", "help reviewer")
+	st = r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Val("agent") != "agy" || st[0].Val("title") != "helper" || !reflect.DeepEqual(st[0].Val("args"), wantArgs) {
+		t.Fatalf("unexpected start for helper: %s", jsonx.MarshalString(st))
+	}
+	if m := member(r.snap("pane", "w1:p1"), "helper"); m["agent"] != "agy" || m["model"] != "gemini-4-neon-high" || m["parent"] != "reviewer" {
+		t.Fatalf("unexpected helper member: %+v", m)
+	}
+
+	// Reviving stopped reviewer preserves agy + model and rebinds pane.
+	r.herdr.mu.Lock()
+	kept := r.herdr.panes[:0]
+	for _, p := range r.herdr.panes {
+		if p.id != reviewerPane {
+			kept = append(kept, p)
+		}
+	}
+	r.herdr.panes = kept
+	r.herdr.mu.Unlock()
+	r.advance(120_000)
+	r.post("pane", "w1:p1", "text", "@reviewer please check one more edge case")
+	r.herdr.resetStarts()
+	r.svc.Sweep()
+	flush()
+	st = r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Has("pane") || st[0].Val("agent") != "agy" || st[0].Val("title") != "reviewer" || !reflect.DeepEqual(st[0].Val("args"), wantArgs) {
+		t.Fatalf("unexpected revive start: %s", jsonx.MarshalString(st))
+	}
+	revivedPane, _ := member(r.snap("pane", "w1:p1"), "reviewer")["pane"].(string)
+	if revivedPane == "" || revivedPane == reviewerPane {
+		t.Fatalf("expected reviewer pane rebound from %q, got %q", reviewerPane, revivedPane)
+	}
+
+	// Invalid --agent rejects with bad_agent and updated allowlist message.
+	var se *Error
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "bad", "brief", "b", "agent", "gemini")); !errors.As(err, &se) || se.Code != "bad_agent" || se.Message != "--agent is one of claude, codex, pi, codebuddy, agy" {
+		t.Fatalf("unexpected error for invalid agent: %v", err)
+	}
+
+	// Trust-screen deferral: --pane w1:p9 leaves member alive with Intro queued and delivers once settled at idle.
+	r.herdr.mu.Lock()
+	r.herdr.fail = "agent waiting on trust prompt; retry with --pane w1:p9"
+	r.herdr.mu.Unlock()
+	deferred, err := r.svc.Add(obj("pane", "w1:p1", "name", "trusted", "brief", "check trust", "agent", "agy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deferred.Added) != 0 || len(deferred.Errors) != 1 {
+		t.Fatalf("expected deferred error outcome, got %+v", deferred)
+	}
+	r.svc.mu.Lock()
+	tm := r.svc.swarms[seed.Swarm].Members.Get("trusted")
+	killed, paneID, intro := tm.Killed, tm.PaneID, tm.Intro
+	r.svc.mu.Unlock()
+	if killed || paneID != "w1:p9" || intro == "" {
+		t.Fatalf("expected live member with queued intro on w1:p9, got killed=%v pane=%q intro=%q", killed, paneID, intro)
+	}
+
+	r.herdr.mu.Lock()
+	r.herdr.fail = ""
+	r.herdr.panes = append(r.herdr.panes, &fakePane{id: "w1:p9", tab: "w1:t9", ws: "w1", agent: "agy", status: "idle", cwd: "/repo"})
+	r.herdr.mu.Unlock()
+	r.herdr.resetStarts()
+	r.settle()
+	st = r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Val("pane") != "w1:p9" || !strings.Contains(str(st[0].Val("text")), "check trust") {
+		t.Fatalf("expected queued intro delivered to w1:p9, got %s", jsonx.MarshalString(st))
+	}
+	r.svc.mu.Lock()
+	remIntro := r.svc.swarms[seed.Swarm].Members.Get("trusted").Intro
+	r.svc.mu.Unlock()
+	if remIntro != "" {
+		t.Fatalf("expected intro cleared after delivery, got %q", remIntro)
+	}
+}
+
 func TestLoadSkipsTornLines(t *testing.T) {
 	r := newRig(t)
 	res := r.add("pane", "w1:p1", "name", "parser", "brief", "b")
