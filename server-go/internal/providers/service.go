@@ -276,7 +276,7 @@ func (s *Service) Create(w http.ResponseWriter, r *http.Request, body []byte, ov
 		id, name, typ, apiKey, base, now, now)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: providers.id") {
-			httpx.Error(w, r, 500, "Failed to create provider: UNIQUE constraint failed: providers.id")
+			httpx.Error(w, r, 409, "Provider already exists")
 			return nil
 		}
 		return errDefer

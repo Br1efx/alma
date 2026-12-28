@@ -11337,7 +11337,11 @@ Write it in the same language as the user's message (or the agent's reply if the
                     return res.status(201).json(publicProvider(updated));
                 }
             }
-            let newProvider = databaseService.createProvider(name, normalizedType, storedKey, normalizedBaseURL, magpie?.id ?? id);
+            const targetId = magpie?.id ?? id;
+            if (typeof targetId === 'string' && targetId && databaseService.getProviderByIdFromDatabaseOnly(targetId)) {
+                return res.status(409).json({ error: 'Provider already exists' });
+            }
+            let newProvider = databaseService.createProvider(name, normalizedType, storedKey, normalizedBaseURL, targetId);
 
             // Apply additional fields if provided (especially for ACP providers)
             const additionalUpdates: Record<string, unknown> = {};
@@ -11368,8 +11372,12 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             res.status(201).json(publicProvider(newProvider));
         } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes('UNIQUE constraint failed: providers.id')) {
+                return res.status(409).json({ error: 'Provider already exists' });
+            }
             console.error('Error creating provider:', error);
-            res.status(500).json({ error: `Failed to create provider: ${error instanceof Error ? error.message : String(error)}` });
+            res.status(500).json({ error: `Failed to create provider: ${message}` });
         }
     }
 

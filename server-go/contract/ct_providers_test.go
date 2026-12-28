@@ -88,6 +88,12 @@ func TestProvidersCreateValidation(t *testing.T) {
 	if p["type"] != "google" {
 		t.Fatalf("type gemini stored as %v, want google", p["type"])
 	}
+
+	// Duplicate id returns 409 without leaking SQLite details.
+	dup := c.post("/api/providers", map[string]any{"id": id, "name": "CT alias", "type": "gemini", "apiKey": ""}).Want(409).Obj()
+	if dup["error"] != "Provider already exists" {
+		t.Fatalf("duplicate provider error = %v, want Provider already exists", dup["error"])
+	}
 }
 
 func TestProviderModels(t *testing.T) {

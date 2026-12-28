@@ -557,3 +557,45 @@ func TestModelsExcludesMagpieImageDrawer(t *testing.T) {
 		t.Fatalf("non-magpie image model should remain in /api/models: %s", body)
 	}
 }
+
+func TestCreateDuplicateIDReturnsConflict(t *testing.T) {
+	r := newRig(t)
+	var changes int
+	r.svc.Changed = func() { changes++ }
+
+	w, err := r.do(t, http.MethodPost, "/api/providers", `{"id":"deepseek","name":"DeepSeek","type":"deepseek","apiKey":"sk-existing","models":["deepseek-chat"],"enabled":true,"baseURL":"https://api.deepseek.com"}`)
+	if err != nil || w.Code != 201 {
+		t.Fatalf("first create: err=%v status=%d body=%s", err, w.Code, w.Body.String())
+	}
+	if changes != 1 {
+		t.Fatalf("changes after first create = %d, want 1", changes)
+	}
+
+	w, err = r.do(t, http.MethodPost, "/api/providers", `{"id":"deepseek","name":"DeepSeek","type":"deepseek","apiKey":"","models":[],"enabled":true,"baseURL":"https://api.deepseek.com"}`)
+	if err != nil {
+		t.Fatalf("duplicate create returned error %v, want nil (handled 409)", err)
+	}
+	if w.Code != 409 {
+		t.Fatalf("duplicate create status = %d, want 409; body=%s", w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != `{"error":"Provider already exists"}` {
+		t.Fatalf("duplicate create body = %s, want {\"error\":\"Provider already exists\"}", got)
+	}
+	if changes != 1 {
+		t.Fatalf("duplicate create broadcast change: changes=%d, want 1", changes)
+	}
+
+	var apiKey, models string
+	if err := r.db.QueryRow(`select api_key, models from providers where id = 'deepseek'`).Scan(&apiKey, &models); err != nil {
+		t.Fatalf("read existing provider: %v", err)
+	}
+	if apiKey != "sk-existing" || models != `["deepseek-chat"]` {
+		t.Fatalf("existing provider mutated: api_key=%q models=%s", apiKey, models)
+	}
+
+	// Creating another provider with a distinct or generated id still succeeds.
+	w, err = r.do(t, http.MethodPost, "/api/providers", `{"name":"Custom","type":"custom","apiKey":"sk-other","baseURL":"https://example.com/v1"}`)
+	if err != nil || w.Code != 201 {
+		t.Fatalf("subsequent create: err=%v status=%d body=%s", err, w.Code, w.Body.String())
+	}
+}
