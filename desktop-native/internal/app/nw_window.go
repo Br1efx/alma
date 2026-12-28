@@ -225,16 +225,21 @@ func (a *App) nwWindowFor(id string) *App {
 func (a *App) nwOpenThread(id string) {
 	w := a.nwWindowFor(id)
 	open := func() {
-		w.menusShowWindow()
+		w.rcRoot().menusShowWindow()
 		if w.ibxOpenUnread("alma:" + id) { // ibx_open.go: unread messages open in the inbox
 			return
 		}
+		if w.rc.parent != nil {
+			r := w.rcRoot()
+			if r.rc.sel != w.rc.host || r.rc.pending != "" {
+				r.rcPick(w.rc.host, true)
+			}
+		} else if (w.rc.sel != "" || w.rc.pending != "") && !w.gd1IsClientOnly() {
+			w.rcPick("", true)
+		}
 		w.navigate(id)
 		w.ntFollowThread(id) // nt_follow.go
-	}
-	if w == a {
-		open()
-		return
+		w.ntLeaveFocusFor(id)
 	}
 	w.update(open)
 }

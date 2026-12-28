@@ -282,6 +282,7 @@ func (a *App) rcCommit(id string) {
 			if h := hdsRouteHost(r.hds.lastAgents); h != "" && h != hid {
 				r.hds.lastAgents = "" // the other computer's pane
 			}
+			r.hds.followed = "" // allow a later route on the old host to switch back
 			reg.Select(hid)
 		}
 	}

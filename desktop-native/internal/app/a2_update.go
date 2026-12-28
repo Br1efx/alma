@@ -134,8 +134,7 @@ func (a *App) a2AnnounceReady(version string) {
 	_ = hdnShow(mygo.NotificationOptions{Title: title, Body: body, Silent: true}, func() {
 		a.update(func() {
 			if a.win != nil {
-				a.win.Show()
-				a.win.Focus()
+				a.menusShowWindow()
 				// The click asked about the update: the Software Update
 				// dialog answers it, whichever view the window is on.
 				if aboutUpd.status == "update-downloaded" {

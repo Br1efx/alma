@@ -431,10 +431,8 @@ func (a *App) hdsAlert(al herdr.Alert) {
 	}
 	path := al.Path
 	n := qwNtNotification{Title: al.Title, Subtitle: al.Subtitle, Message: al.Body, CTA: al.CTA, Route: path, OnClick: func() {
-		if a.win != nil {
-			a.win.Focus()
-		}
 		a.update(func() {
+			a.menusShowWindow()
 			if a.hdsAlertGone(path) {
 				a.showToast(i18n.T("chat.herdrChat.closed", "herdr chat, closed"))
 				return
@@ -442,8 +440,7 @@ func (a *App) hdsAlert(al herdr.Alert) {
 			if al.HostID == herdr.LocalHostID && a.ibxOpenUnread("herdr:"+al.PaneID) { // ibx_open.go
 				return
 			}
-			a.navigate(path)
-			a.ntFollowAgent(path) // nt_follow.go
+			a.ntOpenAgent(path) // nt_follow.go
 		})
 	}}
 	if al.StatusLabel != "" {

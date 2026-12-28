@@ -1,6 +1,10 @@
 package app
 
-import "github.com/yetone/alma/desktop-native/internal/herdr"
+import (
+	"strings"
+
+	"github.com/yetone/alma/desktop-native/internal/herdr"
+)
 
 // A notification's click shows what it is about in the sidebar too, not
 // only in the main area (Discord: Sloan): with the sidebar kept to one
@@ -70,4 +74,51 @@ func hdsFollowSpace(snap herdr.Snapshot, cur, pane string) (string, bool) {
 		return sp.ID, true
 	}
 	return p.WorkspaceID, true
+}
+
+// ntOpenAgent opens a herdr agent route from a notification click: it
+// switches the window back to that agent's computer when needed (clearing
+// a stale followed host so hdsFollowRoute will not skip it), follows the
+// agent's workspace in the sidebar, and leaves focus mode when a filled
+// dock would cover the conversation.
+func (a *App) ntOpenAgent(path string) {
+	if host, _, ok := herdr.AgentsRoute(path); ok && a.hds.reg != nil {
+		if a.hds.reg.State().Selected != host {
+			a.hds.followed = ""
+			a.hds.reg.Select(host)
+		}
+		a.rcFollow(host)
+	}
+	a.navigate(path)
+	a.ntFollowAgent(path)
+	a.ntLeaveFocusFor(path)
+}
+
+// ntLeaveFocusFor leaves dock focus mode when clicking a notification to
+// open route would otherwise leave the conversation covered by a filled
+// dock — either because focus mode is active right now, or because the
+// fill preference is on and route opens its own dock.
+func (a *App) ntLeaveFocusFor(route string) {
+	if a.bpFocusActive() || (a.bpFocusPref() && a.ntRouteOpensDock(route)) {
+		a.bpSetFocus(false)
+	}
+}
+
+// ntRouteOpensDock reports whether entering route opens a dock on its own.
+func (a *App) ntRouteOpensDock(route string) bool {
+	if host, pane, ok := herdr.AgentsRoute(route); ok {
+		return artHdDocks()["hd:"+host+":"+pane].Open
+	}
+	if route == "" || strings.HasPrefix(route, "/") {
+		return false
+	}
+	if artThreadPinned(route) {
+		return true
+	}
+	if !a.c1Art().touched[route] {
+		if rec, ok := c1ArtReadSessions()[route]; ok && rec.WorkspaceID != "" {
+			return true
+		}
+	}
+	return false
 }

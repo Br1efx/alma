@@ -314,6 +314,10 @@ func (a *App) showSettings(tab, anchor string) {
 		a.ensureSettingsLoaded(a.sw.win == nil)
 	}
 	if a.sw.win != nil {
+		if a.sw.win.IsMinimized() {
+			a.sw.win.Restore()
+		}
+		a.sw.win.Show()
 		a.sw.win.Focus()
 		a.sw.win.Invalidate()
 		return
