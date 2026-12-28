@@ -37,6 +37,7 @@ type fakeHerdr struct {
 	calls  []fakeCall
 	next   int
 	fail   string
+	failAt int
 }
 
 func (f *fakeHerdr) Panes() map[string]*Pane {
@@ -60,7 +61,7 @@ func (f *fakeHerdr) Start(body *jsonx.Object) (Started, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts = append(f.starts, body.Clone())
-	if f.fail != "" {
+	if f.fail != "" && (f.failAt == 0 || len(f.starts) == f.failAt) {
 		return Started{}, errors.New(f.fail)
 	}
 	if pane := str(body.Val("pane")); pane != "" {
@@ -710,6 +711,154 @@ func TestRefusals(t *testing.T) {
 	var se *Error
 	if _, err := off.Add(obj("pane", "w1:p1", "name", "x", "brief", "b")); !errors.As(err, &se) || se.Status != 503 {
 		t.Fatal(err)
+	}
+}
+
+func TestFirstAddValidationFailureLeavesNoBoard(t *testing.T) {
+	r := newRig(t)
+	var se *Error
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "reviewer", "agent", "unsupported-agent", "brief", "Review the design")); !errors.As(err, &se) || se.Code != "bad_agent" {
+		t.Fatalf("got err=%v", err)
+	}
+	if swarms := r.svc.List().Swarms; len(swarms) != 0 {
+		t.Fatalf("expected no swarms after bad_agent, got %+v", swarms)
+	}
+	if entries, err := os.ReadDir(r.dir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected no swarm files on disk, got entries=%v err=%v", entries, err)
+	}
+	if _, err := r.svc.Status(obj("pane", "w1:p1")); !errors.As(err, &se) || se.Code != "not_in_swarm" {
+		t.Fatalf("expected not_in_swarm, got %v", err)
+	}
+	r.svc.Stop()
+	r.svc = r.make()
+	if swarms := r.svc.List().Swarms; len(swarms) != 0 {
+		t.Fatalf("expected no swarms after reload, got %+v", swarms)
+	}
+
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "reviewer", "workspace", "bogus", "brief", "Review the design")); !errors.As(err, &se) || se.Code != "bad_workspace" {
+		t.Fatalf("expected bad_workspace, got %v", err)
+	}
+	if len(r.svc.List().Swarms) != 0 {
+		t.Fatalf("expected no swarms after bad_workspace")
+	}
+
+	r.herdr.mu.Lock()
+	r.herdr.panes[0].cwd = ""
+	r.herdr.mu.Unlock()
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "reviewer", "workspace", "share", "brief", "Review the design")); !errors.As(err, &se) || se.Code != "no_cwd" {
+		t.Fatalf("expected no_cwd, got %v", err)
+	}
+	if len(r.svc.List().Swarms) != 0 {
+		t.Fatalf("expected no swarms after no_cwd")
+	}
+	r.herdr.mu.Lock()
+	r.herdr.panes[0].cwd = "/repo"
+	r.herdr.mu.Unlock()
+
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "reviewer", "channels", []any{"missing"}, "brief", "Review the design")); !errors.As(err, &se) || se.Code != "no_channel" {
+		t.Fatalf("expected no_channel, got %v", err)
+	}
+	if entries, err := os.ReadDir(r.dir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected no files after no_channel, got %v %v", entries, err)
+	}
+
+	// Existing board stays intact when a subsequent add fails validation.
+	res := r.add("pane", "w1:p1", "name", "reviewer", "agent", "codex", "brief", "Review the design")
+	if len(res.Added) != 1 {
+		t.Fatalf("%+v", res)
+	}
+	if _, err := r.svc.Add(obj("pane", "w1:p1", "name", "other", "agent", "unsupported-agent", "brief", "Other work")); !errors.As(err, &se) || se.Code != "bad_agent" {
+		t.Fatalf("expected bad_agent on existing board, got %v", err)
+	}
+	if len(r.svc.List().Swarms) != 1 {
+		t.Fatalf("expected existing board to remain")
+	}
+	if len(r.snap("pane", "w1:p1")["members"].([]any)) != 2 {
+		t.Fatalf("expected existing board members untouched")
+	}
+}
+
+func TestPartialBatchAddKeepsBoard(t *testing.T) {
+	r := newRig(t)
+	r.herdr.fail = "start failed for second worker"
+	r.herdr.failAt = 2
+	res := r.add("pane", "w1:p1", "name", "shard", "brief", "do your slice", "tasks", []any{"part-1", "part-2"})
+	if len(res.Added) != 1 || len(res.Errors) != 1 {
+		t.Fatalf("expected 1 added and 1 error, got %+v", res)
+	}
+	if len(r.svc.List().Swarms) != 1 {
+		t.Fatalf("expected board kept after partial batch add")
+	}
+}
+
+func TestPaneIDFromError(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		msg  string
+		want string
+	}{
+		{
+			name: "not_started_backticks",
+			msg:  "the task was typed into hc:t42 but the agent didn't start on it, even after pressing Enter 3 more times. Look at that chat (`alma herdr read --pane hc:t42`): the task may still be sitting in its input box",
+			want: "hc:t42",
+		},
+		{
+			name: "trust_prompt_space",
+			msg:  "the new chat hc:t42 is waiting on the user at \"Trust?\", so the task was not sent. Ask the user whether to trust that folder; then `alma herdr answer --pane hc:t42 --option 1` and `alma herdr send --pane hc:t42 \"<task>\"`",
+			want: "hc:t42",
+		},
+		{
+			name: "mesh_pane_id",
+			msg:  "Look at that chat (`alma herdr read --pane hc:box/t7`): pending",
+			want: "hc:box/t7",
+		},
+		{
+			name: "trailing_colon",
+			msg:  "see --pane hc:t42: still waiting",
+			want: "hc:t42",
+		},
+		{
+			name: "placeholder_ignored",
+			msg:  "run alma herdr read --pane <pane>",
+			want: "",
+		},
+		{
+			name: "no_pane_flag",
+			msg:  "agent exited immediately",
+			want: "",
+		},
+	} {
+		if got := paneIDFromError(c.msg); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAddRecoversPaneIDFromNotStartedError(t *testing.T) {
+	r := newRig(t)
+	r.herdr.fail = "the task was typed into hc:t42 but the agent didn't start on it, even after pressing Enter 3 more times. Look at that chat (`alma herdr read --pane hc:t42`): the task may still be sitting in its input box"
+	res := r.add("pane", "w1:p1", "name", "worker", "brief", "Inspect logs")
+	if len(res.Added) != 0 || len(res.Errors) != 1 {
+		t.Fatalf("%+v", res)
+	}
+	w := member(r.snap("pane", "w1:p1"), "worker")
+	if w["pane"] != "hc:t42" {
+		t.Fatalf("recovered pane=%q, want %q", w["pane"], "hc:t42")
+	}
+	if w["state"] == "killed" {
+		t.Fatalf("expected worker kept alive, got state=%v", w["state"])
+	}
+
+	// Once hc:t42 is visible and idle in herdr, sweep finds it by exact pane id and delivers intro.
+	r.herdr.mu.Lock()
+	r.herdr.fail = ""
+	r.herdr.panes = append(r.herdr.panes, &fakePane{id: "hc:t42", tab: "hc:tab42", ws: "w1", agent: "claude", status: "idle", cwd: "/repo"})
+	r.herdr.mu.Unlock()
+	r.herdr.resetStarts()
+	r.settle()
+	st := r.herdr.startsCopy()
+	if len(st) != 1 || st[0].Val("pane") != "hc:t42" || !strings.Contains(str(st[0].Val("text")), "Inspect logs") {
+		t.Fatalf("expected intro delivered to hc:t42, got %s", jsonx.MarshalString(st))
 	}
 }
 

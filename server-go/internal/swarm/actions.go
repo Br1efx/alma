@@ -38,12 +38,22 @@ func lowerName(v any) string { return strings.ToLower(jsonx.TrimJS(strOr(v))) }
 func trimHash(s string) string { return strings.TrimPrefix(s, "#") }
 
 var (
-	// The error names the pane inside a `command`: the closing backtick is
-	// not part of it.
-	paneInErr = lazyre.New(`--pane ([^` + jsS + `\x60]+)`)
+	// The error names the pane inside a `command`: surrounding markdown and
+	// sentence punctuation is not part of it.
+	paneInErr = lazyre.New(`--pane[` + jsS + `]+([^` + jsS + "`" + `'"()\[\]{}<>,;]+)`)
 	modelRE   = lazyre.New(`^[A-Za-z0-9_./:@\[\]-]+$`)
 	channelRE = NameRE
 )
+
+// paneIDFromError extracts the pane id from a herdr start error mentioning
+// `--pane <id>`, trimming surrounding markdown/sentence punctuation.
+func paneIDFromError(msg string) string {
+	x := paneInErr.FindStringSubmatch(msg)
+	if x == nil {
+		return ""
+	}
+	return strings.TrimRight(x[1], ":.")
+}
 
 // Added is one started member.
 type Added struct {
@@ -78,6 +88,17 @@ func (s *Service) Add(b *jsonx.Object) (*AddResult, error) {
 	brief := jsonx.TrimJS(str(b.Val("brief")))
 	if brief == "" {
 		return nil, fail(400, "no_brief", "a worker needs a brief: --brief \"<everything it needs to know>\"")
+	}
+	wanted := jsonx.TrimJS(str(b.Val("agent")))
+	if wanted != "" && !contains(agents, wanted) {
+		return nil, fail(400, "bad_agent", "--agent is one of "+strings.Join(agents, ", "))
+	}
+	workspace := str(b.Val("workspace"))
+	if workspace == "" {
+		workspace = "inherit"
+	}
+	if workspace != "inherit" && workspace != "share" && workspace != "branch" {
+		return nil, fail(400, "bad_workspace", "--workspace is inherit, share or branch")
 	}
 	var tasks []string
 	if arr, ok := b.Val("tasks").([]any); ok {
@@ -118,7 +139,7 @@ func (s *Service) Add(b *jsonx.Object) (*AddResult, error) {
 		st.Members.Set(&Member{Name: Coordinator, Role: "coordinator", PaneID: pane, Agent: agent, Channels: []string{Main}, JoinedAt: now})
 		adder = st.Members.Get(Coordinator)
 	}
-	res, started, err := s.addMembers(st, adder, b, name, brief, tasks, n)
+	res, started, err := s.addMembers(st, adder, b, name, brief, wanted, workspace, tasks, n)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -179,7 +200,7 @@ type startJob struct {
 // addMembers checks the request and writes the brief and the members; a new
 // swarm is kept only from there on, so a refused first `add` leaves no board
 // behind (X: @ycyc0421). The lock is held.
-func (s *Service) addMembers(st *State, adder *Member, b *jsonx.Object, name, brief string, tasks []string, n int) (*AddResult, []startJob, error) {
+func (s *Service) addMembers(st *State, adder *Member, b *jsonx.Object, name, brief, wanted, workspace string, tasks []string, n int) (*AddResult, []startJob, error) {
 	names := []string{name}
 	if n > 0 {
 		names = make([]string, n)
@@ -203,10 +224,6 @@ func (s *Service) addMembers(st *State, adder *Member, b *jsonx.Object, name, br
 			return nil, nil, fail(409, "name_taken", "there is already a @"+name)
 		}
 	}
-	wanted := jsonx.TrimJS(str(b.Val("agent")))
-	if wanted != "" && !contains(agents, wanted) {
-		return nil, nil, fail(400, "bad_agent", "--agent is one of "+strings.Join(agents, ", "))
-	}
 	// Unset: the user's coding agent (Settings), which startHerdrTask picks.
 	agent := wanted
 	if agent == "" && contains(agents, adder.Agent) {
@@ -223,13 +240,6 @@ func (s *Service) addMembers(st *State, adder *Member, b *jsonx.Object, name, br
 		} else if st.Cwd != nil {
 			cwd = *st.Cwd
 		}
-	}
-	workspace := str(b.Val("workspace"))
-	if workspace == "" {
-		workspace = "inherit"
-	}
-	if workspace != "inherit" && workspace != "share" && workspace != "branch" {
-		return nil, nil, fail(400, "bad_workspace", "--workspace is inherit, share or branch")
 	}
 	if workspace != "inherit" && cwd == "" {
 		return nil, nil, fail(400, "no_cwd", "a separate working copy needs a folder; the coordinator has none")
@@ -324,8 +334,8 @@ func (s *Service) startMember(host Host, st *State, j startJob) (o startOutcome)
 		// A chat that opened but stopped at its trust screen is still a
 		// member: its first message goes once the user answers the screen
 		// and the agent waits.
-		if x := paneInErr.FindStringSubmatch(msg); x != nil {
-			m.PaneID = x[1]
+		if paneID := paneIDFromError(msg); paneID != "" {
+			m.PaneID = paneID
 			m.Intro = intro
 		} else {
 			m.Killed = true

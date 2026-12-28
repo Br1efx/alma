@@ -58,6 +58,15 @@ export class SwarmError extends Error {
 // --no-daemon for a Codex that has it (Discord: T_KMO): herdr/codex-no-daemon.ts.
 export { probeCodexNoDaemon };
 
+const PANE_IN_ERR = /--pane\s+([^\s`'"()[\]{}<>,;]+)/;
+
+/** Extracts the pane id from a herdr start error mentioning `--pane <id>`. */
+export function paneIdFromError(msg: string): string | undefined {
+    const m = PANE_IN_ERR.exec(msg);
+    const id = m?.[1].replace(/[:.]+$/, '');
+    return id || undefined;
+}
+
 /** A member's launch flags: its model, and --no-daemon for a Codex that has it. */
 export function memberArgs(agent: string | undefined, model: string | undefined, noDaemon: boolean): string[] | undefined {
     const args = [...(agent === 'codex' && noDaemon ? ['--no-daemon'] : []), ...(model ? ['--model', model] : [])];
@@ -542,6 +551,10 @@ export class SwarmService {
         if (bad) throw new SwarmError(400, 'bad_name', bad);
         const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
         if (!brief) throw new SwarmError(400, 'no_brief', 'a worker needs a brief: --brief "<everything it needs to know>"');
+        const wanted = typeof body.agent === 'string' && body.agent.trim() ? body.agent.trim() : undefined;
+        if (wanted && !AGENTS.includes(wanted)) throw new SwarmError(400, 'bad_agent', `--agent is one of ${AGENTS.join(', ')}`);
+        const workspace = typeof body.workspace === 'string' && body.workspace ? body.workspace : 'inherit';
+        if (!['inherit', 'share', 'branch'].includes(workspace)) throw new SwarmError(400, 'bad_workspace', '--workspace is inherit, share or branch');
         const tasks = Array.isArray(body.tasks) ? body.tasks.filter((t): t is string => typeof t === 'string' && !!t.trim()).map(t => t.trim()) : [];
         const n = tasks.length || Math.max(0, Math.min(12, Number(body.n) || 0));
 
@@ -588,14 +601,10 @@ export class SwarmService {
         if (Object.keys(s.members).length + names.length > MEMBERS_MAX) throw new SwarmError(400, 'too_many', `a swarm has at most ${MEMBERS_MAX} members`);
         if (Object.values(s.members).some(x => x.name === name || x.group === name)) throw new SwarmError(409, 'name_taken', `there is already a @${name}`);
 
-        const wanted = typeof body.agent === 'string' && body.agent.trim() ? body.agent.trim() : undefined;
-        if (wanted && !AGENTS.includes(wanted)) throw new SwarmError(400, 'bad_agent', `--agent is one of ${AGENTS.join(', ')}`);
         // Unset: the user's coding agent (Settings), which startHerdrTask picks.
         const agent = wanted ?? (AGENTS.includes(adder.agent) ? adder.agent : undefined);
         const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : !wanted || wanted === adder.agent ? adder.model : undefined;
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (adder.workdir ?? s.cwd ?? undefined);
-        const workspace = typeof body.workspace === 'string' && body.workspace ? body.workspace : 'inherit';
-        if (!['inherit', 'share', 'branch'].includes(workspace)) throw new SwarmError(400, 'bad_workspace', '--workspace is inherit, share or branch');
         if (workspace !== 'inherit' && !cwd) throw new SwarmError(400, 'no_cwd', 'a separate working copy needs a folder; the coordinator has none');
         // A helper joins its adder's channels unless told otherwise; #main always.
         const asked = Array.isArray(body.channels) ? body.channels.map(c => String(c).replace(/^#/, '').toLowerCase()).filter(Boolean) : [];
@@ -673,9 +682,9 @@ export class SwarmService {
                     const msg = err instanceof Error ? err.message : String(err);
                     // A chat that opened but stopped at its trust screen is still a member: its first
                     // message goes once the user answers the screen and the agent waits.
-                    const paneMatch = /--pane ([^\s`]+)/.exec(msg);
-                    if (paneMatch) {
-                        m.paneId = paneMatch[1];
+                    const paneId = paneIdFromError(msg);
+                    if (paneId) {
+                        m.paneId = paneId;
                         m.intro = intro;
                     } else m.killed = true;
                     return { ok: false as const, name: m.name, error: `${m.name}: ${msg}` };

@@ -6,7 +6,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { BoardHerdrHost } from '../herdr';
 import { isDonePost, parseMentions, parseRefs, recipients, STALL_MAX, STALL_MS, STALL_REPEAT_MS, stallTick, validName, type SwarmState } from './core';
-import { memberArgs, SwarmError, SwarmService } from './swarm';
+import { sendTask, type TaskDeps } from '../herdr/task';
+import { memberArgs, paneIdFromError, SwarmError, SwarmService } from './swarm';
 
 interface Pane {
     pane_id: string;
@@ -399,5 +400,140 @@ describe('SwarmService', () => {
         await svc.add({ pane: 'w1:p1', name: 'parser', brief: 'Read the code.' });
         const snap = svc.snapshot({ pane: 'w1:p1' }) as { members: { name: string; pane?: string }[] };
         expect(snap.members.find(m => m.name === 'parser')?.pane).toBe('hc:t42');
+    });
+
+    it('does not create a coordinator-only board when first add fails validation', async () => {
+        await expect(svc.add({ pane: 'w1:p1', name: 'reviewer', agent: 'unsupported-agent', brief: 'Review the design' })).rejects.toMatchObject({
+            code: 'bad_agent',
+        });
+        expect(svc.list().swarms).toEqual([]);
+        expect(fs.readdirSync(dir)).toEqual([]);
+        expect(() => svc.status({ pane: 'w1:p1' })).toThrow(/no swarm/);
+        svc.stop();
+        svc = make();
+        expect(svc.list().swarms).toEqual([]);
+
+        await expect(svc.add({ pane: 'w1:p1', name: 'reviewer', workspace: 'bogus', brief: 'Review the design' })).rejects.toMatchObject({
+            code: 'bad_workspace',
+        });
+        expect(svc.list().swarms).toEqual([]);
+
+        herdr.panes[0].cwd = '';
+        await expect(svc.add({ pane: 'w1:p1', name: 'reviewer', workspace: 'share', brief: 'Review the design' })).rejects.toMatchObject({
+            code: 'no_cwd',
+        });
+        expect(svc.list().swarms).toEqual([]);
+        herdr.panes[0].cwd = '/repo';
+
+        await expect(svc.add({ pane: 'w1:p1', name: 'reviewer', channels: ['missing'], brief: 'Review the design' })).rejects.toMatchObject({
+            code: 'no_channel',
+        });
+        expect(svc.list().swarms).toEqual([]);
+        expect(fs.readdirSync(dir)).toEqual([]);
+
+        // Existing board stays intact when a later add fails validation.
+        const first = await svc.add({ pane: 'w1:p1', name: 'reviewer', agent: 'codex', brief: 'Review the design' });
+        expect(first.added).toHaveLength(1);
+        await expect(svc.add({ pane: 'w1:p1', name: 'other', agent: 'unsupported-agent', brief: 'Other work' })).rejects.toMatchObject({
+            code: 'bad_agent',
+        });
+        expect(svc.list().swarms).toHaveLength(1);
+        expect((svc.snapshot({ pane: 'w1:p1' }) as { members: { name: string }[] }).members.map(m => m.name)).toEqual(['coordinator', 'reviewer']);
+    });
+
+    it('keeps the board when a batch add partially succeeds', async () => {
+        let calls = 0;
+        const baseHost = herdr.host();
+        svc.stop();
+        svc = new SwarmService({
+            dir,
+            now: () => now,
+            herdr: () => ({
+                ...baseHost,
+                start: async body => {
+                    calls++;
+                    if (calls === 2) throw new Error('start failed for second worker');
+                    return baseHost.start(body);
+                },
+            }),
+        });
+        const res = await svc.add({ pane: 'w1:p1', name: 'shard', brief: 'do your slice', tasks: ['part-1', 'part-2'] });
+        expect(res.added).toHaveLength(1);
+        expect(res.errors).toHaveLength(1);
+        expect(svc.list().swarms).toHaveLength(1);
+    });
+
+    it('extracts pane ids cleanly from error messages without trailing markdown punctuation', () => {
+        expect(
+            paneIdFromError(
+                "the task was typed into hc:t42 but the agent didn't start on it, even after pressing Enter 3 more times. " +
+                    'Look at that chat (`alma herdr read --pane hc:t42`): the task may still be sitting in its input box'
+            )
+        ).toBe('hc:t42');
+        expect(
+            paneIdFromError(
+                'the new chat hc:t42 is waiting on the user at "Trust?", so the task was not sent. ' +
+                    'Ask the user whether to trust that folder; then `alma herdr answer --pane hc:t42 --option 1` and `alma herdr send --pane hc:t42 "<task>"`'
+            )
+        ).toBe('hc:t42');
+        expect(paneIdFromError('Look at that chat (`alma herdr read --pane hc:box/t7`): pending')).toBe('hc:box/t7');
+        expect(paneIdFromError('see --pane hc:t42: still waiting')).toBe('hc:t42');
+        expect(paneIdFromError('run alma herdr read --pane <pane>')).toBeUndefined();
+        expect(paneIdFromError('agent exited immediately')).toBeUndefined();
+    });
+
+    it('recovers hc:t42 cleanly from a real not_started error thrown by sendTask', async () => {
+        const taskSnap = {
+            workspaces: [{ workspace_id: 'w1', label: 'proj' }],
+            tabs: [{ tab_id: 'w1:t1', workspace_id: 'w1', number: 1, label: 'main' }],
+            panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', cwd: '/repo', agent: 'claude', agent_status: 'working' }],
+        } as Record<string, unknown[]>;
+        const deps: TaskDeps = {
+            snapshot: () => taskSnap,
+            sleep: async () => {},
+            call: async (method, params) => {
+                if (method === 'tab.create') {
+                    taskSnap.panes.push({ pane_id: 'hc:t42', workspace_id: params.workspace_id, tab_id: 'hc:tab42', agent_status: 'idle' });
+                    return { tab: { tab_id: 'hc:tab42' }, root_pane: { pane_id: 'hc:t42' } };
+                }
+                if (method === 'agent.prompt') return { status: 'idle', turn: 0, started: false };
+                return {};
+            },
+        };
+        let failFirst = true;
+        const baseHost = herdr.host();
+        svc.stop();
+        svc = new SwarmService({
+            dir,
+            now: () => now,
+            herdr: () => ({
+                ...baseHost,
+                start: async body => {
+                    if (failFirst) {
+                        failFirst = false;
+                        return sendTask(deps, { text: body.text, workspace: body.workspace, cwd: body.cwd, agent: body.agent as 'claude', title: body.title });
+                    }
+                    return baseHost.start(body);
+                },
+            }),
+        });
+
+        const res = await svc.add({ pane: 'w1:p1', name: 'worker', brief: 'Inspect logs' });
+        expect(res.added).toEqual([]);
+        expect(res.errors).toHaveLength(1);
+        expect(res.errors[0]).toContain('alma herdr read --pane hc:t42');
+
+        const snap = svc.snapshot({ pane: 'w1:p1' }) as { members: { name: string; pane: string; state: string }[] };
+        const worker = snap.members.find(m => m.name === 'worker')!;
+        expect(worker.pane).toBe('hc:t42');
+        expect(worker.state).not.toBe('killed');
+
+        // Once hc:t42 appears idle in herdr, sweep finds it by exact pane id and delivers intro.
+        herdr.panes.push({ pane_id: 'hc:t42', tab_id: 'hc:tab42', workspace_id: 'w1', agent: 'claude', agent_status: 'idle', cwd: '/repo' });
+        herdr.starts.length = 0;
+        settle();
+        expect(herdr.starts).toHaveLength(1);
+        expect(herdr.starts[0]).toMatchObject({ pane: 'hc:t42' });
+        expect(herdr.starts[0].text).toContain('Inspect logs');
     });
 });
