@@ -509,10 +509,14 @@ func (s *CoreSource) paneProcessInfo(pane string) (any, error) {
 }
 
 // Asking is whether a terminal with no turn yet showed a question when it
-// was last looked at (Claude's "Do you trust this folder?").
+// was last looked at (Claude's "Do you trust this folder?"), or a Codex pane
+// is waiting on a live Hooks review prompt.
 func (s *CoreStatus) Asking(address string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r := s.codexReview[address]; r != nil && r.review {
+		return true
+	}
 	_, turn := s.turns[address]
 	_, asked := s.screenAskedAt[address]
 	return !turn && asked
@@ -577,6 +581,9 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 					return nil, err
 				}
 				lastScreen = s.closeGoalPrompt(address, held, term, timeout)
+				if CodexHooksReview(lastScreen) {
+					return nil, &RPCError{Code: "agent_blocked", Message: "The agent is waiting on a hook review: review it on screen first."}
+				}
 			}
 		}
 	}
@@ -658,6 +665,7 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 		}
 		s.typed(address)
 		if agent == "codex" {
+			s.Status.NotePrompt(address)
 			cmd := strings.ToLower(jsonx.TrimJS(text))
 			if cmd == "/new" || cmd == "/clear" {
 				if sess := s.Sessions.SessionOf(term, "codex"); sess != nil {
@@ -794,6 +802,8 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 	}
 	if pressed {
 		sent = withStarted(sent)
+	} else if agent == "codex" {
+		s.Status.NotePrompt(address)
 	}
 	if pi != nil {
 		return pi.went(sent)

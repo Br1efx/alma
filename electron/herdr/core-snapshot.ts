@@ -490,8 +490,8 @@ export function coreSnapshot(
                     terminal_title_stripped: title,
                     ...(paneNames.has(address) ? { label: paneNames.get(address) } : {}),
                     agent_status: status,
-                    // What it waits for: an answer to its question, or leave to go on.
-                    ...(status === 'blocked' ? { blocked_kind: t.status?.kind === 'ask' ? 'ask' : 'approve' } : {}),
+                    // What it waits for: an answer to its question, a manual review, or leave to go on.
+                    ...(status === 'blocked' ? { blocked_kind: t.status?.kind === 'ask' || t.status?.kind === 'review' ? t.status.kind : 'approve' } : {}),
                     ...(status === 'blocked' && t.status?.screen ? { screen_ask: true } : {}),
                     agent_session: sessionOf(t, agent),
                     ...(parent && placed.has(parent) ? { parent_pane_id: coreId(parent) } : {}),

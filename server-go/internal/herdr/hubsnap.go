@@ -863,9 +863,10 @@ func CoreSnapshot(terminals []any, layout any, sessionOf func(t *jsonx.Object, a
 				}
 				p.Set("agent_status", status)
 				if status == "blocked" {
-					if k, _ := strAt(objOf(t.Val("status")), "kind"); k == "ask" {
-						p.Set("blocked_kind", "ask")
-					} else {
+					switch k, _ := strAt(objOf(t.Val("status")), "kind"); k {
+					case "ask", "review":
+						p.Set("blocked_kind", k)
+					default:
 						p.Set("blocked_kind", "approve")
 					}
 					if objOf(t.Val("status")).Val("screen") == true {

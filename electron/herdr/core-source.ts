@@ -46,7 +46,7 @@ import {
 } from './pi-session';
 import { codexGoalStatus } from './keep-going';
 import { piExtLabel, pruneDeadPiSessions, readPiPidSession, type PiPidSession } from './pi-live';
-import { TURN_READERS, agyDialogAsks, goalPromptOpen, hermesScreen, limitMenuOpen, pickerOpen, tailLines, waitsOnPerson, type HermesState, type Turn } from './core-status';
+import { TURN_READERS, agyDialogAsks, codexHooksReview, goalPromptOpen, hermesScreen, limitMenuOpen, pickerOpen, tailLines, waitsOnPerson, type HermesState, type Turn } from './core-status';
 import {
     SUBMIT_SETTLE_MS,
     TYPED_SLASH_GAP_MS,
@@ -513,6 +513,20 @@ export class HerdrCoreSource {
     /** Terminals whose screen asks the person to allow something, and when each screen was last read. */
     private asking = new Map<string, boolean>();
     private screenReadAt = new Map<string, number>();
+    /** Bounded Hooks review check state for Codex terminals, keyed by address. */
+    private codexReview = new Map<
+        string,
+        {
+            scope: string;
+            readScope: string;
+            seq: number;
+            awaiting: boolean;
+            review: boolean;
+            checked: boolean;
+            dismissed: boolean;
+            promptAt: number;
+        }
+    >();
     /** What each terminal's Hermes did when its screen last told (`hermesScreen`). */
     private hermes = new Map<string, HermesState>();
     /** A new shell's screen, and since when it has looked so, for `startAgent`. */
@@ -1957,6 +1971,67 @@ export class HerdrCoreSource {
                 }
                 continue;
             }
+            // Codex can report done/idle while stuck on its Hooks review screen
+            // (before any turn, or after a prompt that did not start a turn).
+            // Check the screen in a bounded way instead of polling all idle panes.
+            if ((reported === 'done' || reported === 'idle') && this.agentOf(t) === 'codex') {
+                if (this.shellHidesChildren && isShell(t) && !this.agentUnderShell(t)) continue;
+                const session = this.sessionOf(t, 'codex');
+                const file = session ? this.transcriptFile('codex', session, t.foreground?.cwd || t.cwd || undefined) : null;
+                const st = file ? statFile(file) : null;
+                const scope = this.codexScope(t, session, file, st);
+                const existing = this.codexReview.get(t.address);
+                const eligible =
+                    st === null ||
+                    (!!existing &&
+                        ((existing.scope === '' && existing.promptAt > 0) ||
+                            (existing.scope === scope && (existing.promptAt > 0 || existing.review || existing.dismissed))));
+                if (!eligible) continue;
+                kept.add(t.address);
+                const r = this.syncCodexReview(t.address, scope);
+                if (r.review || (!r.checked && !r.awaiting)) {
+                    if ((this.screenReadAt.get(t.address) ?? 0) <= now - 2_000) {
+                        const seq = r.seq;
+                        const readScope = r.scope;
+                        r.awaiting = true;
+                        r.readScope = readScope;
+                        this.screenThen(
+                            t.address,
+                            text => {
+                                const cur = this.codexReview.get(t.address);
+                                if (!cur || !cur.awaiting || cur.readScope !== cur.scope || cur.readScope !== readScope || cur.seq !== seq) return;
+                                cur.awaiting = false;
+                                cur.promptAt = 0;
+                                if (codexHooksReview(text)) {
+                                    cur.review = true;
+                                    cur.checked = false;
+                                    cur.dismissed = false;
+                                } else {
+                                    if (cur.review) cur.dismissed = true;
+                                    cur.review = false;
+                                    cur.checked = true;
+                                    this.screenAskedAt.delete(t.address);
+                                }
+                            },
+                            () => {
+                                const cur = this.codexReview.get(t.address);
+                                if (cur && cur.seq === seq) cur.awaiting = false;
+                            }
+                        );
+                    }
+                }
+                if (r.review) {
+                    if (!this.screenAskedAt.has(t.address)) this.screenAskedAt.set(t.address, now);
+                    t.status = { ...t.status, app: 'codex', state: 'blocked', kind: 'review', screen: true };
+                    t.status_ms = this.screenAskedAt.get(t.address)!;
+                } else if (r.dismissed && reported === 'done') {
+                    t.status = { ...t.status, app: 'codex', state: 'idle' };
+                    this.screenAskedAt.delete(t.address);
+                } else {
+                    this.screenAskedAt.delete(t.address);
+                }
+                continue;
+            }
             if (reported && (reported === 'blocked' || this.agentOf(t) !== 'claude')) continue;
             const agent = this.agentOf(t);
             // Hermes reports nothing to hc and keeps no transcript Alma
@@ -1991,9 +2066,59 @@ export class HerdrCoreSource {
             const st = file ? statFile(file) : null;
             if (agent && st === null && FIRST_SCREEN_AGENTS.has(agent)) {
                 // No turn yet: the agent may be on its first screen, asking
-                // whether to trust the folder. That waits on the person, so
-                // Chat offers its choices; a task typed at it would answer it.
+                // whether to trust the folder or review hooks. That waits on
+                // the person, so Chat offers its choices; a task typed at it
+                // would answer it.
                 kept.add(t.address);
+                if (agent === 'codex') {
+                    const scope = this.codexScope(t, session, file, st);
+                    const r = this.syncCodexReview(t.address, scope);
+                    if ((this.screenReadAt.get(t.address) ?? 0) <= now - 2_000) {
+                        const seq = r.seq;
+                        const readScope = r.scope;
+                        r.awaiting = true;
+                        r.readScope = readScope;
+                        this.screenThen(
+                            t.address,
+                            text => {
+                                const cur = this.codexReview.get(t.address);
+                                if (!cur || !cur.awaiting || cur.readScope !== cur.scope || cur.readScope !== readScope || cur.seq !== seq) return;
+                                cur.awaiting = false;
+                                cur.promptAt = 0;
+                                if (codexHooksReview(text)) {
+                                    cur.review = true;
+                                    cur.checked = false;
+                                    cur.dismissed = false;
+                                    this.asking.set(t.address, true);
+                                } else {
+                                    if (cur.review) {
+                                        cur.dismissed = true;
+                                        cur.checked = true;
+                                        this.screenAskedAt.delete(t.address);
+                                    }
+                                    cur.review = false;
+                                    this.asking.set(t.address, waitsOnPerson(text));
+                                }
+                            },
+                            () => {
+                                const cur = this.codexReview.get(t.address);
+                                if (cur && cur.seq === seq) cur.awaiting = false;
+                            }
+                        );
+                    }
+                    if (r.review) {
+                        if (!this.screenAskedAt.has(t.address)) this.screenAskedAt.set(t.address, now);
+                        t.status = { ...t.status, app: agent, state: 'blocked', kind: 'review', screen: true };
+                        t.status_ms = this.screenAskedAt.get(t.address)!;
+                    } else if (this.asking.get(t.address)) {
+                        if (!this.screenAskedAt.has(t.address)) this.screenAskedAt.set(t.address, now);
+                        t.status = { ...t.status, app: agent, state: 'blocked' };
+                        t.status_ms = this.screenAskedAt.get(t.address)!;
+                    } else {
+                        this.screenAskedAt.delete(t.address);
+                    }
+                    continue;
+                }
                 this.readScreen(t.address);
                 if (!this.asking.get(t.address)) this.screenAskedAt.delete(t.address);
                 else {
@@ -2054,6 +2179,82 @@ export class HerdrCoreSource {
         for (const a of this.screenReadAt.keys()) if (!kept.has(a)) this.screenReadAt.delete(a);
         for (const a of this.hermes.keys()) if (!kept.has(a)) this.hermes.delete(a);
         for (const a of this.screenAskedAt.keys()) if (!kept.has(a)) this.screenAskedAt.delete(a);
+        for (const a of this.codexReview.keys()) if (!kept.has(a)) this.codexReview.delete(a);
+    }
+
+    private noteCodexPrompt(address: string): void {
+        const existing = this.codexReview.get(address);
+        if (existing) {
+            existing.promptAt = Date.now();
+            existing.checked = false;
+            existing.awaiting = false;
+            existing.readScope = '';
+            existing.seq++;
+        } else {
+            this.codexReview.set(address, {
+                scope: '',
+                readScope: '',
+                seq: 1,
+                awaiting: false,
+                review: false,
+                checked: false,
+                dismissed: false,
+                promptAt: Date.now(),
+            });
+        }
+        this.screenReadAt.delete(address);
+    }
+
+    private codexScope(
+        t: CoreTerminal,
+        session: AgentSession | null,
+        file: string | null,
+        st: { mtime: number; size: number } | null
+    ): string {
+        let pid = 0;
+        let prog = '';
+        if (this.shellHidesChildren && isShell(t)) {
+            const under = this.agentUnderShell(t);
+            if (under) {
+                pid = under.pid;
+                prog = under.agent;
+            }
+        }
+        if (!pid) {
+            pid = t.foreground?.pid ?? 0;
+            prog = t.foreground?.name || t.foreground?.argv?.[0] || '';
+        }
+        if (!pid) pid = t.pid ?? 0;
+        const sess = session ? `${session.kind}:${session.value}` : '';
+        const tr = file && st ? `${file}|${Math.trunc(st.mtime)}|${Math.trunc(st.size)}` : '';
+        return `${Math.trunc(pid)}|${prog}|${sess}|${tr}`;
+    }
+
+    private syncCodexReview(address: string, scope: string) {
+        let r = this.codexReview.get(address);
+        if (!r) {
+            r = { scope, readScope: '', seq: 1, awaiting: false, review: false, checked: false, dismissed: false, promptAt: 0 };
+            this.codexReview.set(address, r);
+            return r;
+        }
+        if (r.scope === '' && r.promptAt > 0) {
+            r.scope = scope;
+            return r;
+        }
+        if (r.scope !== scope) {
+            r.scope = scope;
+            r.readScope = '';
+            r.seq++;
+            r.awaiting = false;
+            r.review = false;
+            r.checked = false;
+            r.dismissed = false;
+            r.promptAt = 0;
+            this.asking.delete(address);
+            this.screenReadAt.delete(address);
+            this.screenAskedAt.delete(address);
+        }
+        return r;
     }
 
     /**
@@ -2155,13 +2356,13 @@ export class HerdrCoreSource {
     }
 
     /** Reads a terminal's screen in the background, at most every 2 s. */
-    private screenThen(address: string, use: (text: string) => void): void {
+    private screenThen(address: string, use: (text: string) => void, onFail?: () => void): void {
         const now = Date.now();
         if ((this.screenReadAt.get(address) ?? 0) > now - 2_000) return;
         this.screenReadAt.set(address, now);
         (this.client.call('terminal.read', { terminal: address, lines: 0 }, 3_000) as Promise<{ text?: string }>).then(
             r => use(r?.text ?? ''),
-            () => {}
+            () => onFail?.()
         );
     }
 
@@ -2664,6 +2865,8 @@ export class HerdrCoreSource {
                         if (r) lastScreen = r.text ?? '';
                     }
                     if (lastScreen !== null) lastScreen = await this.closeGoalPrompt(address, lastScreen, size, timeoutMs);
+                    if (lastScreen !== null && codexHooksReview(lastScreen))
+                        throw new HerdrRpcError('agent_blocked', 'The agent is waiting on a hook review: review it on screen first.');
                 }
                 const text = String(params.text ?? '');
                 const clearDraft = async (screen: string, skipIfHolds: boolean) => {
@@ -2715,6 +2918,7 @@ export class HerdrCoreSource {
                     await this.client.type(address, '\r', size);
                     this.typedAt.set(address, Date.now());
                     if (agent === 'codex') {
+                        this.noteCodexPrompt(address);
                         const cmd = text.trim().toLowerCase();
                         if (cmd === '/new' || cmd === '/clear') {
                             const sid = this.sessionOf(term, 'codex')?.value;
@@ -2802,6 +3006,7 @@ export class HerdrCoreSource {
                         sent?.started === false ? 0 : SUBMIT_SETTLE_MS
                     );
                     if (pressed) return { ...sent, started: true };
+                    if (agent === 'codex') this.noteCodexPrompt(address);
                 }
                 return sent;
             }

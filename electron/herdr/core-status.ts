@@ -283,7 +283,116 @@ const OPTION = /^\s*(?:[│|]\s*)?(?:[❯›>]\s*)?(\d+)\.\s+(.*?)\s*(?:│.*)?$
 export function waitsOnPerson(screen: string): boolean {
     // A HERDR Core note quotes another agent's screen, its choices too (X: @Orz_C).
     const own = blankHcNotes(screen.split(/\r?\n/)).join('\n');
-    return numberedApproval(own) || showsChoice(own);
+    return numberedApproval(own) || showsChoice(own) || codexHooksReview(own);
+}
+
+const HOOKS_FRAME = /^[\s│┃║]+|[\s│┃║]+$/g;
+const HOOKS_TITLE = /^Hooks$/;
+const HOOKS_NEED_REVIEW = /^[1-9]\d*[ \t]+hooks?[ \t]+needs?[ \t]+review(?:[ \t]*[·•(].*)?$/i;
+const HOOKS_CURSOR = /^[❯›→▶][ \t]+/;
+const HOOKS_EVENT_ANY = /^[A-Z][A-Za-z0-9_]*[ \t]+active[ \t]+\d+[ \t]+(?:[·•|][ \t]+)?review[ \t]+\d+$/;
+const HOOKS_EVENT_NEED = /^[A-Z][A-Za-z0-9_]*[ \t]+active[ \t]+\d+[ \t]+(?:[·•|][ \t]+)?review[ \t]+[1-9]\d*$/;
+const HOOKS_BOX_EDGE = /^[╭╮╰╯┌┐└┘├┤─━═]+$/;
+const HOOKS_FOOTER_HINT = /(?:\b(?:enter|return|esc|escape|tab|space)\b|[⏎↵⎋↑↓])/i;
+const HOOKS_IDLE_FOOTER = /\? for shortcuts|\b\d+%\s+left\b/i;
+const HOOKS_FENCE = /^(?:```|~~~)/;
+
+function isHooksBoxBorder(s: string): boolean {
+    const t = s.trim();
+    return t !== '' && HOOKS_BOX_EDGE.test(t);
+}
+
+/**
+ * Whether the bottom of a Codex screen is a live Hooks review prompt waiting
+ * on the person ("Hooks / 1 hook needs review / PreToolUse   active 0   review 1").
+ * Quoted text, markdown code blocks, passive Hooks overviews (review 0), and
+ * old prompts in scrollback above a composer or later output do not match.
+ */
+export function codexHooksReview(screen: string): boolean {
+    const rows = blankHcNotes(screen.split(/\r?\n/)).map(l => l.replace(/\s+$/, ''));
+    for (let i = rows.length - 1, seen = 0; i >= 0 && seen < 6; i--) {
+        if (!rows[i].trim()) continue;
+        seen++;
+        if (/\besc to interrupt\b/i.test(rows[i])) return false;
+    }
+    const inFence: boolean[] = new Array(rows.length);
+    let fenced = false;
+    for (let i = 0; i < rows.length; i++) {
+        if (HOOKS_FENCE.test(rows[i].trim())) {
+            inFence[i] = true;
+            fenced = !fenced;
+            continue;
+        }
+        inFence[i] = fenced;
+    }
+    const nonEmpty: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+        if (rows[i].trim()) nonEmpty.push(i);
+    }
+    if (nonEmpty.length < 3) return false;
+    const window = nonEmpty.slice(-30);
+    let headerPos = -1;
+    for (let p = window.length - 1; p >= 0; p--) {
+        const idx = window[p];
+        if (inFence[idx]) continue;
+        if (HOOKS_TITLE.test(rows[idx].replace(HOOKS_FRAME, ''))) {
+            headerPos = p;
+            break;
+        }
+    }
+    if (headerPos < 0) return false;
+    const headerIdx = window[headerPos];
+    if (headerIdx > 0) {
+        const prev = rows[headerIdx - 1];
+        if (prev.trim() && !isHooksBoxBorder(prev) && prev.replace(HOOKS_FRAME, '') !== '') return false;
+    }
+    let summaryPos = -1;
+    for (let p = headerPos + 1; p < window.length && p <= headerPos + 4; p++) {
+        const idx = window[p];
+        if (inFence[idx]) return false;
+        const t = rows[idx].replace(HOOKS_FRAME, '');
+        if (!t || isHooksBoxBorder(t)) continue;
+        if (HOOKS_NEED_REVIEW.test(t)) {
+            summaryPos = p;
+            break;
+        }
+        return false;
+    }
+    if (summaryPos < 0) return false;
+    let hasNeed = false;
+    let lastEventPos = -1;
+    for (let p = summaryPos + 1; p < window.length && p <= summaryPos + 12; p++) {
+        const idx = window[p];
+        if (inFence[idx]) return false;
+        const t = rows[idx].replace(HOOKS_FRAME, '');
+        if (!t || isHooksBoxBorder(t)) {
+            if (lastEventPos >= 0) break;
+            continue;
+        }
+        const clean = t.replace(HOOKS_CURSOR, '');
+        if (HOOKS_EVENT_ANY.test(clean)) {
+            if (HOOKS_EVENT_NEED.test(clean)) hasNeed = true;
+            lastEventPos = p;
+            continue;
+        }
+        break;
+    }
+    if (!hasNeed || lastEventPos < 0) return false;
+    if (inputBoxBelow(rows, headerIdx)) return false;
+    let trailing = 0;
+    for (let p = lastEventPos + 1; p < window.length; p++) {
+        const idx = window[p];
+        if (inFence[idx]) return false;
+        const rawLine = rows[idx].trim();
+        if (isHooksBoxBorder(rawLine)) continue;
+        const t = rows[idx].replace(HOOKS_FRAME, '');
+        if (!t || isHooksBoxBorder(t)) continue;
+        trailing++;
+        if (trailing > 4) return false;
+        if (rawLine.startsWith('›') || rawLine.startsWith('•') || rawLine.startsWith('⏺')) return false;
+        if (HOOKS_IDLE_FOOTER.test(t) || !HOOKS_FOOTER_HINT.test(t) || /\besc to interrupt\b/i.test(t)) return false;
+    }
+    return true;
 }
 
 /**

@@ -253,6 +253,17 @@ func NewCoreSource(client CoreCaller, opts CoreSourceOptions) *CoreSource {
 		ReadScreen: func(address string) {
 			s.readScreen(address, s.Status.ScreenRead)
 		},
+		ReadScreenSeq: func(address string, seq uint64) {
+			s.async(func() {
+				r, err := s.client.Call("terminal.read", map[string]any{"terminal": address, "lines": 0}, 3*time.Second)
+				if err != nil {
+					s.Status.ScreenReadFailed(address, seq)
+					return
+				}
+				text, _ := strAt(objOf(r), "text")
+				s.Status.ScreenReadSeq(address, seq, text)
+			})
+		},
 		Now: opts.Now,
 	})
 	return s

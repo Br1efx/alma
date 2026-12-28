@@ -1,6 +1,7 @@
 package herdr
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ type CoreStatusDeps struct {
 	// ReadScreen wants a terminal's screen, for whether it waits on the
 	// person; answered with ScreenRead.
 	ReadScreen func(address string)
+	// ReadScreenSeq is an optional race-safe variant of ReadScreen that
+	// carries the request generation seq; answered with ScreenReadSeq.
+	ReadScreenSeq func(address string, seq uint64)
 	// CodexHomes are the folders Codex keeps its sessions in; nil:
 	// herdrtranscript.CodexHomes for Home.
 	CodexHomes func() []string
@@ -58,6 +62,29 @@ type transcriptAt struct {
 	at   float64
 }
 
+type codexReviewState struct {
+	// scope identifies the current foreground + session + transcript snapshot.
+	scope string
+	// readScope is the scope when the in-flight screen read was requested.
+	readScope string
+	// seq increments whenever scope changes or state resets; ScreenReadSeq
+	// drops answers whose seq no longer matches.
+	seq uint64
+	// awaiting: a screen read is in flight for readScope.
+	awaiting bool
+	// review: the latest fresh screen read showed a live Codex Hooks review.
+	review bool
+	// checked: a fresh screen read for this scope settled as non-review
+	// (bounded: stops polling idle Codex panes).
+	checked bool
+	// dismissed: review was true and cleared on the same scope without a new
+	// turn (downgrade hc's unchanged "done" to "idle", no synthetic completion).
+	dismissed bool
+	// promptAt: non-zero after NotePrompt until a fresh screen check settles
+	// or a new turn arrives.
+	promptAt float64
+}
+
 // CoreStatus is HerdrCoreSource's status state.
 type CoreStatus struct {
 	Deps CoreStatusDeps
@@ -71,10 +98,12 @@ type CoreStatus struct {
 	asking map[string]bool
 	// screenOf: the agent whose own way a terminal's screen was last read:
 	// "agy" for a dialog of its own (AgyDialogAsks), "hermes" for all it does
-	// (HermesScreen), none for WaitsOnPerson.
+	// (HermesScreen), "codex-review" / "codex-first" for Codex Hooks review,
+	// none for WaitsOnPerson.
 	screenOf map[string]string
 	// hermes: what a terminal's Hermes did when its screen last told.
 	hermes        map[string]string
+	codexReview   map[string]*codexReviewState
 	screenReadAt  map[string]float64
 	screenAskedAt map[string]float64
 	// titles: each terminal's title as last seen.
@@ -92,6 +121,7 @@ func NewCoreStatus(deps CoreStatusDeps) *CoreStatus {
 		asking:        map[string]bool{},
 		screenOf:      map[string]string{},
 		hermes:        map[string]string{},
+		codexReview:   map[string]*codexReviewState{},
 		screenReadAt:  map[string]float64{},
 		screenAskedAt: map[string]float64{},
 		titles:        map[string]any{},
@@ -215,8 +245,46 @@ func (c *CoreClaude) shellKeepsAgent(t *jsonx.Object) bool {
 	return len(c.procs.By) == 0 || c.agentUnderShell(t) != nil
 }
 
+// NotePrompt marks that a prompt was sent to a Codex terminal so if no new
+// turn arrives, InferStatus performs one fresh bounded screen check for a live
+// Hooks review prompt.
+func (s *CoreStatus) NotePrompt(address string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.codexReview[address]
+	if r == nil {
+		r = &codexReviewState{seq: 1}
+		s.codexReview[address] = r
+	}
+	r.promptAt = s.now()
+	r.checked = false
+	r.awaiting = false
+	r.readScope = ""
+	r.seq++
+	delete(s.screenReadAt, address)
+}
+
+// ScreenReadFailed clears the awaiting flag if an in-flight readScreen failed.
+func (s *CoreStatus) ScreenReadFailed(address string, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.codexReview[address]; r != nil && r.seq == seq {
+		r.awaiting = false
+	}
+}
+
 // ScreenRead is a terminal's screen read for whether it waits on the person.
 func (s *CoreStatus) ScreenRead(address, text string) {
+	s.screenRead(address, 0, false, text)
+}
+
+// ScreenReadSeq applies a screen read only if its generation seq still matches
+// the terminal's current Codex scope.
+func (s *CoreStatus) ScreenReadSeq(address string, seq uint64, text string) {
+	s.screenRead(address, seq, true, text)
+}
+
+func (s *CoreStatus) screenRead(address string, seq uint64, checkSeq bool, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.screenOf[address] {
@@ -226,6 +294,46 @@ func (s *CoreStatus) ScreenRead(address, text string) {
 		if state := HermesScreen(text); state != "" {
 			s.hermes[address] = state
 		}
+	case "codex-review":
+		r := s.codexReview[address]
+		if r == nil || !r.awaiting || r.readScope != r.scope || (checkSeq && seq != r.seq) {
+			return
+		}
+		r.awaiting = false
+		r.promptAt = 0
+		if CodexHooksReview(text) {
+			r.review = true
+			r.checked = false
+			r.dismissed = false
+		} else {
+			if r.review {
+				r.dismissed = true
+			}
+			r.review = false
+			r.checked = true
+			delete(s.screenAskedAt, address)
+		}
+	case "codex-first":
+		r := s.codexReview[address]
+		if r == nil || !r.awaiting || r.readScope != r.scope || (checkSeq && seq != r.seq) {
+			return
+		}
+		r.awaiting = false
+		r.promptAt = 0
+		if CodexHooksReview(text) {
+			r.review = true
+			r.checked = false
+			r.dismissed = false
+			s.asking[address] = true
+		} else {
+			if r.review {
+				r.dismissed = true
+				r.checked = true
+				delete(s.screenAskedAt, address)
+			}
+			r.review = false
+			s.asking[address] = WaitsOnPerson(text)
+		}
 	default:
 		s.asking[address] = WaitsOnPerson(text)
 	}
@@ -233,10 +341,14 @@ func (s *CoreStatus) ScreenRead(address, text string) {
 
 // readScreen is readScreen: a terminal's screen read in the background, at
 // most every 2 s, for asking; of: the agent read in its own way (screenOf).
-func (s *CoreStatus) readScreen(address, of string) {
+func (s *CoreStatus) readScreen(address, of string) bool {
+	return s.readScreenWithSeq(address, of, 0)
+}
+
+func (s *CoreStatus) readScreenWithSeq(address, of string, seq uint64) bool {
 	now := s.now()
 	if s.screenReadAt[address] > now-2_000 {
-		return
+		return false
 	}
 	s.screenReadAt[address] = now
 	if of != "" {
@@ -244,9 +356,82 @@ func (s *CoreStatus) readScreen(address, of string) {
 	} else {
 		delete(s.screenOf, address)
 	}
-	if s.Deps.ReadScreen != nil {
+	if s.Deps.ReadScreenSeq != nil {
+		s.Deps.ReadScreenSeq(address, seq)
+	} else if s.Deps.ReadScreen != nil {
 		s.Deps.ReadScreen(address)
 	}
+	return true
+}
+
+func (s *CoreStatus) codexScope(t *jsonx.Object, session *jsonx.Object, file string, mtime, size float64, stOK bool) string {
+	c := s.Deps.Claude
+	var pid float64
+	var prog string
+	if s.Deps.Windows && IsShellTerminal(t) {
+		c.mu.Lock()
+		under := c.agentUnderShell(t)
+		c.mu.Unlock()
+		if under != nil {
+			pid = float64(under.pid)
+			prog = under.agent
+		}
+	}
+	if pid == 0 {
+		if fg := objOf(t.Val("foreground")); fg != nil {
+			if f, ok := numAt(fg, "pid"); ok {
+				pid = f
+			}
+			if name, ok := strAt(fg, "name"); ok && name != "" {
+				prog = name
+			} else if argv, ok := fg.Val("argv").([]any); ok && len(argv) > 0 {
+				prog, _ = argv[0].(string)
+			}
+		}
+	}
+	if pid == 0 {
+		if f, ok := numAt(t, "pid"); ok {
+			pid = f
+		}
+	}
+	sess := ""
+	if session != nil {
+		k, _ := strAt(session, "kind")
+		v, _ := strAt(session, "value")
+		sess = k + ":" + v
+	}
+	tr := ""
+	if stOK {
+		tr = fmt.Sprintf("%s|%.0f|%.0f", file, mtime, size)
+	}
+	return fmt.Sprintf("%.0f|%s|%s|%s", pid, prog, sess, tr)
+}
+
+func (s *CoreStatus) syncCodexReview(address, scope string) *codexReviewState {
+	r := s.codexReview[address]
+	if r == nil {
+		r = &codexReviewState{scope: scope, seq: 1}
+		s.codexReview[address] = r
+		return r
+	}
+	if r.scope == "" && r.promptAt > 0 {
+		r.scope = scope
+		return r
+	}
+	if r.scope != scope {
+		r.scope = scope
+		r.readScope = ""
+		r.seq++
+		r.awaiting = false
+		r.review = false
+		r.checked = false
+		r.dismissed = false
+		r.promptAt = 0
+		delete(s.asking, address)
+		delete(s.screenReadAt, address)
+		delete(s.screenAskedAt, address)
+	}
+	return r
 }
 
 func statFile(file string) (mtime, size float64, ok bool) {
@@ -388,6 +573,60 @@ func (s *CoreStatus) InferStatus(terminals []*jsonx.Object) {
 			t.Set("status_ms", s.screenAskedAt[address])
 			continue
 		}
+		// Codex can report done/idle while stuck on its Hooks review screen
+		// (before any turn, or after a prompt that did not start a turn).
+		// Check the screen in a bounded way instead of polling all idle panes.
+		if (reported == "done" || reported == "idle") && c.AgentOf(t) == "codex" {
+			if s.Deps.Windows && IsShellTerminal(t) {
+				c.mu.Lock()
+				under := c.agentUnderShell(t)
+				c.mu.Unlock()
+				if under == nil {
+					continue
+				}
+			}
+			session := s.Deps.Sessions.SessionOf(t, "codex")
+			file := ""
+			if session != nil {
+				kind, _ := strAt(session, "kind")
+				value, _ := strAt(session, "value")
+				file = s.transcriptFile("codex", kind, value, cwdOf(t))
+			}
+			var mtime, size float64
+			stOK := false
+			if file != "" {
+				mtime, size, stOK = statFile(file)
+			}
+			scope := s.codexScope(t, session, file, mtime, size, stOK)
+			existing := s.codexReview[address]
+			eligible := !stOK || (existing != nil && (existing.scope == "" && existing.promptAt > 0 || (existing.scope == scope && (existing.promptAt > 0 || existing.review || existing.dismissed))))
+			if !eligible {
+				continue
+			}
+			kept[address] = true
+			r := s.syncCodexReview(address, scope)
+			if r.review || (!r.checked && !r.awaiting) {
+				if s.readScreenWithSeq(address, "codex-review", r.seq) {
+					r.awaiting = true
+					r.readScope = r.scope
+				}
+			}
+			if r.review {
+				if _, ok := s.screenAskedAt[address]; !ok {
+					s.screenAskedAt[address] = now
+				}
+				st := statusWith(status, "codex", "blocked", "review")
+				st.Set("screen", true)
+				t.Set("status", st)
+				t.Set("status_ms", s.screenAskedAt[address])
+			} else if r.dismissed && reported == "done" {
+				t.Set("status", statusWith(status, "codex", "idle", ""))
+				delete(s.screenAskedAt, address)
+			} else {
+				delete(s.screenAskedAt, address)
+			}
+			continue
+		}
 		if jsonx.Truthy(reported) && (reported == "blocked" || c.AgentOf(t) != "claude") {
 			continue
 		}
@@ -443,8 +682,36 @@ func (s *CoreStatus) InferStatus(terminals []*jsonx.Object) {
 		}
 		if agent != "" && !stOK && firstScreenAgents[agent] {
 			// No turn yet: the agent may be on its first screen, asking
-			// whether to trust the folder. That waits on the person, so
-			// Chat offers its choices; a task typed at it would answer it.
+			// whether to trust the folder or review hooks. That waits on the
+			// person, so Chat offers its choices; a task typed at it would
+			// answer it.
+			if agent == "codex" {
+				kept[address] = true
+				scope := s.codexScope(t, session, file, mtime, size, stOK)
+				r := s.syncCodexReview(address, scope)
+				if s.readScreenWithSeq(address, "codex-first", r.seq) {
+					r.awaiting = true
+					r.readScope = r.scope
+				}
+				if r.review {
+					if _, ok := s.screenAskedAt[address]; !ok {
+						s.screenAskedAt[address] = now
+					}
+					st := statusWith(status, agent, "blocked", "review")
+					st.Set("screen", true)
+					t.Set("status", st)
+					t.Set("status_ms", s.screenAskedAt[address])
+				} else if s.asking[address] {
+					if _, ok := s.screenAskedAt[address]; !ok {
+						s.screenAskedAt[address] = now
+					}
+					t.Set("status", statusWith(status, agent, "blocked", ""))
+					t.Set("status_ms", s.screenAskedAt[address])
+				} else {
+					delete(s.screenAskedAt, address)
+				}
+				continue
+			}
 			waits(t, address, status, agent)
 			continue
 		}
@@ -549,6 +816,11 @@ func (s *CoreStatus) InferStatus(terminals []*jsonx.Object) {
 	for a := range s.screenAskedAt {
 		if !kept[a] {
 			delete(s.screenAskedAt, a)
+		}
+	}
+	for a := range s.codexReview {
+		if !kept[a] {
+			delete(s.codexReview, a)
 		}
 	}
 }

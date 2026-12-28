@@ -398,7 +398,178 @@ var (
 // screen asks the person to allow something, numbered or not.
 func WaitsOnPerson(screen string) bool {
 	own := strings.Join(BlankHcNotes(crlf.Split(screen, -1)), "\n")
-	return numberedApproval(own) || ShowsChoice(own) || signingIn(own)
+	return numberedApproval(own) || ShowsChoice(own) || signingIn(own) || CodexHooksReview(own)
+}
+
+var (
+	hooksTitleRe      = lazyre.New(`^Hooks$`)
+	hooksNeedReviewRe = lazyre.New(`(?i)^[1-9]\d*[ \t]+hooks?[ \t]+needs?[ \t]+review(?:[ \t]*[·•(].*)?$`)
+	hooksCursorRe     = lazyre.New(`^[❯›→▶][ \t]+`)
+	hooksEventAnyRe   = lazyre.New(`^[A-Z][A-Za-z0-9_]*[ \t]+active[ \t]+\d+[ \t]+(?:[·•|][ \t]+)?review[ \t]+\d+$`)
+	hooksEventNeedRe  = lazyre.New(`^[A-Z][A-Za-z0-9_]*[ \t]+active[ \t]+\d+[ \t]+(?:[·•|][ \t]+)?review[ \t]+[1-9]\d*$`)
+	hooksBoxEdgeRe    = lazyre.New(`^[╭╮╰╯┌┐└┘├┤─━═]+$`)
+	hooksFooterHintRe = lazyre.New(`(?i)(?:\b(?:enter|return|esc|escape|tab|space)\b|[⏎↵⎋↑↓])`)
+	hooksIdleFooterRe = lazyre.New(`(?i)\? for shortcuts|\b\d+%\s+left\b`)
+	hooksFenceRe      = lazyre.New(`^(?:` + "```" + `|~~~)`)
+)
+
+func stripHooksFrame(s string) string {
+	return strings.TrimFunc(s, isFrame)
+}
+
+func isHooksBoxBorder(s string) bool {
+	t := jsonx.TrimJS(s)
+	return t != "" && hooksBoxEdgeRe.MatchString(t)
+}
+
+// CodexHooksReview is core-status.ts codexHooksReview: whether the bottom of
+// a Codex screen is a live Hooks review prompt waiting on the person
+// ("Hooks / 1 hook needs review / PreToolUse   active 0   review 1"). Quoted
+// text, markdown code blocks, passive Hooks overviews (review 0), and old
+// prompts in scrollback above a composer or later output do not match.
+func CodexHooksReview(screen string) bool {
+	raw := BlankHcNotes(crlf.Split(screen, -1))
+	rows := make([]string, len(raw))
+	for i, l := range raw {
+		rows[i] = trimEndJS(l)
+	}
+	// Never match while a turn is actively running.
+	for i, seen := len(rows)-1, 0; i >= 0 && seen < 6; i-- {
+		if jsonx.TrimJS(rows[i]) == "" {
+			continue
+		}
+		seen++
+		if turnRuns.MatchString(rows[i]) {
+			return false
+		}
+	}
+	// Track markdown fenced code blocks so quoted screen snippets never match.
+	inFence := make([]bool, len(rows))
+	fenced := false
+	for i, l := range rows {
+		t := jsonx.TrimJS(l)
+		if hooksFenceRe.MatchString(t) {
+			inFence[i] = true
+			fenced = !fenced
+			continue
+		}
+		inFence[i] = fenced
+	}
+	// Collect non-empty row indices; only inspect the bottom 30 non-empty rows.
+	nonEmpty := make([]int, 0, len(rows))
+	for i, l := range rows {
+		if jsonx.TrimJS(l) != "" {
+			nonEmpty = append(nonEmpty, i)
+		}
+	}
+	if len(nonEmpty) < 3 {
+		return false
+	}
+	window := nonEmpty[max(0, len(nonEmpty)-30):]
+	// Find the last standalone "Hooks" header in the bottom window.
+	headerPos := -1
+	for p := len(window) - 1; p >= 0; p-- {
+		idx := window[p]
+		if inFence[idx] {
+			continue
+		}
+		if hooksTitleRe.MatchString(stripHooksFrame(rows[idx])) {
+			headerPos = p
+			break
+		}
+	}
+	if headerPos < 0 {
+		return false
+	}
+	headerIdx := window[headerPos]
+	// A live Hooks screen starts at the top, after a blank line, or after a
+	// box border/rule — never immediately under a prose/log line.
+	if headerIdx > 0 {
+		prev := rows[headerIdx-1]
+		if jsonx.TrimJS(prev) != "" && !isHooksBoxBorder(prev) && stripHooksFrame(prev) != "" {
+			return false
+		}
+	}
+	// Find the positive review summary ("1 hook needs review") right under it.
+	summaryPos := -1
+	for p := headerPos + 1; p < len(window) && p <= headerPos+4; p++ {
+		idx := window[p]
+		if inFence[idx] {
+			return false
+		}
+		t := stripHooksFrame(rows[idx])
+		if t == "" || isHooksBoxBorder(t) {
+			continue
+		}
+		if hooksNeedReviewRe.MatchString(t) {
+			summaryPos = p
+			break
+		}
+		return false
+	}
+	if summaryPos < 0 {
+		return false
+	}
+	// Find hook event rows ("PreToolUse   active 0   review 1") below summary,
+	// requiring at least one row with review >= 1.
+	hasNeed := false
+	lastEventPos := -1
+	for p := summaryPos + 1; p < len(window) && p <= summaryPos+12; p++ {
+		idx := window[p]
+		if inFence[idx] {
+			return false
+		}
+		t := stripHooksFrame(rows[idx])
+		if t == "" || isHooksBoxBorder(t) {
+			if lastEventPos >= 0 {
+				break
+			}
+			continue
+		}
+		clean := hooksCursorRe.ReplaceAllString(t, "")
+		if hooksEventAnyRe.MatchString(clean) {
+			if hooksEventNeedRe.MatchString(clean) {
+				hasNeed = true
+			}
+			lastEventPos = p
+			continue
+		}
+		break
+	}
+	if !hasNeed || lastEventPos < 0 {
+		return false
+	}
+	if InputBoxBelow(rows, headerIdx) {
+		return false
+	}
+	// Only box borders and an interactive key-hint footer may follow the table
+	// (no composer, assistant output, scrollback, or closing code fence).
+	trailing := 0
+	for p := lastEventPos + 1; p < len(window); p++ {
+		idx := window[p]
+		if inFence[idx] {
+			return false
+		}
+		rawLine := jsonx.TrimJS(rows[idx])
+		if isHooksBoxBorder(rawLine) {
+			continue
+		}
+		t := stripHooksFrame(rows[idx])
+		if t == "" || isHooksBoxBorder(t) {
+			continue
+		}
+		trailing++
+		if trailing > 4 {
+			return false
+		}
+		if strings.HasPrefix(rawLine, "›") || strings.HasPrefix(rawLine, "•") || strings.HasPrefix(rawLine, "⏺") {
+			return false
+		}
+		if hooksIdleFooterRe.MatchString(t) || !hooksFooterHintRe.MatchString(t) || turnRuns.MatchString(t) {
+			return false
+		}
+	}
+	return true
 }
 
 // The steps of Claude Code's sign-in that name no key to press or draw no
