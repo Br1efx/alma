@@ -631,7 +631,7 @@ func (a *App) hdsReplace(route string) {
 // hdsSidePath is lastSidePath: the route last shown on that side.
 func (a *App) hdsSidePath(agents bool) string {
 	if agents {
-		if a.hds.lastAgents != "" {
+		if a.hdsAgentsRouteAlive(a.hds.lastAgents) {
 			return a.hds.lastAgents
 		}
 		return "/agents"
@@ -640,6 +640,55 @@ func (a *App) hdsSidePath(agents bool) string {
 		return ""
 	}
 	return a.hds.lastAlma
+}
+
+// hdsAgentsRouteAlive reports whether a remembered Herdr route can still be
+// entered. Non-pane routes (/agents, boards, legion, archive previews, screen
+// routes) are kept as-is. Pane routes (/agents/<host>/<pane>) are kept while
+// the host list or host store is not ready yet, or while the pane is still
+// being created or freshly opened; once the host is known to be missing or its
+// live online snapshot no longer contains the pane, hdsSidePath falls back to
+// /agents so hdsPage can pick the latest active conversation.
+func (a *App) hdsAgentsRouteAlive(route string) bool {
+	if route == "" {
+		return false
+	}
+	host, pane, screen := hdsRouteOf(route)
+	if screen || host == "" || pane == "" {
+		return true
+	}
+	if a.hds.reg == nil {
+		return true
+	}
+	hosts := a.hds.reg.State()
+	if !hosts.Ready {
+		return true
+	}
+	hostKnown := false
+	for _, h := range hosts.Hosts {
+		if h.ID == host {
+			hostKnown = true
+			break
+		}
+	}
+	if !hostKnown {
+		return false
+	}
+	if cr := a.hds.creating; cr != nil && cr.id == pane && cr.host == host {
+		return true
+	}
+	if a.hdsFresh(host, pane) != nil {
+		return true
+	}
+	store := a.hds.reg.Running(host)
+	if store == nil {
+		return true
+	}
+	st := store.State()
+	if !st.Connected || !st.Live || !st.HerdrOnline {
+		return true
+	}
+	return st.Snapshot.FindPane(pane) != nil
 }
 
 // hdsScreenPath is Remote Desktop's side: the screen last shown, else the
