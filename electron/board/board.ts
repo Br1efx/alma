@@ -13,10 +13,11 @@
  * State is a JSON file of its own; herdr is reached through BoardHerdrHost.
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { randomBytes } from 'crypto';
 import type { BoardHerdrHost } from '../herdr';
-import { boardPlace, broadFolder, findPlace, keepFolder, noPlace, placeOf, spacesOf, targetOf } from './place';
+import { boardPlace, broadFolder, findPlace, keepFolder, noPlace, placeOf, spacesOf, targetOf, type Target } from './place';
 import { byId, folderPath, isDir, parseProjectFile, projectFile, renderProjectFile, stampOf, workspaceFolders, type WorkspaceFolder } from './project';
 import {
     ISSUE_SKIP_MAX,
@@ -517,6 +518,38 @@ export function gatherPrompt(board: Pick<Board, 'id' | 'name'>, cards: { id: str
         '',
         'Only edit these cards: do not add, move or delete cards, and send nothing to the chats. Running this again edits the same cards. When done, answer with one line: how many cards you filled in.',
     ].join('\n');
+}
+
+const localWorkspaceId = (id: string | undefined): id is string => !!id && !id.includes('/') && !folderPath(id);
+
+function gatherFallbackDir(): string | undefined {
+    try {
+        const home = os.homedir();
+        if (home && isDir(home)) return home;
+    } catch {}
+    const tmp = os.tmpdir();
+    return tmp && isDir(tmp) ? tmp : undefined;
+}
+
+/**
+ * Picks where the gather chat runs when a board has no workspace or folder of its own:
+ * an already-open local workspace (preferring one of the gathered cards' workspaces so no
+ * extra workspace is created), else a local fallback directory as a new workspace.
+ * The board itself stays unbound so future gathers still cover every workspace.
+ */
+export function gatherFallbackTarget(cards: { paneId: string }[], live: Map<string, { workspace_id?: string }>, spaces: WorkspaceFolder[]): Target {
+    const open = new Set(spaces.filter(w => localWorkspaceId(w.id)).map(w => w.id));
+    for (const c of cards) {
+        const wsId = live.get(c.paneId)?.workspace_id;
+        if (!localWorkspaceId(wsId)) continue;
+        if (spaces.length && !open.has(wsId)) continue;
+        return { workspace: wsId };
+    }
+    for (const w of spaces) {
+        if (localWorkspaceId(w.id)) return { workspace: w.id };
+    }
+    const dir = gatherFallbackDir();
+    return dir ? { cwd: dir, fresh: true } : {};
 }
 
 export interface BoardServiceOptions {
@@ -1186,10 +1219,14 @@ export class BoardService {
         // The chat sent before, still open: busy, it is left to finish; else it is sent the board again.
         const before = board.gather ? live.get(board.gather.paneId) : undefined;
         if (before && (before.agent_status === 'working' || before.agent_status === 'blocked')) return done({ paneId: before.pane_id });
-        if (!before && noPlace(boardPlace(board))) return done({ error: 'Say where it runs: set the board’s workspace or folder.' });
         const model = before ? undefined : board.model;
-        const to = before ? {} : targetOf(boardPlace(board), this.workspaces());
+        const to = before
+            ? {}
+            : noPlace(boardPlace(board))
+              ? gatherFallbackTarget(cards, live, this.workspaces())
+              : targetOf(boardPlace(board), this.workspaces());
         if ('error' in to) return done({ error: to.error });
+        if (!before && !to.workspace && !to.cwd) return done({ error: 'Say where it runs: set the board’s workspace or folder.' });
         try {
             const result = await host.start({
                 text: gatherPrompt(board, cards),

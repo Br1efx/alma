@@ -373,10 +373,11 @@ agents") fills a board in from the coding-agent chats of its project on this com
    open, a chat is sent (`gatherPrompt`) to read each one
    (`alma herdr read --pane P`) and `alma board edit` its card's title and
    body. It opens in the board's workspace or folder with its agent and model;
-   later runs send the same chat again, or leave it alone while it works.
-   With nowhere to run (no workspace or folder) the cards still come and
-   `error` says so. `added` counts new cards, `cards` the ones handed to the
-   chat, `paneId` that chat.
+   when the board has neither, it falls back to an open local workspace
+   (preferring one of the gathered chats' workspaces, else the user's home or
+   temp folder) without binding the board to it. Later runs send the same chat
+   again, or leave it alone while it works. `added` counts new cards, `cards`
+   the ones handed to the chat, `paneId` that chat.
 
 `gather: { paneId, at }` on the board (this computer's only) is the chat sent
 last; `tracked` is this computer's too. Neither goes in the project file.

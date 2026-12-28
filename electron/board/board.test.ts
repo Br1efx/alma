@@ -4,7 +4,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BoardHerdrHost } from '../herdr';
 import { effortLaunchArgs } from '../herdr/agent-models';
-import { BOARD_CONTEXT_MARKER, BoardError, BoardService, DEFAULT_PARALLEL, SETTLE_MS, cardPrompt, parsePause, pausedAt, taskText } from './board';
+import { BOARD_CONTEXT_MARKER, BoardError, BoardService, DEFAULT_PARALLEL, SETTLE_MS, cardPrompt, gatherFallbackTarget, parsePause, pausedAt, taskText } from './board';
 import { issueCardId, type CliResult, type CliRunner } from './issues';
 import { renderProjectFile } from './project';
 
@@ -13,6 +13,7 @@ const userPart = (text: string) => text.split(BOARD_CONTEXT_MARKER)[0];
 
 interface Pane {
     pane_id: string;
+    workspace_id?: string;
     agent: string | null;
     agent_status: string;
     turn_title?: string;
@@ -578,14 +579,63 @@ describe('BoardService', () => {
         expect((await svc.gather(other.id)).added).toBe(0);
     });
 
-    it('gathers with nowhere to run: the cards still come, with why no chat was sent', async () => {
+    it('gathers on a board with no place: runs in an open local workspace without binding the board', async () => {
+        const b = svc.createBoard({ name: 'All', parallel: 0 });
+        herdr.panes.push(
+            { pane_id: 'box/w0:p10', workspace_id: 'box/w0', agent: 'claude', agent_status: 'working', turn_title: 'Remote work' },
+            { pane_id: 'w1:p10', workspace_id: 'w1', agent: 'claude', agent_status: 'working', turn_title: 'Fix backend' },
+            { pane_id: 'w2:p10', workspace_id: 'w2', agent: 'codex', agent_status: 'idle', turn_title: 'Update docs' }
+        );
+        const r = await svc.gather(b.id);
+        expect(r.added).toBe(3);
+        expect(r.error).toBeUndefined();
+        expect(r.paneId).toBeTruthy();
+        expect(herdr.started).toHaveLength(1);
+        expect(herdr.started[0].workspace).toBe('w1');
+        expect(herdr.started[0].new_workspace).toBeUndefined();
+        expect(herdr.started[0].text).toContain('box/w0:p10');
+        expect(herdr.started[0].text).toContain('w1:p10');
+        expect(herdr.started[0].text).toContain('w2:p10');
+        // Board remains unbound so future gathers still collect across workspaces.
+        expect(r.board.workspace).toBeUndefined();
+        expect(r.board.cwd).toBeUndefined();
+
+        herdr.status(r.paneId!, 'idle');
+        herdr.panes.push({ pane_id: 'w2:p11', workspace_id: 'w2', agent: 'claude', agent_status: 'working', turn_title: 'Another task' });
+        const second = await svc.gather(b.id);
+        expect(second.added).toBe(1);
+        expect(second.error).toBeUndefined();
+        expect(herdr.started.at(-1).pane).toBe(r.paneId);
+    });
+
+    it('gathers on a board with no place and no open workspace ids: falls back to a local folder', async () => {
         const b = svc.createBoard({ name: 'Loose', parallel: 0 });
-        herdr.panes.push({ pane_id: 'w2:p1', agent: 'claude', agent_status: 'working' });
+        herdr.panes.push({ pane_id: 'w2:p10', agent: 'claude', agent_status: 'working' });
         const r = await svc.gather(b.id);
         expect(r.added).toBe(1);
-        expect(r.error).toMatch(/where it runs/);
-        expect(herdr.started).toHaveLength(0);
-        expect((await svc.gather(b.id)).added).toBe(0);
+        expect(r.error).toBeUndefined();
+        expect(r.paneId).toBeTruthy();
+        expect(herdr.started).toHaveLength(1);
+        expect(herdr.started[0].workspace).toBeUndefined();
+        expect(herdr.started[0].cwd).toBeTruthy();
+        expect(herdr.started[0].new_workspace).toBe(true);
+        const again = await svc.gather(b.id);
+        expect(again.added).toBe(0);
+        expect(again.error).toBeUndefined();
+    });
+
+    it('gatherFallbackTarget prefers a gathered local workspace, skips remote ones, and falls back to a local folder', () => {
+        const spaces = [
+            { id: 'box/w0', label: 'remote', folder: null, repo: null },
+            { id: 'w1', label: 'alma', folder: null, repo: null },
+            { id: 'w2', label: 'site', folder: null, repo: null },
+        ];
+        expect(gatherFallbackTarget([{ paneId: 'w2:p1' }], new Map([['w2:p1', { workspace_id: 'w2' }]]), spaces)).toEqual({ workspace: 'w2' });
+        expect(gatherFallbackTarget([{ paneId: 'box/w0:p1' }], new Map([['box/w0:p1', { workspace_id: 'box/w0' }]]), spaces)).toEqual({ workspace: 'w1' });
+        const fallback = gatherFallbackTarget([{ paneId: 'box/w0:p1' }], new Map([['box/w0:p1', { workspace_id: 'box/w0' }]]), [spaces[0]]);
+        expect(fallback.workspace).toBeUndefined();
+        expect(fallback.cwd).toBeTruthy();
+        expect(fallback.fresh).toBe(true);
     });
 
     it('never archives a gathered chat: the board did not start it', async () => {

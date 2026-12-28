@@ -129,12 +129,27 @@ describe('alma board gather', () => {
         expect(disk.cards.filter((c: any) => c.tracked)).toHaveLength(4);
     });
 
-    it('says where it would run when the board has no place', async () => {
+    it('gathers across all workspaces when the board has no place, and still runs the summary chat', async () => {
         svc.createBoard({ name: 'Agents' });
         const r = await alma('board', 'gather', 'Agents');
-        expect(r.code, JSON.stringify(r)).toBe(1);
-        expect(r.stdout, JSON.stringify(r)).toContain('4 new cards from agent chats'); // every project's
-        expect(r.stderr).toContain('set the board’s workspace or folder');
-        expect(started).toHaveLength(0);
+        expect(r.code, JSON.stringify(r)).toBe(0);
+        expect(r.stdout, JSON.stringify(r)).toContain('4 new cards from agent chats; 4 to fill in, by chat w1:p91'); // every project's
+        expect(r.stderr).toBe('');
+        expect(started).toHaveLength(1);
+        expect(started[0]).toMatchObject({ workspace: 'w1', title: 'Sync “Agents” from agents' });
+        const text = started[0].text as string;
+        for (const c of await cards()) expect(text).toContain(`${c.id}  chat ${c.chat.paneId}`);
+        // The board stays unbound so later gathers still pull chats from other workspaces.
+        const boardRes = await (await fetch(`${url}/api/boards/Agents`)).json();
+        expect(boardRes.board.workspace).toBeUndefined();
+        expect(boardRes.board.cwd).toBeUndefined();
+
+        panes.find(p => p.pane_id === 'w1:p91')!.agent_status = 'idle';
+        panes.push({ pane_id: 'w2:p2', workspace_id: 'w2', agent: 'claude', agent_status: 'working', turn_title: 'Ship the landing page' });
+        const second = await alma('board', 'gather', 'Agents');
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain('1 new card from agent chats; 5 to fill in, by chat w1:p91');
+        expect(started).toHaveLength(2);
+        expect(started[1].pane).toBe('w1:p91');
     });
 });

@@ -1,6 +1,7 @@
 package board
 
 import (
+	"os"
 	"sort"
 	"strings"
 
@@ -172,18 +173,27 @@ func (s *Service) Gather(idOrName string, from From) (*jsonx.Object, error) {
 	if before != nil && (before.AgentStatus == "working" || before.AgentStatus == "blocked") {
 		return done(before.PaneID, ""), nil
 	}
-	if before == nil && boardPlace(b).empty() {
-		return done("", "Say where it runs: set the board’s workspace or folder."), nil
+	var to target
+	if before == nil {
+		spaces := s.workspaces()
+		if boardPlace(b).empty() {
+			to = gatherFallbackTarget(cards, all, spaces)
+			if to.workspace == "" && to.cwd == "" {
+				return done("", "Say where it runs: set the board’s workspace or folder."), nil
+			}
+		} else {
+			var err error
+			to, err = boardPlace(b).target(spaces)
+			if err != nil {
+				return done("", err.Error()), nil
+			}
+		}
 	}
 	body := jsonx.NewObject()
 	body.Set("text", GatherPrompt(b, cards))
 	if before != nil {
 		body.Set("pane", before.PaneID)
 	} else {
-		to, err := boardPlace(b).target(s.workspaces())
-		if err != nil {
-			return done("", err.Error()), nil
-		}
 		if to.workspace != "" {
 			body.Set("workspace", to.workspace)
 		}
@@ -217,6 +227,56 @@ func (s *Service) Gather(idOrName string, from From) (*jsonx.Object, error) {
 	s.save()
 	s.changed(b.ID)
 	return done(res.PaneID, ""), nil
+}
+
+// localWorkspaceID reports whether id names a herdr workspace on this machine
+// (not empty, not a folder path, and not a remote "<machine>/<id>" address).
+func localWorkspaceID(id string) bool {
+	return id != "" && !strings.Contains(id, "/") && FolderPath(id) == ""
+}
+
+// gatherFallbackDir returns a local existing directory (home, else temp) for a
+// board with no workspace/folder when no open local workspace is available.
+func gatherFallbackDir() string {
+	if home, err := os.UserHomeDir(); err == nil && isDir(home) {
+		return home
+	}
+	if tmp := os.TempDir(); isDir(tmp) {
+		return tmp
+	}
+	return ""
+}
+
+// gatherFallbackTarget picks where the gather chat runs when a board has no
+// workspace or folder of its own: an already-open local workspace (preferring
+// one of the gathered cards' workspaces so no extra workspace is created), else
+// a local fallback directory as a new workspace. The board itself stays unbound.
+func gatherFallbackTarget(cards []GatherCard, all map[string]*Pane, spaces []Workspace) target {
+	open := map[string]bool{}
+	for _, w := range spaces {
+		if localWorkspaceID(w.ID) {
+			open[w.ID] = true
+		}
+	}
+	for _, c := range cards {
+		p := all[c.PaneID]
+		if p == nil || !localWorkspaceID(p.WorkspaceID) {
+			continue
+		}
+		if len(spaces) > 0 && !open[p.WorkspaceID] {
+			continue
+		}
+		return target{workspace: p.WorkspaceID}
+	}
+	for _, w := range spaces {
+		if localWorkspaceID(w.ID) {
+			return target{workspace: w.ID}
+		}
+	}
+	if dir := gatherFallbackDir(); dir != "" {
+		return target{cwd: dir, fresh: true}
+	}
+	return target{}
 }
 
 // findBoardByID is the board with this id, still here (nil once deleted).

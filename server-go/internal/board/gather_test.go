@@ -100,23 +100,115 @@ func TestGather(t *testing.T) {
 	eq(t, res.Val("added"), any(0))
 }
 
-// board.test.ts: gathers with nowhere to run: the cards still come, with
-// why no chat was sent.
-func TestGatherNowhere(t *testing.T) {
+// board.test.ts: a board with no workspace/folder gathers chats from every
+// project and runs the gather chat in an open local workspace without binding
+// the board to it.
+func TestGatherUnboundCrossProject(t *testing.T) {
+	r := newRig(t, Options{})
+	r.open(
+		Workspace{ID: "box/w0", Label: "remote", Folder: "/srv/remote"},
+		Workspace{ID: "w1", Label: "alma", Folder: t.TempDir()},
+		Workspace{ID: "w2", Label: "site", Folder: t.TempDir()},
+	)
+	b, err := r.svc.CreateBoard(in("name", "All", "parallel", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := str(b, "id")
+	r.herdr.push(&Pane{PaneID: "box/w0:p10", WorkspaceID: "box/w0", Agent: "claude", AgentStatus: "working", TurnTitle: "Remote work"})
+	r.herdr.push(&Pane{PaneID: "w1:p10", WorkspaceID: "w1", Agent: "claude", AgentStatus: "working", TurnTitle: "Fix backend"})
+	r.herdr.push(&Pane{PaneID: "w2:p10", WorkspaceID: "w2", Agent: "codex", AgentStatus: "idle", TurnTitle: "Update docs"})
+
+	first, ids := r.gather(id)
+	eq(t, first.Val("added"), any(3))
+	eq(t, first.Val("error"), nil)
+	eq(t, len(ids), 3)
+	gatherPane := str(first, "paneId")
+	if gatherPane == "" {
+		t.Fatal("expected gather paneId")
+	}
+	sent := r.herdr.last()
+	// Prefers a local open workspace over the remote box/w0 workspace, and does not create a new workspace.
+	eq(t, str(sent, "workspace"), "w1")
+	eq(t, sent.Has("new_workspace"), false)
+	for _, want := range []string{"box/w0:p10", "w1:p10", "w2:p10"} {
+		if !strings.Contains(str(sent, "text"), want) {
+			t.Fatalf("gather prompt missing %s: %s", want, str(sent, "text"))
+		}
+	}
+	// The board itself stays unbound so future gathers still cover every workspace.
+	bv := first.Val("board").(*jsonx.Object)
+	eq(t, bv.Has("workspace"), false)
+	eq(t, bv.Has("cwd"), false)
+
+	// Once idle, a new chat in another workspace is still gathered and reuses the gather chat.
+	r.herdr.status(gatherPane, "idle")
+	r.herdr.push(&Pane{PaneID: "w2:p11", WorkspaceID: "w2", Agent: "claude", AgentStatus: "working", TurnTitle: "Another task"})
+	second, ids2 := r.gather(id)
+	eq(t, second.Val("added"), any(1))
+	eq(t, second.Val("error"), nil)
+	eq(t, len(ids2), 4)
+	eq(t, str(r.herdr.last(), "pane"), gatherPane)
+}
+
+// board.test.ts: a board with no place and no open local workspaces falls back
+// to a local directory with new_workspace=true so gathering still succeeds.
+func TestGatherUnboundFallbackDir(t *testing.T) {
 	r := newRig(t, Options{})
 	b, err := r.svc.CreateBoard(in("name", "Loose", "parallel", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := str(b, "id")
 	r.herdr.push(&Pane{PaneID: "w2:p1", Agent: "claude", AgentStatus: "working"})
-	res, _ := r.gather(str(b, "id"))
+	res, _ := r.gather(id)
 	eq(t, res.Val("added"), any(1))
-	if e, _ := res.Val("error").(string); !strings.Contains(e, "where it runs") {
-		t.Fatal(e)
+	eq(t, res.Val("error"), nil)
+	if str(res, "paneId") == "" {
+		t.Fatal("expected gather paneId")
 	}
-	eq(t, len(r.herdr.starts()), 0)
-	again, _ := r.gather(str(b, "id"))
+	eq(t, len(r.herdr.starts()), 1)
+	sent := r.herdr.last()
+	eq(t, sent.Has("workspace"), false)
+	if str(sent, "cwd") == "" || sent.Val("new_workspace") != true {
+		t.Fatalf("expected fallback cwd with new_workspace=true, got %s", string(jsonx.Marshal(sent)))
+	}
+	again, _ := r.gather(id)
 	eq(t, again.Val("added"), any(0))
+	eq(t, again.Val("error"), nil)
+}
+
+func TestGatherFallbackTarget(t *testing.T) {
+	spaces := []Workspace{
+		{ID: "box/w0", Label: "remote"},
+		{ID: "w1", Label: "alma"},
+		{ID: "w2", Label: "site"},
+	}
+	// Prefers the gathered card's local open workspace over the first workspace in spaces.
+	got := gatherFallbackTarget(
+		[]GatherCard{{ID: "c1", PaneID: "w2:p1"}},
+		map[string]*Pane{"w2:p1": {PaneID: "w2:p1", WorkspaceID: "w2"}},
+		spaces,
+	)
+	eq(t, got, target{workspace: "w2"})
+
+	// Skips remote workspace IDs and falls back to the first local open workspace.
+	got = gatherFallbackTarget(
+		[]GatherCard{{ID: "c1", PaneID: "box/w0:p1"}},
+		map[string]*Pane{"box/w0:p1": {PaneID: "box/w0:p1", WorkspaceID: "box/w0"}},
+		spaces,
+	)
+	eq(t, got, target{workspace: "w1"})
+
+	// With only remote workspaces (or none), falls back to a local directory as a fresh workspace.
+	got = gatherFallbackTarget(
+		[]GatherCard{{ID: "c1", PaneID: "box/w0:p1"}},
+		map[string]*Pane{"box/w0:p1": {PaneID: "box/w0:p1", WorkspaceID: "box/w0"}},
+		[]Workspace{{ID: "box/w0", Label: "remote"}},
+	)
+	if got.workspace != "" || got.cwd == "" || !got.fresh {
+		t.Fatalf("expected local cwd fallback with fresh=true, got %+v", got)
+	}
 }
 
 // board.test.ts: never archives a gathered chat: the board did not start it.
