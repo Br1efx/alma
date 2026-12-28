@@ -319,9 +319,12 @@ type PiRemoteSession struct {
 	At             float64
 }
 
-// AgyRemote is the conversation an agy process has open and the app data
-// folder it is in.
-type AgyRemote struct{ ID, Root string }
+// AgyRemote is the conversation an agy process has open, the app data
+// folder it is in, and the remote agy PID that held its presence lock (0 when unknown).
+type AgyRemote struct {
+	ID, Root string
+	Pid      int
+}
 
 // MachineLook is MachineLook: what one look at a machine saw.
 type MachineLook struct {
@@ -348,6 +351,8 @@ type MachineLook struct {
 	// AgyPanes is the terminals an agy process was found in, with a
 	// conversation open or not yet.
 	AgyPanes []string
+	// AgyPanePids maps terminal address → live agy PIDs observed in this look.
+	AgyPanePids map[string][]int
 	// GrokFiles is recent Grok Build chat_history.jsonl files, on the machine's clock.
 	GrokFiles *ordMap[string, FileStat]
 }
@@ -621,31 +626,36 @@ func ParseLook(text, machine string, localNow float64, isSide func(file string) 
 		if !ok || address == "" || id == "" {
 			continue
 		}
+		pidNum, _ := strconv.Atoi(l.pid)
 		had, has := agy.Get(address)
 		if !has || l.at > had.at {
-			agy.Set(address, held{AgyRemote{id, posixDir(posixDir(l.file))}, l.at})
+			agy.Set(address, held{AgyRemote{ID: id, Root: posixDir(posixDir(l.file)), Pid: pidNum}, l.at})
 		}
 	}
 	look := &MachineLook{
-		Skew:       remoteNow - localNow,
-		Home:       home,
-		Codex:      codex,
-		Files:      files,
-		Claude:     claude,
-		RealHome:   realHome,
-		Tmp:        tmp,
-		PiStarts:   piStarts,
-		PiSessions: piSessions,
-		PiFiles:    piFiles,
-		Agy:        newOrdMap[string, AgyRemote](),
-		GrokFiles:  grokFiles,
+		Skew:        remoteNow - localNow,
+		Home:        home,
+		Codex:       codex,
+		Files:       files,
+		Claude:      claude,
+		RealHome:    realHome,
+		Tmp:         tmp,
+		PiStarts:    piStarts,
+		PiSessions:  piSessions,
+		PiFiles:     piFiles,
+		Agy:         newOrdMap[string, AgyRemote](),
+		AgyPanePids: map[string][]int{},
+		GrokFiles:   grokFiles,
 	}
 	agy.Each(func(a string, h held) { look.Agy.Set(a, h.AgyRemote) })
 	seen := map[string]bool{}
-	agyPids.Each(func(_ string, a string) {
+	agyPids.Each(func(pid string, a string) {
 		if !seen[a] {
 			seen[a] = true
 			look.AgyPanes = append(look.AgyPanes, a)
+		}
+		if n, err := strconv.Atoi(pid); err == nil && n > 0 && !slices.Contains(look.AgyPanePids[a], n) {
+			look.AgyPanePids[a] = append(look.AgyPanePids[a], n)
 		}
 	})
 	return look
@@ -844,6 +854,11 @@ type RemoteMachine struct {
 	piSeen     *ordMap[string, float64]
 	piWatch    float64
 	piWatchSet bool
+	// agyKnown retains confirmed pane → AgyRemote bindings across presence-lock
+	// gaps while the same remote agy PID remains observed in that pane.
+	agyKnown map[string]AgyRemote
+	// agyRoots remembers custom app data roots seen for agy conversations.
+	agyRoots map[string]string
 
 	// Codex finds the thread each of the machine's Codex panes is in.
 	Codex *herdrtranscript.CodexSessionFinder
@@ -862,6 +877,8 @@ func NewRemoteMachine(name string, exec MachineExec, mirrorDir string, now func(
 		paths:     map[string]pathEntry{},
 		syncs:     map[string]*syncState{},
 		piSeen:    newOrdMap[string, float64](),
+		agyKnown:  map[string]AgyRemote{},
+		agyRoots:  map[string]string{},
 	}
 	files := LookFiles(r.currentLook, func(file string) (*herdrtranscript.Rollout, bool) {
 		r.mu.Lock()
@@ -1027,14 +1044,27 @@ func piSessionIn(l *MachineLook, pid float64, localTerminalID string) string {
 }
 
 // AgySession is the conversation the agy in a terminal (this hc's
-// address) has open, from the last look; "" for none.
+// address) has open, from the last look, or a validated fallback kept from
+// an earlier look while the same remote agy PID is still observed in that
+// terminal; "" for none.
 func (r *RemoteMachine) AgySession(address string) string {
-	l := r.currentLook()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l := r.look
 	if l == nil {
 		return ""
 	}
-	a, _ := l.Agy.Get(address)
-	return a.ID
+	if a, ok := l.Agy.Get(address); ok && a.ID != "" {
+		return a.ID
+	}
+	known, ok := r.agyKnown[address]
+	if !ok || known.ID == "" || known.Pid <= 0 {
+		return ""
+	}
+	if !slices.Contains(l.AgyPanePids[address], known.Pid) {
+		return ""
+	}
+	return known.ID
 }
 
 func truthyNum(f float64) bool { return f != 0 && !math.IsNaN(f) }
@@ -1426,8 +1456,45 @@ func (r *RemoteMachine) lookOnce(claudePids, piPids []float64, agy, grok bool) e
 		m, _ := r.metaLocked(file)
 		return m != nil && m.Side
 	})
+	r.updateAgyKnownLocked(r.look)
 	r.mu.Unlock()
 	return r.readMetas()
+}
+
+func (r *RemoteMachine) updateAgyKnownLocked(look *MachineLook) {
+	if look == nil {
+		return
+	}
+	claimed := map[string]string{}
+	look.Agy.Each(func(addr string, a AgyRemote) {
+		if a.ID == "" {
+			return
+		}
+		claimed[a.ID] = addr
+		for otherAddr, other := range r.agyKnown {
+			if otherAddr != addr && other.ID == a.ID {
+				delete(r.agyKnown, otherAddr)
+			}
+		}
+		r.agyKnown[addr] = a
+		if a.Root != "" {
+			r.agyRoots[strings.ToLower(a.ID)] = a.Root
+		}
+	})
+	for addr, known := range r.agyKnown {
+		if _, fresh := look.Agy.Get(addr); fresh {
+			continue
+		}
+		if owner, taken := claimed[known.ID]; taken && owner != addr {
+			delete(r.agyKnown, addr)
+			continue
+		}
+		// If the look observed agy PID(s) in this pane and none match the PID
+		// that confirmed known.ID, the pane started a different agy process.
+		if pids := look.AgyPanePids[addr]; len(pids) > 0 && (known.Pid <= 0 || !slices.Contains(pids, known.Pid)) {
+			delete(r.agyKnown, addr)
+		}
+	}
 }
 
 // metaLocked is meta(file): the rollout's first line once read (nil when
@@ -1542,14 +1609,18 @@ func (r *RemoteMachine) TranscriptPath(agent, sessionID, claudeDir string) (stri
 		return known.file, nil
 	}
 	var roots []string
-	if agent == "agy" && r.look != nil {
+	if agent == "agy" {
 		seen := map[string]bool{}
-		r.look.Agy.Each(func(_ string, a AgyRemote) {
-			if !seen[a.Root] {
-				seen[a.Root] = true
-				roots = append(roots, machineShq(a.Root))
+		addRoot := func(root string) {
+			if root != "" && !seen[root] {
+				seen[root] = true
+				roots = append(roots, machineShq(root))
 			}
-		})
+		}
+		if r.look != nil {
+			r.look.Agy.Each(func(_ string, a AgyRemote) { addRoot(a.Root) })
+		}
+		addRoot(r.agyRoots[strings.ToLower(sessionID)])
 	}
 	r.mu.Unlock()
 	var line string

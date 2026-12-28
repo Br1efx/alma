@@ -10,6 +10,7 @@ package herdrtranscript
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -235,6 +237,10 @@ func ParseLsofPresence(text string, writtenAt func(string) float64) []AgyPair {
 type AgyLook struct {
 	Conversations []AgyPair
 	Panes         []string
+	// PanePids maps pane → live agy process PIDs seen in that pane (nil when unknown).
+	PanePids map[string][]int
+	// ConvPids maps pane → the PID that confirmed the conversation in Conversations.
+	ConvPids map[string]int
 }
 
 // Conversation is the pane's conversation, when its process named one.
@@ -256,6 +262,28 @@ func (l *AgyLook) addPane(pane string) {
 	if !l.HasPane(pane) {
 		l.Panes = append(l.Panes, pane)
 	}
+}
+
+func (l *AgyLook) addPanePid(pane string, pid int) {
+	if pane == "" || pid <= 0 {
+		return
+	}
+	if l.PanePids == nil {
+		l.PanePids = map[string][]int{}
+	}
+	if !slices.Contains(l.PanePids[pane], pid) {
+		l.PanePids[pane] = append(l.PanePids[pane], pid)
+	}
+}
+
+func (l *AgyLook) setConvPid(pane string, pid int) {
+	if pane == "" || pid <= 0 {
+		return
+	}
+	if l.ConvPids == nil {
+		l.ConvPids = map[string]int{}
+	}
+	l.ConvPids[pane] = pid
 }
 
 func (l *AgyLook) setConversation(pane, id string) {
@@ -463,8 +491,15 @@ func AgyLookFromLogs(panes []AgyPaneProcs, roots []string) AgyLook {
 	}
 	for _, pane := range order {
 		out.addPane(pane)
-		if id := agyLogNow(best[pane].file, agyLogs.m[best[pane].file]); id != "" {
+		lg := agyLogs.m[best[pane].file]
+		if lg != nil && lg.pid > 0 {
+			out.addPanePid(pane, int(lg.pid))
+		}
+		if id := agyLogNow(best[pane].file, lg); id != "" {
 			out.setConversation(pane, id)
+			if lg != nil && lg.pid > 0 {
+				out.setConvPid(pane, int(lg.pid))
+			}
 		}
 	}
 	agyLogsForget(looked)
@@ -718,14 +753,20 @@ func AgyConversations(s AgyScan, processes func() []AgyPaneProcs) AgyLook {
 	bestPid := map[string]int{}
 	for _, p := range ParseAgyPs(s.Run("ps", "-ww", "-E", "-o", "pid=,command=", "-p", list)) {
 		out.addPane(p.Value)
+		n, err := strconv.Atoi(p.Key)
+		if err == nil && n > 0 {
+			out.addPanePid(p.Value, n)
+		}
 		if id, ok := agyPairGet(held, p.Key); ok && id != "" {
-			n, err := strconv.Atoi(p.Key)
 			if err != nil || n <= 0 {
 				n = math.MaxInt
 			}
 			if had, ok := bestPid[p.Value]; !ok || n < had {
 				bestPid[p.Value] = n
 				out.setConversation(p.Value, id)
+				if n > 0 && n < math.MaxInt {
+					out.setConvPid(p.Value, n)
+				}
 			}
 		}
 	}
@@ -777,6 +818,10 @@ func (s AgyScan) linuxPid(pid string, out *AgyLook, bestPid map[string]int) {
 		return
 	}
 	out.addPane(pane)
+	pidNum, pidErr := strconv.Atoi(pid)
+	if pidErr == nil && pidNum > 0 {
+		out.addPanePid(pane, pidNum)
+	}
 	fds, err := os.ReadDir(dir + "/fd")
 	if err != nil {
 		return
@@ -799,13 +844,16 @@ func (s AgyScan) linuxPid(pid string, out *AgyLook, bestPid map[string]int) {
 		}
 	}
 	if best != "" {
-		n, err := strconv.Atoi(pid)
-		if err != nil || n <= 0 {
+		n := pidNum
+		if pidErr != nil || n <= 0 {
 			n = math.MaxInt
 		}
 		if had, ok := bestPid[pane]; !ok || n < had {
 			bestPid[pane] = n
 			out.setConversation(pane, best)
+			if n > 0 && n < math.MaxInt {
+				out.setConvPid(pane, n)
+			}
 		}
 	}
 }
@@ -1734,9 +1782,292 @@ func GuessAgyConversations(panes []AgyGuessPane, recent []AgyRecent, claimed fun
 	return out
 }
 
-// AgyPane is an agy pane in the snapshot: its folder, and the session it
-// shows now ("" for none).
-type AgyPane struct{ ID, Cwd, Session string }
+// AgyBindingMaxAgeMs is how long a persisted agy pane binding stays valid
+// without being refreshed.
+const AgyBindingMaxAgeMs = 30 * 24 * 60 * 60 * 1000
+
+const (
+	agyBindingRefreshSaveMs = 60 * 60 * 1000 // refresh disk timestamp at most hourly when unchanged
+	agyBindingMaxEntries    = 500
+)
+
+// AgyBinding is a confirmed pane → agy conversation binding, scoped to the
+// pane and the live agy process that held the conversation.
+type AgyBinding struct {
+	Pane      string  `json:"pane"`
+	SessionID string  `json:"session_id"`
+	Pid       int     `json:"pid,omitempty"`
+	FgPid     int     `json:"fg_pid,omitempty"`
+	Cwd       string  `json:"cwd,omitempty"`
+	UpdatedAt float64 `json:"updated_at"`
+
+	fromDisk bool
+}
+
+// AgyBindingCheck describes the live pane/process evidence used to validate
+// a persisted agy binding before falling back to it.
+type AgyBindingCheck struct {
+	Cwd            string
+	FgPid          int
+	LivePids       []int
+	PidAlive       func(pid int) bool
+	ClaimedByOther func(sessionID string) bool
+	RequirePid     bool
+	Now            float64
+	MaxAgeMs       float64
+}
+
+// AgyBindingStore keeps confirmed pane → agy conversation bindings in memory
+// and optionally persisted to a JSON file across Alma restarts.
+type AgyBindingStore struct {
+	file   string
+	mu     sync.Mutex
+	byPane map[string]AgyBinding
+}
+
+// NewAgyBindingStore loads persisted bindings from file (if non-empty).
+// Missing or unreadable files start empty without error.
+func NewAgyBindingStore(file string) *AgyBindingStore {
+	s := &AgyBindingStore{file: file, byPane: map[string]AgyBinding{}}
+	if file == "" {
+		return s
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return s
+	}
+	var list []AgyBinding
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return s
+	}
+	for _, b := range list {
+		if b.Pane == "" || b.SessionID == "" {
+			continue
+		}
+		b.fromDisk = true
+		s.byPane[b.Pane] = b
+	}
+	return s
+}
+
+// Record stores a confirmed pane → conversation binding, evicting any other
+// pane's stale binding to the same conversation.
+func (s *AgyBindingStore) Record(b AgyBinding) {
+	if s == nil || b.Pane == "" || b.SessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, had := s.byPane[b.Pane]
+	if had && prev.SessionID == b.SessionID {
+		if b.Pid == 0 && prev.Pid != 0 && (b.FgPid == 0 || prev.FgPid == 0 || b.FgPid == prev.FgPid) {
+			b.Pid = prev.Pid
+		}
+		if b.FgPid == 0 && prev.FgPid != 0 && (b.Pid == 0 || prev.Pid == 0 || b.Pid == prev.Pid) {
+			b.FgPid = prev.FgPid
+		}
+		if b.Cwd == "" && prev.Cwd != "" {
+			b.Cwd = prev.Cwd
+		}
+	}
+	evicted := false
+	for pane, other := range s.byPane {
+		if pane != b.Pane && other.SessionID == b.SessionID {
+			delete(s.byPane, pane)
+			evicted = true
+		}
+	}
+	b.fromDisk = false
+	changed := !had || evicted ||
+		prev.SessionID != b.SessionID ||
+		prev.Pid != b.Pid ||
+		prev.FgPid != b.FgPid ||
+		prev.Cwd != b.Cwd ||
+		prev.fromDisk ||
+		(b.UpdatedAt > 0 && b.UpdatedAt-prev.UpdatedAt >= agyBindingRefreshSaveMs)
+	if had && !changed {
+		b.UpdatedAt = prev.UpdatedAt
+	}
+	s.byPane[b.Pane] = b
+	if len(s.byPane) > agyBindingMaxEntries {
+		s.trimLocked()
+		changed = true
+	}
+	if changed {
+		s.saveLocked()
+	}
+}
+
+// Delete removes any stored binding for pane.
+func (s *AgyBindingStore) Delete(pane string) {
+	if s == nil || pane == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.byPane[pane]; !ok {
+		return
+	}
+	delete(s.byPane, pane)
+	s.saveLocked()
+}
+
+// Get returns the raw stored binding for pane without validation.
+func (s *AgyBindingStore) Get(pane string) (AgyBinding, bool) {
+	if s == nil || pane == "" {
+		return AgyBinding{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.byPane[pane]
+	return b, ok
+}
+
+// Validate checks whether the stored binding for pane still belongs to the
+// same live pane/process and is not claimed by another pane. Stale or
+// conflicting bindings are pruned.
+func (s *AgyBindingStore) Validate(pane string, check AgyBindingCheck) (AgyBinding, bool) {
+	if s == nil || pane == "" {
+		return AgyBinding{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.byPane[pane]
+	if !ok || b.Pane != pane || b.SessionID == "" {
+		return AgyBinding{}, false
+	}
+	drop := func() (AgyBinding, bool) {
+		delete(s.byPane, pane)
+		s.saveLocked()
+		return AgyBinding{}, false
+	}
+	if check.ClaimedByOther != nil && check.ClaimedByOther(b.SessionID) {
+		return drop()
+	}
+	if check.MaxAgeMs > 0 && check.Now > 0 && b.UpdatedAt > 0 && check.Now-b.UpdatedAt > check.MaxAgeMs {
+		return drop()
+	}
+	if b.Cwd != "" && check.Cwd != "" && agyFolderKey(b.Cwd) != agyFolderKey(check.Cwd) {
+		return drop()
+	}
+	if b.FgPid > 0 && check.FgPid > 0 && b.FgPid != check.FgPid {
+		return drop()
+	}
+	sameLiveFg := b.FgPid > 0 && check.FgPid == b.FgPid && (check.PidAlive == nil || check.PidAlive(b.FgPid))
+	if b.Pid > 0 {
+		if check.PidAlive != nil && !check.PidAlive(b.Pid) && !sameLiveFg {
+			return drop()
+		}
+		if len(check.LivePids) > 0 {
+			matched := slices.Contains(check.LivePids, b.Pid) ||
+				(b.FgPid > 0 && slices.Contains(check.LivePids, b.FgPid))
+			if !matched {
+				return drop()
+			}
+		}
+	} else if b.FgPid > 0 {
+		if check.PidAlive != nil && !check.PidAlive(b.FgPid) {
+			return drop()
+		}
+		if check.FgPid == 0 && len(check.LivePids) > 0 && !slices.Contains(check.LivePids, b.FgPid) {
+			return drop()
+		}
+	}
+	if check.RequirePid || b.fromDisk {
+		fgMatch := b.FgPid > 0 && check.FgPid > 0 && b.FgPid == check.FgPid
+		pidMatch := b.Pid > 0 && (slices.Contains(check.LivePids, b.Pid) ||
+			(len(check.LivePids) == 0 && check.PidAlive != nil && check.PidAlive(b.Pid)))
+		if !fgMatch && !pidMatch {
+			if b.Pid == 0 && b.FgPid == 0 {
+				return drop()
+			}
+			return AgyBinding{}, false
+		}
+	}
+	return b, true
+}
+
+func (s *AgyBindingStore) trimLocked() {
+	list := make([]AgyBinding, 0, len(s.byPane))
+	for _, b := range s.byPane {
+		list = append(list, b)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].UpdatedAt != list[j].UpdatedAt {
+			return list[i].UpdatedAt < list[j].UpdatedAt
+		}
+		return list[i].Pane < list[j].Pane
+	})
+	for i := 0; i < len(list)-agyBindingMaxEntries; i++ {
+		delete(s.byPane, list[i].Pane)
+	}
+}
+
+func (s *AgyBindingStore) saveLocked() {
+	if s.file == "" {
+		return
+	}
+	dir := filepath.Dir(s.file)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	list := make([]AgyBinding, 0, len(s.byPane))
+	for _, b := range s.byPane {
+		list = append(list, b)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Pane < list[j].Pane })
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".agy-sessions-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		// Windows may reject POSIX chmod; ignore and proceed.
+		_ = err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, s.file); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func mergePids(a, b []int) []int {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(a)+len(b))
+	for _, p := range a {
+		if p > 0 && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, p := range b {
+		if p > 0 && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// AgyPane is an agy pane in the snapshot: its folder, the session it shows
+// now ("" for none), and optional live process PIDs when known.
+type AgyPane struct {
+	ID, Cwd, Session string
+	FgPid            int
+	Pids             []int
+}
 
 // AgyFound is a pane's conversation, and whether its own process said so
 // (Sure) or it was guessed from its folder.
@@ -1756,25 +2087,32 @@ type AgySessionsOpts struct {
 	// clearTimeout (nil: time.AfterFunc).
 	Spawn func(func())
 	After func(d time.Duration, f func()) (stop func())
+	// Bindings persists confirmed pane → conversation bindings across
+	// transient discovery gaps and Alma restarts (nil: in-memory only).
+	Bindings *AgyBindingStore
+	// PidAlive reports whether a local PID is still alive (nil: PidAlive).
+	PidAlive func(pid int) bool
 }
 
 // AgySessions is AgySessions: the pane → conversation map, kept up to date
 // while agy panes exist by a look every few seconds, with Changed called
 // when it moves. Only ever one look in flight and one timer.
 type AgySessions struct {
-	changed func()
-	look    func() AgyLook
-	every   time.Duration
-	recent  func() []AgyRecent
-	now     func() float64
-	spawn   func(func())
-	after   func(d time.Duration, f func()) func()
+	changed  func()
+	look     func() AgyLook
+	every    time.Duration
+	recent   func() []AgyRecent
+	now      func() float64
+	spawn    func(func())
+	after    func(d time.Duration, f func()) func()
+	bindings *AgyBindingStore
+	pidAlive func(pid int) bool
 
-	mu      sync.Mutex
-	m       *omap[AgyFound]
-	running bool
-	timer   func() // the next look's clearTimeout; nil for none
-	gen     int
+	mu          sync.Mutex
+	m           *omap[AgyFound]
+	running     bool
+	timer       func() // the next look's clearTimeout; nil for none
+	gen         int
 	wanted      []AgyPane
 	since       map[string]float64
 	everClaimed *omap[string]
@@ -1782,7 +2120,20 @@ type AgySessions struct {
 
 // NewAgySessions is new AgySessions(changed, ...).
 func NewAgySessions(changed func(), o AgySessionsOpts) *AgySessions {
-	s := &AgySessions{changed: changed, look: o.Look, every: o.Every, recent: o.Recent, now: o.Now, spawn: o.Spawn, after: o.After, m: newOmap[AgyFound](), since: map[string]float64{}, everClaimed: newOmap[string]()}
+	s := &AgySessions{
+		changed:     changed,
+		look:        o.Look,
+		every:       o.Every,
+		recent:      o.Recent,
+		now:         o.Now,
+		spawn:       o.Spawn,
+		after:       o.After,
+		bindings:    o.Bindings,
+		pidAlive:    o.PidAlive,
+		m:           newOmap[AgyFound](),
+		since:       map[string]float64{},
+		everClaimed: newOmap[string](),
+	}
 	if s.look == nil {
 		s.look = func() AgyLook { return AgyConversations(AgyScan{}, nil) }
 	}
@@ -1804,6 +2155,12 @@ func NewAgySessions(changed func(), o AgySessionsOpts) *AgySessions {
 			return func() { t.Stop() }
 		}
 	}
+	if s.bindings == nil {
+		s.bindings = NewAgyBindingStore("")
+	}
+	if s.pidAlive == nil {
+		s.pidAlive = PidAlive
+	}
 	return s
 }
 
@@ -1818,6 +2175,7 @@ func (s *AgySessions) Get(pane string) (AgyFound, bool) {
 // any, stops when there are none.
 func (s *AgySessions) Panes(panes []AgyPane) {
 	s.mu.Lock()
+	prevWanted := s.wanted
 	s.wanted = panes
 	now := s.now()
 	ids := map[string]bool{}
@@ -1830,6 +2188,13 @@ func (s *AgySessions) Panes(panes []AgyPane) {
 	for id := range s.since {
 		if !ids[id] {
 			delete(s.since, id)
+		}
+	}
+	if s.bindings != nil {
+		for _, prev := range prevWanted {
+			if !ids[prev.ID] {
+				s.bindings.Delete(prev.ID)
+			}
 		}
 	}
 	if len(panes) == 0 {
@@ -1847,11 +2212,50 @@ func (s *AgySessions) Panes(panes []AgyPane) {
 		}
 		return
 	}
+	hydrated := false
+	if s.bindings != nil {
+		claimedByOther := func(paneID, sid string) bool {
+			for _, k := range s.m.keys {
+				if k != paneID && s.m.m[k].ID == sid {
+					return true
+				}
+			}
+			for _, q := range panes {
+				if q.ID != paneID && q.Session == sid {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range panes {
+			if _, ok := s.m.get(p.ID); ok {
+				continue
+			}
+			if b, ok := s.bindings.Validate(p.ID, AgyBindingCheck{
+				Cwd:      p.Cwd,
+				FgPid:    p.FgPid,
+				LivePids: p.Pids,
+				PidAlive: s.pidAlive,
+				ClaimedByOther: func(sid string) bool {
+					return claimedByOther(p.ID, sid)
+				},
+				Now:      now,
+				MaxAgeMs: AgyBindingMaxAgeMs,
+			}); ok {
+				s.m.set(p.ID, AgyFound{ID: b.SessionID, Sure: true})
+				s.everClaimed.set(b.SessionID, p.ID)
+				hydrated = true
+			}
+		}
+	}
 	start := s.timer == nil && !s.running
 	if start {
 		s.running = true
 	}
 	s.mu.Unlock()
+	if hydrated {
+		s.changed()
+	}
 	if start {
 		s.spawn(s.run)
 	}
@@ -1928,15 +2332,70 @@ func (s *AgySessions) run() {
 
 func (s *AgySessions) resolve(look AgyLook) *omap[AgyFound] {
 	next := newOmap[AgyFound]()
+	now := s.now()
 	s.mu.Lock()
+	wanted := append([]AgyPane(nil), s.wanted...)
+	wantedByID := make(map[string]AgyPane, len(wanted))
+	for _, p := range wanted {
+		wantedByID[p.ID] = p
+	}
 	for _, c := range look.Conversations {
 		next.set(c.Key, AgyFound{c.Value, true})
 		s.everClaimed.set(c.Value, c.Key)
+		if s.bindings != nil {
+			p := wantedByID[c.Key]
+			s.bindings.Record(AgyBinding{
+				Pane:      c.Key,
+				SessionID: c.Value,
+				Pid:       look.ConvPids[c.Key],
+				FgPid:     p.FgPid,
+				Cwd:       p.Cwd,
+				UpdatedAt: now,
+			})
+		}
 	}
-	wanted := s.wanted
 	for _, p := range wanted {
 		if p.Session != "" {
 			s.everClaimed.set(p.Session, p.ID)
+		}
+	}
+	// Validated fallback for live agy panes whose current discovery missed the
+	// conversation (idle/done pane, presence-lock gap, transient ps/lsof miss,
+	// or Alma restart recovery).
+	if s.bindings != nil {
+		claimedByOther := func(paneID, sid string) bool {
+			for _, k := range next.keys {
+				if k != paneID && next.m[k].ID == sid {
+					return true
+				}
+			}
+			for _, q := range wanted {
+				if q.ID != paneID && q.Session == sid {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range wanted {
+			if _, ok := next.get(p.ID); ok {
+				continue
+			}
+			b, ok := s.bindings.Validate(p.ID, AgyBindingCheck{
+				Cwd:      p.Cwd,
+				FgPid:    p.FgPid,
+				LivePids: mergePids(look.PanePids[p.ID], p.Pids),
+				PidAlive: s.pidAlive,
+				ClaimedByOther: func(sid string) bool {
+					return claimedByOther(p.ID, sid)
+				},
+				Now:      now,
+				MaxAgeMs: AgyBindingMaxAgeMs,
+			})
+			if !ok {
+				continue
+			}
+			next.set(p.ID, AgyFound{ID: b.SessionID, Sure: true})
+			s.everClaimed.set(b.SessionID, p.ID)
 		}
 	}
 	if len(s.everClaimed.keys) > 500 {
@@ -1965,7 +2424,7 @@ func (s *AgySessions) resolve(look AgyLook) *omap[AgyFound] {
 	}
 	var open []AgyPane
 	for _, p := range wanted {
-		if _, ok := look.Conversation(p.ID); look.HasPane(p.ID) || ok || p.Cwd == "" {
+		if _, ok := next.get(p.ID); ok || look.HasPane(p.ID) || p.Cwd == "" {
 			continue
 		}
 		here := wantedKeys[p.ID]

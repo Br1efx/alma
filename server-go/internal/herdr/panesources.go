@@ -47,6 +47,14 @@ type PaneSourcesOptions struct {
 	// the running processes, agy's own folders).
 	AgyLook   func() herdrtranscript.AgyLook
 	AgyRecent func() []herdrtranscript.AgyRecent
+	// AgyBindings persists confirmed pane → agy conversation bindings across
+	// transient discovery gaps and Alma restarts.
+	AgyBindings *herdrtranscript.AgyBindingStore
+	// AgyPaneProcess returns the live agy foreground/agent PID and process tree
+	// PIDs for a local pane (nil: none known).
+	AgyPaneProcess func(paneID string) (fgPid int, pids []int)
+	// PidAlive reports whether a local PID is still alive (nil: herdrtranscript.PidAlive).
+	PidAlive func(pid int) bool
 	// Now is Date.now (nil: the clock); Spawn runs what Node runs
 	// asynchronously (nil: a goroutine); After is setTimeout (nil:
 	// time.AfterFunc).
@@ -151,10 +159,12 @@ func NewPaneSources(o PaneSourcesOptions) *PaneSources {
 		Now:            o.Now,
 	}
 	s.Agy = herdrtranscript.NewAgySessions(redecorate, herdrtranscript.AgySessionsOpts{
-		Look:   o.AgyLook,
-		Recent: o.AgyRecent,
-		Now:    o.Now,
-		Spawn:  o.Spawn,
+		Look:     o.AgyLook,
+		Recent:   o.AgyRecent,
+		Now:      o.Now,
+		Spawn:    o.Spawn,
+		Bindings: o.AgyBindings,
+		PidAlive: o.PidAlive,
 		After: func(d time.Duration, f func()) func() {
 			return o.After(float64(d.Milliseconds()), f)
 		},
@@ -615,7 +625,11 @@ func (s *PaneSources) Snapshot(snapshot any) {
 			cwd, _ = p.Val("cwd").(string)
 		}
 		session, _ := routeField(p, "agent_session", "value").(string)
-		panes = append(panes, herdrtranscript.AgyPane{ID: id, Cwd: cwd, Session: session})
+		ap := herdrtranscript.AgyPane{ID: id, Cwd: cwd, Session: session}
+		if s.o.AgyPaneProcess != nil {
+			ap.FgPid, ap.Pids = s.o.AgyPaneProcess(id)
+		}
+		panes = append(panes, ap)
 	}
 	s.Agy.Panes(panes)
 }

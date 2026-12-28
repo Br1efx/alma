@@ -344,6 +344,11 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 		}
 		old = NewOldClient(func() []string { return socks }, "")
 	}
+	agyBindingsFile := ""
+	if o.DataDir != "" {
+		agyBindingsFile = filepath.Join(o.DataDir, "agy-sessions.json")
+	}
+	agyBindings := herdrtranscript.NewAgyBindingStore(agyBindingsFile)
 	if core == nil && o.Session == "" && !o.NoCore {
 		socks := coreSocketCandidates(r.o.Getenv, r.o.Home, runtime.GOOS)
 		list := func() []string { return socks }
@@ -355,7 +360,9 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 			list = probe.CoreSockets
 		}
 		client := NewCoreClient(list, "")
-		src := NewCoreSource(client, coreSourceOptions(r.o.Home, o.DataDir, runtime.GOOS))
+		opts := coreSourceOptions(r.o.Home, o.DataDir, runtime.GOOS)
+		opts.AgyBindings = agyBindings
+		src := NewCoreSource(client, opts)
 		core = CoreBackend{Client: client, Source: src}
 	}
 	shared := r.o.Getenv("ALMA_HERDR_SHARED_DIR")
@@ -499,6 +506,10 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 		Now:        func() time.Time { return time.UnixMilli(int64(r.o.Now())) },
 		File:       schedFile,
 	}
+	var agyPaneProcess func(paneID string) (int, []int)
+	if r.CoreSource != nil {
+		agyPaneProcess = r.CoreSource.AgyPaneProcess
+	}
 	r.Sources = NewPaneSources(PaneSourcesOptions{
 		Home:              r.o.Home,
 		Getenv:            r.o.Getenv,
@@ -516,6 +527,8 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 		TranscriptPath:    r.o.TranscriptPath,
 		LastUsed:          r.Use.LastUsed,
 		AgyLook:           r.agyLook(),
+		AgyBindings:       agyBindings,
+		AgyPaneProcess:    agyPaneProcess,
 		Now:               r.o.Now,
 		After:             r.o.After,
 		EnableHealth: o.EnableHealth || (o.Old == nil && o.Core == nil),

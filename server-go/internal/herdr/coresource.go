@@ -76,6 +76,9 @@ type CoreSourceOptions struct {
 	// (macOS: waits for an in-flight core repair or moves a non-GUI core
 	// into Aqua so new terminals inherit Keychain access).
 	BeforeLocalShell func()
+	// AgyBindings persists confirmed pane → agy conversation bindings across
+	// transient discovery gaps and Alma restarts.
+	AgyBindings *herdrtranscript.AgyBindingStore
 }
 
 // CoreSource is HerdrCoreSource.
@@ -240,10 +243,11 @@ func NewCoreSource(client CoreCaller, opts CoreSourceOptions) *CoreSource {
 				s.Sessions.PiStartAnswer(pid, out, failed)
 			})
 		},
-		Label:      label,
-		PidAlive:   pidAlive,
-		ProcessEnv: opts.ProcessEnv,
-		Now:        opts.Now,
+		Label:       label,
+		PidAlive:    pidAlive,
+		ProcessEnv:  opts.ProcessEnv,
+		AgyBindings: opts.AgyBindings,
+		Now:         opts.Now,
 	})
 	s.Status = NewCoreStatus(CoreStatusDeps{
 		Home:     s.home,
@@ -1090,6 +1094,50 @@ func (s *CoreSource) AgentProcesses(agent string) map[string][]ProcStart {
 		out[CorePrefix+addressOf(t)] = s.Claude.treeOf(root)
 	}
 	return out
+}
+
+// AgyPaneProcess returns the live agy foreground/agent PID and known process
+// tree PIDs for a local core agy pane (0, nil when unknown).
+func (s *CoreSource) AgyPaneProcess(paneID string) (fg int, pids []int) {
+	if !isCoreID(paneID) {
+		return 0, nil
+	}
+	addr := fromCoreID(paneID)
+	if MachineOf(addr) != "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	local := s.localTerminals
+	s.mu.Unlock()
+	for _, t := range local {
+		if addressOf(t) != addr {
+			continue
+		}
+		if s.Claude.AgentOf(t) != "agy" {
+			return 0, nil
+		}
+		var root int
+		if s.opts.Windows {
+			if p, _, ok := s.Claude.AgentUnderShell(t); ok && p > 0 {
+				fg, root = p, p
+			}
+		} else {
+			fg = fgPid(t)
+			root = fg
+			if root == 0 {
+				root = pidOrFg(t)
+			}
+		}
+		if root > 0 {
+			for _, ps := range s.Claude.treeOf(root) {
+				if ps.Pid > 0 {
+					pids = append(pids, ps.Pid)
+				}
+			}
+		}
+		return fg, pids
+	}
+	return 0, nil
 }
 
 // AgyPanes is AgentProcesses("agy") as agyLookFromLogs takes it (index.ts

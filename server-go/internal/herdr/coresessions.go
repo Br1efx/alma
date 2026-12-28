@@ -78,7 +78,10 @@ type CoreSessionsDeps struct {
 	// ProcessEnv is what the environment variables names were set to when
 	// process pid started (macproc.Env); nil reads none.
 	ProcessEnv func(pid int, names ...string) map[string]string
-	Now        func() float64
+	// AgyBindings persists confirmed pane → agy conversation bindings across
+	// transient discovery gaps and Alma restarts (nil: in-memory only).
+	AgyBindings *herdrtranscript.AgyBindingStore
+	Now         func() float64
 }
 
 type optNum struct {
@@ -135,6 +138,12 @@ type CoreSessions struct {
 	// piRead is what each pi process reported, while a snapshot is read
 	// (BeginRead); nil outside one.
 	piRead map[piReadKey]*herdrtranscript.PiPidSession
+	// agyRemoteSeen is the set of remote terminals running agy on the previous
+	// FindSessions pass, so bindings are pruned when agy exits.
+	agyRemoteSeen map[string]bool
+	// agyLiveClaimed maps conversation ID → remote terminal address for remote
+	// agy terminals currently claiming that conversation.
+	agyLiveClaimed map[string]string
 }
 
 // piReadKey is one question to piPidSession.
@@ -162,6 +171,9 @@ func (s *CoreSessions) EndRead() {
 
 // NewCoreSessions is a CoreSessions reading through d.
 func NewCoreSessions(d CoreSessionsDeps) *CoreSessions {
+	if d.AgyBindings == nil {
+		d.AgyBindings = herdrtranscript.NewAgyBindingStore("")
+	}
 	return &CoreSessions{
 		d:               d,
 		pi:              map[string]float64{},
@@ -172,6 +184,8 @@ func NewCoreSessions(d CoreSessionsDeps) *CoreSessions {
 		piPrev:          map[string]piPrevAt{},
 		piLaunched:      map[string]*piLaunch{},
 		piHolders:       map[string]string{},
+		agyRemoteSeen:   map[string]bool{},
+		agyLiveClaimed:  map[string]string{},
 	}
 }
 
@@ -322,12 +336,41 @@ func (s *CoreSessions) sessionOf(t *jsonx.Object, agent string) *jsonx.Object {
 		return nil
 	}
 	if agent == "agy" && machine != "" {
-		// The lock its process holds on its own machine; else what herdr's hook said.
+		// The lock its process holds on its own machine; else what herdr's hook
+		// said; else a validated binding kept from an earlier look.
 		if m := s.machine(machine); m != nil {
 			if id := m.AgySession(address); id != "" {
+				if isLiveTerminal(t) && s.d.AgyBindings != nil {
+					s.d.AgyBindings.Record(herdrtranscript.AgyBinding{
+						Pane:      CorePrefix + address,
+						SessionID: id,
+						FgPid:     fgPid(t),
+						Cwd:       cwdOf(t),
+						UpdatedAt: s.now(),
+					})
+				}
 				return agentSession("agy", "id", id)
 			}
 		}
+		if lbl := LabelledSession(t, agent); lbl != nil {
+			return lbl
+		}
+		if isLiveTerminal(t) && s.d.AgyBindings != nil {
+			if b, ok := s.d.AgyBindings.Validate(CorePrefix+address, herdrtranscript.AgyBindingCheck{
+				Cwd:        cwdOf(t),
+				FgPid:      fgPid(t),
+				RequirePid: true,
+				ClaimedByOther: func(sid string) bool {
+					owner, taken := s.agyLiveClaimed[sid]
+					return taken && owner != address
+				},
+				Now:      s.now(),
+				MaxAgeMs: herdrtranscript.AgyBindingMaxAgeMs,
+			}); ok {
+				return agentSession("agy", "id", b.SessionID)
+			}
+		}
+		return nil
 	}
 	if herdrtranscript.IsPiAgent(agent) && machine != "" {
 		// The session the remote pi/omp TUI extension wrote for its pid.
@@ -628,6 +671,7 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 			all = append(all, t)
 		}
 	}
+	s.syncRemoteAgyBindings(terminals, all)
 	// Each machine's terminals are matched with its own processes and
 	// files: matched here, a remote Codex never found its thread, or took
 	// one of this machine's in a folder of the same name.
@@ -1381,6 +1425,58 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 			s.d.Label(f.address, labels)
 		}
 	}
+}
+
+// syncRemoteAgyBindings records confirmed remote agy bindings, tracks live
+// conversation ownership across panes, and prunes bindings once a remote
+// terminal closes or stops running agy.
+func (s *CoreSessions) syncRemoteAgyBindings(terminals, live []*jsonx.Object) {
+	seen := map[string]bool{}
+	claimed := map[string]string{}
+	now := s.now()
+	for _, t := range live {
+		addr := addressOf(t)
+		machine := MachineOf(addr)
+		if machine == "" || s.d.Claude.AgentOf(t) != "agy" {
+			continue
+		}
+		seen[addr] = true
+		if m := s.machine(machine); m != nil {
+			if id := m.AgySession(addr); id != "" {
+				claimed[id] = addr
+				if s.d.AgyBindings != nil {
+					s.d.AgyBindings.Record(herdrtranscript.AgyBinding{
+						Pane:      CorePrefix + addr,
+						SessionID: id,
+						FgPid:     fgPid(t),
+						Cwd:       cwdOf(t),
+						UpdatedAt: now,
+					})
+				}
+				continue
+			}
+		}
+		if lbl := LabelledSession(t, "agy"); lbl != nil {
+			if id, _ := strAt(lbl, "value"); id != "" {
+				claimed[id] = addr
+			}
+		}
+	}
+	if s.d.AgyBindings != nil {
+		for addr := range s.agyRemoteSeen {
+			if !seen[addr] {
+				s.d.AgyBindings.Delete(CorePrefix + addr)
+			}
+		}
+		for _, t := range terminals {
+			addr := addressOf(t)
+			if MachineOf(addr) != "" && !seen[addr] {
+				s.d.AgyBindings.Delete(CorePrefix + addr)
+			}
+		}
+	}
+	s.agyRemoteSeen = seen
+	s.agyLiveClaimed = claimed
 }
 
 // extFound adds the label alma-live.ts's session for a pi/omp pane makes, when
