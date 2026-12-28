@@ -151,7 +151,7 @@ func (a *App) bdEntry(c *ui.Context, p *theme.Palette, sel hdsSel) {
 		}
 	})
 	if b.Clicked() {
-		if id := bdBoardHere(st.boards, a.bdHere(st)); id != "" {
+		if id := bdBoardHerePrefer(st.boards, a.bdHere(st), st.preferredBoard()); id != "" {
 			a.bdSelectOf(st, id)
 		}
 		a.navigate(bdRoute)

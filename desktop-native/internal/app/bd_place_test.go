@@ -1,6 +1,7 @@
 package app
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -168,5 +169,152 @@ func TestBdBoardHereOwnProject(t *testing.T) {
 	}
 	if got := bdDockPick(boards, "site", at); got != "site" {
 		t.Errorf("the dock dropped a board that was picked by hand: %q", got)
+	}
+}
+
+// Multiple boards in the same workspace: prefer active boards (unfinished
+// cards) over finished ones, then most recently updated/created.
+func TestBdBoardHereMultipleBoards(t *testing.T) {
+	here := bdHereAt{ws: "alma", dir: "/u/code/alma", cwd: "/u/code/alma"}
+
+	t.Run("active beats finished old board", func(t *testing.T) {
+		boards := []bdBoard{
+			{
+				ID: "w1-done", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Done: 12},
+				CreatedAt: "2026-12-01T00:00:00Z", UpdatedAt: "2026-12-28T12:00:00Z", // renamed recently, still all Done
+			},
+			{
+				ID: "w5-active", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Todo: 2, Doing: 1, Review: 1, Done: 3},
+				CreatedAt: "2026-12-22T00:00:00Z", UpdatedAt: "2026-12-28T08:00:00Z",
+			},
+		}
+		if got := bdBoardHere(boards, here); got != "w5-active" {
+			t.Errorf("bdBoardHere = %q, want w5-active", got)
+		}
+		if got := bdDockPick(boards, "", here); got != "w5-active" {
+			t.Errorf("bdDockPick = %q, want w5-active", got)
+		}
+	})
+
+	t.Run("most recent wins among multiple active boards", func(t *testing.T) {
+		boards := []bdBoard{
+			{
+				ID: "w3-active", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Todo: 5},
+				CreatedAt: "2026-12-08T00:00:00Z", UpdatedAt: "2026-12-10T00:00:00Z",
+			},
+			{
+				ID: "w5-active", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Review: 1},
+				CreatedAt: "2026-12-22T00:00:00Z", UpdatedAt: "2026-12-28T09:00:00Z",
+			},
+			{
+				ID: "w4-active", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Doing: 1},
+				CreatedAt: "2026-12-15T00:00:00Z", UpdatedAt: "2026-12-20T00:00:00Z",
+			},
+		}
+		if got := bdBoardHere(boards, here); got != "w5-active" {
+			t.Errorf("bdBoardHere = %q, want w5-active", got)
+		}
+	})
+
+	t.Run("most recent wins when all matching boards are inactive", func(t *testing.T) {
+		boards := []bdBoard{
+			{
+				ID: "w1-done", Workspace: "alma", SpaceDir: "/u/code/alma",
+				Counts:    bdCounts{Done: 10},
+				CreatedAt: "2026-12-01T00:00:00Z", UpdatedAt: "2026-12-05T00:00:00Z",
+			},
+			{
+				ID: "w6-fresh", Workspace: "alma", SpaceDir: "/u/code/alma",
+				CreatedAt: "2026-12-28T10:00:00Z",
+			},
+		}
+		if got := bdBoardHere(boards, here); got != "w6-fresh" {
+			t.Errorf("bdBoardHere = %q, want w6-fresh", got)
+		}
+	})
+
+	t.Run("cwd-only boards prefer active and recent", func(t *testing.T) {
+		cwdHere := bdHereAt{cwd: "/u/code/alma"}
+		boards := []bdBoard{
+			{ID: "old", Cwd: "/u/code/alma", Counts: bdCounts{Done: 4}, UpdatedAt: "2026-12-01T00:00:00Z"},
+			{ID: "cur", Cwd: "/u/code/alma", Counts: bdCounts{Doing: 1}, UpdatedAt: "2026-12-28T00:00:00Z"},
+		}
+		if got := bdBoardHere(boards, cwdHere); got != "cur" {
+			t.Errorf("bdBoardHere(cwd) = %q, want cur", got)
+		}
+	})
+
+	t.Run("active cwd board beats finished workspace board in same folder", func(t *testing.T) {
+		boards := []bdBoard{
+			{ID: "ws-done", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Done: 8}, UpdatedAt: "2026-12-01T00:00:00Z"},
+			{ID: "cwd-active", Cwd: "/u/code/alma", Counts: bdCounts{Todo: 2}, UpdatedAt: "2026-12-28T00:00:00Z"},
+		}
+		if got := bdBoardHere(boards, here); got != "cwd-active" {
+			t.Errorf("bdBoardHere = %q, want cwd-active", got)
+		}
+	})
+}
+
+// Returning to Boards keeps the currently selected / last viewed board when it
+// belongs to the current workspace, and otherwise picks the best board here.
+func TestBdBoardHerePrefer(t *testing.T) {
+	here := bdHereAt{ws: "alma", dir: "/u/code/alma", cwd: "/u/code/alma"}
+	boards := []bdBoard{
+		{ID: "old-done", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Done: 10}, UpdatedAt: "2026-12-01T00:00:00Z"},
+		{ID: "mid-active", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Todo: 1}, UpdatedAt: "2026-12-15T00:00:00Z"},
+		{ID: "new-active", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Doing: 2}, UpdatedAt: "2026-12-28T00:00:00Z"},
+		{ID: "other-ws", Workspace: "site", SpaceDir: "/u/code/site", Counts: bdCounts{Todo: 3}, UpdatedAt: "2026-12-28T12:00:00Z"},
+		{ID: "same-name-other-dir", Workspace: "alma", SpaceDir: "/u/work/alma", Counts: bdCounts{Todo: 4}, UpdatedAt: "2026-12-28T12:00:00Z"},
+	}
+
+	for _, c := range []struct {
+		name string
+		pref string
+		want string
+	}{
+		{"keep selected active board", "mid-active", "mid-active"},
+		{"keep explicitly selected archived board in same workspace", "old-done", "old-done"},
+		{"ignore board from another workspace", "other-ws", "new-active"},
+		{"ignore board from another project sharing workspace name", "same-name-other-dir", "new-active"},
+		{"ignore deleted board", "deleted", "new-active"},
+		{"no preference picks active recent board", "", "new-active"},
+	} {
+		if got := bdBoardHerePrefer(boards, here, c.pref); got != c.want {
+			t.Errorf("%s: bdBoardHerePrefer(%q) = %q, want %q", c.name, c.pref, got, c.want)
+		}
+	}
+}
+
+func TestBdPickBoardPrefersRememberedAndActive(t *testing.T) {
+	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "ui-prefs.json"))
+	a := New()
+	defer a.cancel()
+
+	st := a.bdUse(herdr.LocalHostID)
+	st.boards = []bdBoard{
+		{ID: "old-done", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Done: 6}, UpdatedAt: "2026-12-01T00:00:00Z"},
+		{ID: "new-active", Workspace: "alma", SpaceDir: "/u/code/alma", Counts: bdCounts{Todo: 2}, UpdatedAt: "2026-12-28T00:00:00Z"},
+	}
+
+	// Empty state falls back to the active/recent board rather than boards[0].
+	a.bdPickBoardOf(st)
+	if st.boardID != "new-active" {
+		t.Fatalf("bdPickBoardOf picked %q, want new-active", st.boardID)
+	}
+
+	// Clearing in-memory boardID still recalls last viewed board via pref.
+	artPrefSet(st.lastKey(), "old-done")
+	st.boardID = ""
+	if got := st.preferredBoard(); got != "old-done" {
+		t.Fatalf("preferredBoard() = %q, want old-done", got)
+	}
+	here := bdHereAt{ws: "alma", dir: "/u/code/alma", cwd: "/u/code/alma"}
+	if got := bdBoardHerePrefer(st.boards, here, st.preferredBoard()); got != "old-done" {
+		t.Fatalf("bdBoardHerePrefer with pref = %q, want old-done", got)
 	}
 }

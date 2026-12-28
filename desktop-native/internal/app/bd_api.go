@@ -398,7 +398,7 @@ func (a *App) bdProbeOf(st *bdState) {
 }
 
 // bdPickBoard keeps the shown board one that exists: the last one shown,
-// else the first.
+// else the board here, else the most active/recent board.
 func (a *App) bdPickBoardOf(st *bdState) {
 	if !st.prefRead {
 		st.prefRead = true
@@ -409,11 +409,22 @@ func (a *App) bdPickBoardOf(st *bdState) {
 	if st.board() != nil {
 		return
 	}
-	id := ""
-	if len(st.boards) > 0 {
-		id = st.boards[0].ID
+	id := bdBoardHere(st.boards, a.bdHere(st))
+	if id == "" {
+		id = bdBestBoard(st.boards)
 	}
 	a.bdSelectOf(st, id)
+}
+
+// preferredBoard is the board currently selected on st, else the last board
+// remembered for st's computer.
+func (st *bdState) preferredBoard() string {
+	if st.boardID != "" {
+		return st.boardID
+	}
+	var last string
+	artPrefGet(st.lastKey(), &last)
+	return last
 }
 
 // lastKey is the pref of the board last shown on st's computer.
