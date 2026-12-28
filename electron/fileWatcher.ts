@@ -556,9 +556,41 @@ export async function buildFileTree(workspacePath: string, relativePath: string 
     const budgetMs = options.timeBudgetMs ?? (unc ? UNC_TREE_BUDGET_MS : LOCAL_TREE_BUDGET_MS);
     const deadline = Number.isFinite(budgetMs) && budgetMs > 0 ? Date.now() + budgetMs : Infinity;
 
+    const canonicalDir = async (p: string): Promise<string | null> => {
+        try {
+            const real = path.normalize(await fs.realpath(p));
+            return process.platform === 'win32' ? real.toLowerCase() : real;
+        } catch {
+            return null;
+        }
+    };
+    const joinCanonical = (parentReal: string, name: string): string => {
+        const joined = path.join(parentReal, name);
+        return process.platform === 'win32' ? joined.toLowerCase() : joined;
+    };
+    const buildAncestors = async (rel: string): Promise<{ real: string; set: Set<string> } | null> => {
+        const set = new Set<string>();
+        let cur = workspacePath;
+        let lastReal = await canonicalDir(cur);
+        if (lastReal) set.add(lastReal);
+        const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (cleanRel && cleanRel !== '.') {
+            for (const seg of cleanRel.split('/')) {
+                if (!seg || seg === '.') continue;
+                cur = path.join(cur, seg);
+                const real = await canonicalDir(cur);
+                if (real) {
+                    set.add(real);
+                    lastReal = real;
+                }
+            }
+        }
+        return lastReal ? { real: lastReal, set } : null;
+    };
+
     const root: FileTreeNode[] = [];
     let left = maxEntries;
-    let level: { relativePath: string; nodes: FileTreeNode[] }[] = [{ relativePath, nodes: root }];
+    let level: { relativePath: string; nodes: FileTreeNode[]; ancestors?: { real: string; set: Set<string> } }[] = [{ relativePath, nodes: root }];
     let levelsLeft = options.maxDepth ?? Infinity;
     let budgetExceeded = false;
     while (level.length > 0 && left > 0 && levelsLeft-- > 0) {
@@ -578,6 +610,8 @@ export async function buildFileTree(workspacePath: string, relativePath: string 
                 if (dir.nodes === root) throw err;
                 continue;
             }
+            let dirAnc = dir.ancestors;
+            let dirAncReady = dirAnc !== undefined;
             for (const entry of entries) {
                 if (left <= 0) break;
 
@@ -602,28 +636,63 @@ export async function buildFileTree(workspacePath: string, relativePath: string 
                     continue;
                 }
 
-                // Shadow trees left by the join() bug above: a mirror of the machine's
-                // filesystem root sitting at the workspace root. Skipped rather than
-                // deleted — they are on the user's disk, and removing files nobody
-                // asked us to remove is a worse failure than showing none.
-                if (entry.isDirectory() && isShadowRootName(entry.name, dir.relativePath === '' ? 0 : 1)) {
-                    console.warn(
-                        `[FileTree] Skipping shadow directory ${path.join(workspacePath, entry.name)} — an absolute path was folded into this workspace. Safe to delete.`
-                    );
-                    continue;
-                }
-
                 // Forward slashes on every OS, like the watcher's change events
                 // and the remote daemon's tree: clients find a node by
                 // `parent.path + '/'`, so a Windows `src\lib` made every folder
                 // below the top level open empty (X: @LinChristi58144).
                 const entryRelativePath = dir.relativePath ? `${dir.relativePath}/${entry.name}` : entry.name;
 
-                if (entry.isDirectory()) {
+                if (entry.isSymbolicLink()) {
+                    const entryFullPath = path.join(fullPath, entry.name);
+                    let stats;
+                    try {
+                        stats = await fs.stat(entryFullPath);
+                    } catch {
+                        continue;
+                    }
+                    if (!stats.isDirectory()) continue;
+                    if (isShadowRootName(entry.name, dir.relativePath === '' ? 0 : 1)) {
+                        console.warn(
+                            `[FileTree] Skipping shadow directory ${path.join(workspacePath, entry.name)} — an absolute path was folded into this workspace. Safe to delete.`
+                        );
+                        continue;
+                    }
+                    if (!dirAncReady) {
+                        dirAnc = (await buildAncestors(dir.relativePath)) ?? undefined;
+                        dirAncReady = true;
+                    }
                     left--;
                     const children: FileTreeNode[] = [];
                     dir.nodes.push({ name: entry.name, path: entryRelativePath, type: 'directory', children });
-                    next.push({ relativePath: entryRelativePath, nodes: children });
+                    const targetReal = await canonicalDir(entryFullPath);
+                    if (targetReal && (!dirAnc || !dirAnc.set.has(targetReal))) {
+                        const childSet = new Set(dirAnc?.set);
+                        childSet.add(targetReal);
+                        next.push({ relativePath: entryRelativePath, nodes: children, ancestors: { real: targetReal, set: childSet } });
+                    }
+                } else if (entry.isDirectory()) {
+                    // Shadow trees left by the join() bug above: a mirror of the machine's
+                    // filesystem root sitting at the workspace root. Skipped rather than
+                    // deleted — they are on the user's disk, and removing files nobody
+                    // asked us to remove is a worse failure than showing none.
+                    if (isShadowRootName(entry.name, dir.relativePath === '' ? 0 : 1)) {
+                        console.warn(
+                            `[FileTree] Skipping shadow directory ${path.join(workspacePath, entry.name)} — an absolute path was folded into this workspace. Safe to delete.`
+                        );
+                        continue;
+                    }
+                    left--;
+                    const children: FileTreeNode[] = [];
+                    dir.nodes.push({ name: entry.name, path: entryRelativePath, type: 'directory', children });
+                    let childAnc: { real: string; set: Set<string> } | undefined;
+                    if (dir.ancestors) {
+                        const childReal = joinCanonical(dir.ancestors.real, entry.name);
+                        if (dir.ancestors.set.has(childReal)) continue;
+                        const childSet = new Set(dir.ancestors.set);
+                        childSet.add(childReal);
+                        childAnc = { real: childReal, set: childSet };
+                    }
+                    next.push({ relativePath: entryRelativePath, nodes: children, ancestors: childAnc });
                 } else if (entry.isFile()) {
                     left--;
                     if (skipFileStat) {

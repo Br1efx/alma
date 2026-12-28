@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/fswatch"
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/realpath"
 	"github.com/yetone/alma/server-go/internal/remotehosts"
 	"github.com/yetone/alma/server-go/internal/router"
 )
@@ -118,6 +120,65 @@ func buildTreeAt(root, start string, showHidden bool, maxEntries, maxDepth int) 
 	return res.nodes, err
 }
 
+// treeAncestor is an immutable chain of canonical real directory paths along
+// the current BFS branch, used to prevent cycles when following directory
+// symlinks or Windows NTFS junctions.
+type treeAncestor struct {
+	real   string
+	parent *treeAncestor
+}
+
+func (a *treeAncestor) contains(real string) bool {
+	for cur := a; cur != nil; cur = cur.parent {
+		if cur.real == real {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalDirPath(p string) (string, bool) {
+	real, err := realpath.Native(p)
+	if err != nil {
+		return "", false
+	}
+	real = filepath.Clean(real)
+	if runtime.GOOS == "windows" {
+		real = strings.ToLower(real)
+	}
+	return real, true
+}
+
+func joinCanonicalDir(parentReal, name string) string {
+	joined := filepath.Join(parentReal, name)
+	if runtime.GOOS == "windows" {
+		joined = strings.ToLower(joined)
+	}
+	return joined
+}
+
+func buildTreeAncestors(root, rel string) *treeAncestor {
+	var anc *treeAncestor
+	cur := root
+	if real, ok := canonicalDirPath(cur); ok {
+		anc = &treeAncestor{real: real}
+	}
+	cleanRel := strings.Trim(filepath.ToSlash(rel), "/")
+	if cleanRel == "" || cleanRel == "." {
+		return anc
+	}
+	for _, seg := range strings.Split(cleanRel, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if real, ok := canonicalDirPath(cur); ok && !anc.contains(real) {
+			anc = &treeAncestor{real: real, parent: anc}
+		}
+	}
+	return anc
+}
+
 func buildTreeWithOpts(root, start string, opts treeOptions) (treeResult, error) {
 	readDir := opts.readDir
 	if readDir == nil {
@@ -133,8 +194,9 @@ func buildTreeWithOpts(root, start string, opts treeOptions) (treeResult, error)
 	}
 	top := []*treeNode{}
 	type level struct {
-		rel   string
-		nodes *[]*treeNode
+		rel       string
+		nodes     *[]*treeNode
+		ancestors *treeAncestor
 	}
 	left := opts.maxEntries
 	if left <= 0 {
@@ -142,7 +204,7 @@ func buildTreeWithOpts(root, start string, opts treeOptions) (treeResult, error)
 	}
 	maxDepth := opts.maxDepth
 	truncated := false
-	cur := []level{{start, &top}}
+	cur := []level{{rel: start, nodes: &top}}
 	for len(cur) > 0 && left > 0 && maxDepth != 0 {
 		maxDepth--
 		var next []level
@@ -174,6 +236,8 @@ func buildTreeWithOpts(root, start string, opts treeOptions) (treeResult, error)
 				}
 				continue
 			}
+			dirAnc := dir.ancestors
+			dirAncReady := dirAnc != nil
 			for _, e := range entries {
 				if left <= 0 {
 					truncated = true
@@ -189,20 +253,55 @@ func buildTreeWithOpts(root, start string, opts treeOptions) (treeResult, error)
 					continue
 				}
 				t := e.Type()
-				if t.IsDir() && dir.rel == "" && shadowRootNames[name] {
-					continue
-				}
+				// On Windows, NTFS junctions (mklink /J) report ModeSymlink (Go <1.23)
+				// or ModeIrregular (Go 1.23+), and directory symlinks report ModeSymlink.
+				isLink := t&(fs.ModeSymlink|fs.ModeIrregular) != 0
 				rel := name
 				if dir.rel != "" {
 					rel = dir.rel + "/" + name
 				}
 				switch {
-				case t.IsDir():
+				case isLink:
+					entryFull := filepath.Join(full, name)
+					st, err := os.Stat(entryFull)
+					if err != nil || !st.IsDir() {
+						continue
+					}
+					if dir.rel == "" && shadowRootNames[name] {
+						continue
+					}
+					if !dirAncReady {
+						dirAnc = buildTreeAncestors(root, dir.rel)
+						dirAncReady = true
+					}
 					left--
 					children := []*treeNode{}
 					o := obj("name", name, "path", rel, "type", "directory")
 					*dir.nodes = append(*dir.nodes, &treeNode{name: name, isDir: true, obj: o, children: &children})
-					next = append(next, level{rel, &children})
+					if targetReal, ok := canonicalDirPath(entryFull); ok && !dirAnc.contains(targetReal) {
+						next = append(next, level{
+							rel:       rel,
+							nodes:     &children,
+							ancestors: &treeAncestor{real: targetReal, parent: dirAnc},
+						})
+					}
+				case t.IsDir():
+					if dir.rel == "" && shadowRootNames[name] {
+						continue
+					}
+					left--
+					children := []*treeNode{}
+					o := obj("name", name, "path", rel, "type", "directory")
+					*dir.nodes = append(*dir.nodes, &treeNode{name: name, isDir: true, obj: o, children: &children})
+					var childAnc *treeAncestor
+					if dir.ancestors != nil {
+						childReal := joinCanonicalDir(dir.ancestors.real, name)
+						if dir.ancestors.contains(childReal) {
+							continue
+						}
+						childAnc = &treeAncestor{real: childReal, parent: dir.ancestors}
+					}
+					next = append(next, level{rel: rel, nodes: &children, ancestors: childAnc})
 				case t.IsRegular():
 					left--
 					o := obj("name", name, "path", rel, "type", "file")
