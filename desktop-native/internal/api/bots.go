@@ -48,25 +48,26 @@ type GroupTarget struct {
 
 // BotProfile is a persistent personal bot.
 type BotProfile struct {
-	ID              string               `json:"id"`
-	Slug            string               `json:"slug"`
-	Name            string               `json:"name"`
-	Avatar          *string              `json:"avatar,omitempty"`
-	Color           string               `json:"color"`
-	Description     string               `json:"description"`
-	IsDefault       bool                 `json:"isDefault"`
-	SoulPath        string               `json:"soulPath"`
-	DmThreadID      *string              `json:"dmThreadId,omitempty"`
-	Model           *string              `json:"model,omitempty"`
-	ReasoningEffort *string              `json:"reasoningEffort,omitempty"`
-	WorkspaceID     *string              `json:"workspaceId,omitempty"`
-	DailyBudgetUsd  *float64             `json:"dailyBudgetUsd,omitempty"`
-	SpentTodayUsd   float64              `json:"spentTodayUsd,omitempty"`
-	Proactive       bool                 `json:"proactive"`
-	Enabled         bool                 `json:"enabled"`
-	Soul            string               `json:"soul,omitempty"`
-	Groups          []BotGroupMembership `json:"groups,omitempty"`
-	Channels        []BotChannelBinding  `json:"channels,omitempty"`
+	ID                string               `json:"id"`
+	Slug              string               `json:"slug"`
+	Name              string               `json:"name"`
+	Avatar            *string              `json:"avatar,omitempty"`
+	Color             string               `json:"color"`
+	Description       string               `json:"description"`
+	IsDefault         bool                 `json:"isDefault"`
+	SoulPath          string               `json:"soulPath"`
+	DmThreadID        *string              `json:"dmThreadId,omitempty"`
+	Model             *string              `json:"model,omitempty"`
+	ReasoningEffort   *string              `json:"reasoningEffort,omitempty"`
+	WorkspaceID       *string              `json:"workspaceId,omitempty"`
+	DailyBudgetUsd    *float64             `json:"dailyBudgetUsd,omitempty"`
+	ContextImageLimit *int                 `json:"contextImageLimit,omitempty"`
+	SpentTodayUsd     float64              `json:"spentTodayUsd,omitempty"`
+	Proactive         bool                 `json:"proactive"`
+	Enabled           bool                 `json:"enabled"`
+	Soul              string               `json:"soul,omitempty"`
+	Groups            []BotGroupMembership `json:"groups,omitempty"`
+	Channels          []BotChannelBinding  `json:"channels,omitempty"`
 }
 
 // BotChannelBinding is a chat (Telegram/Discord/Feishu/Lark/WeChat) that

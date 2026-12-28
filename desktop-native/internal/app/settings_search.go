@@ -304,6 +304,7 @@ var settingsExtra = []struct {
 	{"chat", "settings-chat-companion", "settings.chat.companionEnabled", "Companion persona", "companion persona emotion fatigue selfie personality evolution soul plain assistant 拟人 陪伴 情绪 疲劳 自拍 性格 纯助手", ""},
 	{"chat", "settings-chat-acp-max-idle", "settings.chat.acpMaxIdleSessions", "Idle ACP agents kept", "acp agent idle processes cap limit kept warm 空闲 进程 上限 数量", ""},
 	{"chat", "settings-chat-image-offload", "settings.chat.imageOffloadAt", "Images kept in a request", "image images offload screenshots context cache relay limit threshold path 图片 截图 上下文 缓存 卸载 阈值 数量", ""},
+	{"chat", "settings-chat-context-image-limit", "settings.chat.contextImageLimit.title", "Images kept in context", "image images context limit keep recent unlimited bot thread 图片 上下文 保留 数量 上限 不限 机器人 会话", ""},
 	{"chat", "settings-chat-fallback-models", "settings.chat.fallbackModels.title", "Backup models", "backup model fallback failover priority order switch next limit quota unavailable 备用 模型 优先级 自动切换 顺序 额度 不可用", ""},
 	{"chat", "settings-chat-compact-threshold", "settings.chat.autoCompact.threshold", "Compaction threshold", "compact threshold context", ""},
 	{"chat", "settings-chat-compact-keep", "settings.chat.autoCompact.keepRecentMessages", "Keep recent turns", "compact keep recent turns", ""},

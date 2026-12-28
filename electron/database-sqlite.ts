@@ -2346,6 +2346,10 @@ export class DatabaseService {
         try {
             this.sqlite.exec('ALTER TABLE bots ADD COLUMN sort_order INTEGER');
         } catch {} // column already exists
+        // Migration: per-bot default context image limit (null = inherit global, 0 = unlimited, >0 = keep recent N)
+        try {
+            this.sqlite.exec('ALTER TABLE bots ADD COLUMN context_image_limit INTEGER');
+        } catch {} // column already exists
     }
 
     private migrateProvidersTableRemoveTypeConstraint(): void {

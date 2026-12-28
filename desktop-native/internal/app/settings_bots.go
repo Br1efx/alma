@@ -23,23 +23,24 @@ type botsSettingsState struct {
 	toldMsg, toldErr string
 
 	// Selected bot for editing
-	selectedBotID  string
-	loadedBotID    string
-	editName       string
-	editAvatar     string
-	editColor      string
-	editDesc       string
-	editModel      string
-	editBudget     string
-	editEnabled    bool
-	editProactive  bool
-	soulDraft      string
-	soulSaved      string // what SOUL.md holds
-	soulErr        string // why it could not be read
-	soulLoading    bool
-	soulOf         string // the bot whose SOUL.md soulDraft was read from
-	editPicker     botAvatarPickerState
-	editPickerOpen bool
+	selectedBotID   string
+	loadedBotID     string
+	editName        string
+	editAvatar      string
+	editColor       string
+	editDesc        string
+	editModel       string
+	editBudget      string
+	editCtxImgLimit string
+	editEnabled     bool
+	editProactive   bool
+	soulDraft       string
+	soulSaved       string // what SOUL.md holds
+	soulErr         string // why it could not be read
+	soulLoading     bool
+	soulOf          string // the bot whose SOUL.md soulDraft was read from
+	editPicker      botAvatarPickerState
+	editPickerOpen  bool
 
 	// The selected bot's Routines and Memory (bots_routines.go,
 	// bots_memory.go): a fresh state each when another bot is picked.
@@ -124,8 +125,8 @@ func (a *App) botsSettingsSyncSelected(st *botsSettingsState) {
 
 // botEdit is what the editor's fields hold, Save Profile's part of them.
 type botEdit struct {
-	name, avatar, color, desc, model, budget string
-	enabled, proactive                       bool
+	name, avatar, color, desc, model, budget, ctxImgLimit string
+	enabled, proactive                                    bool
 }
 
 func botEditOf(b *api.BotProfile) botEdit {
@@ -139,17 +140,20 @@ func botEditOf(b *api.BotProfile) botEdit {
 	if b.DailyBudgetUsd != nil {
 		e.budget = d6BudgetString(b.DailyBudgetUsd)
 	}
+	if b.ContextImageLimit != nil && *b.ContextImageLimit >= 0 {
+		e.ctxImgLimit = strconv.Itoa(*b.ContextImageLimit)
+	}
 	return e
 }
 
 func (st *botsSettingsState) edit() botEdit {
 	return botEdit{name: st.editName, avatar: st.editAvatar, color: st.editColor, desc: st.editDesc,
-		model: st.editModel, budget: st.editBudget, enabled: st.editEnabled, proactive: st.editProactive}
+		model: st.editModel, budget: st.editBudget, ctxImgLimit: st.editCtxImgLimit, enabled: st.editEnabled, proactive: st.editProactive}
 }
 
 func (st *botsSettingsState) fill(e botEdit) {
 	st.editName, st.editAvatar, st.editColor, st.editDesc = e.name, e.avatar, e.color, e.desc
-	st.editModel, st.editBudget = e.model, e.budget
+	st.editModel, st.editBudget, st.editCtxImgLimit = e.model, e.budget, e.ctxImgLimit
 	st.editEnabled, st.editProactive = e.enabled, e.proactive
 	st.editPicker.syncedFor = ""
 }
@@ -562,6 +566,11 @@ func (a *App) botsSaveProfile(st *botsSettingsState, botID string) {
 		patch["dailyBudgetUsd"] = nil
 	} else if v, err := strconv.ParseFloat(strings.TrimSpace(st.editBudget), 64); err == nil && v >= 0 {
 		patch["dailyBudgetUsd"] = v
+	}
+	if strings.TrimSpace(st.editCtxImgLimit) == "" {
+		patch["contextImageLimit"] = nil
+	} else if n, err := strconv.Atoi(strings.TrimSpace(st.editCtxImgLimit)); err == nil && n >= 0 {
+		patch["contextImageLimit"] = n
 	}
 	sent := st.edit()
 	st.busy, st.err, st.msg = true, "", ""
@@ -1120,6 +1129,14 @@ func (a *App) botsProfile(c *ui.Context, p *theme.Palette, st *botsSettingsState
 				st.editModel = v
 			}
 		})
+		sRow(c.Key("context-image-limit"), p,
+			T("settings.bots.contextImageLimit", "Images in context"),
+			T("settings.bots.contextImageLimitHint", "Default number of recent images kept in context for this bot's chats."),
+			func() {
+				if v, ok := a.sw.rowSelect(c, p, "bot-ctx-img-limit-"+bot.ID, st.editCtxImgLimit, a.botContextImageLimitOpts(st.editCtxImgLimit)); ok {
+					st.editCtxImgLimit = v
+				}
+			})
 		budget := T("settings.bots.dailyBudget", "Daily budget")
 		sRow(c.Key("budget"), p, budget, "", func() {
 			sNumUnit(c, p, "USD", 1e8, func() ui.Element {

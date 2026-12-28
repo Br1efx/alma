@@ -448,7 +448,11 @@
             "keepLatest": "Keep latest",
             "restoreAll": "Put all back",
             "imageRemove": "Click to take it out of the context",
-            "imageRestore": "Out of the context — click to put it back"
+            "imageRestore": "Out of the context — click to put it back",
+            "imageRestoreLimit": "Excluded by image limit — click to put it back",
+            "limitDefault": "Default ({{value}})",
+            "limitInheritGlobalTip": "Inherit global default ({{value}})",
+            "limitInheritBotTip": "Inherit {{bot}} default ({{value}})"
         },
         "queuedMessages": {
             "count_one": "{{count}} queued message",
@@ -1776,6 +1780,13 @@
                 "off": "Off",
                 "day": "1 day",
                 "days": "%d days"
+            },
+            "contextImageLimit": {
+                "title": "Images kept in context",
+                "description": "Keep only the most recent active images when sending requests to the model. Earlier images remain visible in chat history.",
+                "unlimited": "Unlimited",
+                "count_one": "1 image",
+                "count_other": "{{count}} images"
             },
             "autoCompact": {
                 "title": "Auto compact",
@@ -3660,6 +3671,9 @@
             "model": "Model",
             "dailyBudget": "Daily budget",
             "noLimit": "No limit",
+            "contextImageLimit": "Images in context",
+            "contextImageLimitHint": "Default number of recent images kept in context for this bot's chats.",
+            "contextImageLimitDefault": "Default ({{value}})",
             "enabled": "Enabled",
             "enabledHint": "Disabled bots do not answer mentions or join rooms.",
             "proactive": "Proactive",

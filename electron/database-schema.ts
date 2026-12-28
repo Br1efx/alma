@@ -1662,6 +1662,8 @@ export const bots = sqliteTable('bots', {
     updatedAt: text('updated_at').notNull(),
     /** Place in the user's own order of bots; null = never arranged. */
     sortOrder: integer('sort_order'),
+    /** Default active context image cap; null = inherit global, 0 = unlimited, >0 = keep recent N. */
+    contextImageLimit: integer('context_image_limit'),
 });
 
 export type BotRow = InferSelectModel<typeof bots>;

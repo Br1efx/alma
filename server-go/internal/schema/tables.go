@@ -1751,4 +1751,9 @@ func (m *migrator) createTables() {
 		m.must(`ALTER TABLE bots ADD COLUMN sort_order INTEGER`)
 	})
 	// column already exists
+	// Migration: per-bot default context image limit (null = inherit global, 0 = unlimited, >0 = keep recent N)
+	m.try(func() {
+		m.must(`ALTER TABLE bots ADD COLUMN context_image_limit INTEGER`)
+	})
+	// column already exists
 }

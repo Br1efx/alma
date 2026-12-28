@@ -165,9 +165,16 @@ import {
     type ContextImage,
     contextImageDelta,
     contextImageExclusions,
+    contextImageInclusions,
     contextImageUsageBaseline,
+    contextImageWindowSet,
+    effectiveContextImageExclusions,
+    latestContextImages,
     listContextImages,
+    parseContextImageLimit,
+    parseOptionalContextImageLimit,
     sanitizeExclusions,
+    threadContextImageLimit,
     withoutExcludedContextImages,
 } from './contextImages';
 import { MobileRelayClient, generateConnectCode, importedRelay } from './mobile-relay-client';
@@ -18812,20 +18819,89 @@ Write it in the same language as the user's message (or the agent's reply if the
         return updatedMessage ?? null;
     }
 
+    private resolveThreadContextImageLimit(threadId: string, metadata: unknown): {
+        effective: number;
+        source: 'thread' | 'bot' | 'global';
+        thread: number | null;
+        bot: number | null;
+        botId?: string;
+        botName?: string;
+        global: number;
+    } {
+        const settings = parseStoredSettings(databaseService.getSettings());
+        const globalLimit = parseContextImageLimit(settings?.chat?.contextImageLimit) ?? 0;
+        const threadLimit = threadContextImageLimit(metadata);
+        const md = (metadata && typeof metadata === 'object' ? metadata : null) as Record<string, any> | null;
+        let botId = '';
+        if (md) {
+            for (const key of ['botLane', 'personalRun', 'botDm', 'botRoutine', 'botChat']) {
+                const candidate = md[key]?.botId;
+                if (typeof candidate === 'string' && candidate) {
+                    botId = candidate;
+                    break;
+                }
+            }
+        }
+        let botName = '';
+        let botLimit: number | null = null;
+        const sqlite = databaseService.getSqlite();
+        if (sqlite) {
+            try {
+                if (!botId) {
+                    const row = sqlite.prepare('SELECT id FROM bots WHERE dm_thread_id = ? LIMIT 1').get(threadId) as { id?: string } | undefined;
+                    if (row?.id) botId = row.id;
+                }
+                if (botId) {
+                    const row = sqlite.prepare('SELECT name, context_image_limit FROM bots WHERE id = ? LIMIT 1').get(botId) as
+                        | { name?: string | null; context_image_limit?: number | null }
+                        | undefined;
+                    if (row?.name) botName = row.name;
+                    if (typeof row?.context_image_limit === 'number' && Number.isInteger(row.context_image_limit) && row.context_image_limit >= 0) {
+                        botLimit = row.context_image_limit;
+                    }
+                }
+            } catch {}
+        }
+        let effective = globalLimit;
+        let source: 'thread' | 'bot' | 'global' = 'global';
+        if (threadLimit !== null) {
+            effective = threadLimit;
+            source = 'thread';
+        } else if (botLimit !== null) {
+            effective = botLimit;
+            source = 'bot';
+        }
+        return {
+            effective,
+            source,
+            thread: threadLimit,
+            bot: botLimit,
+            ...(botId ? { botId } : {}),
+            ...(botName ? { botName } : {}),
+            global: globalLimit,
+        };
+    }
+
+    private effectiveExcludedImagesForThread(threadId: string, metadata: unknown, messages: UIMessage[]): Set<string> {
+        const lim = this.resolveThreadContextImageLimit(threadId, metadata);
+        return effectiveContextImageExclusions(messages, lim.effective, contextImageExclusions(metadata), contextImageInclusions(metadata)).effective;
+    }
+
     /** The images the next request would carry, and which the user took out (contextImages.ts). */
     private threadContextImages(threadId: string) {
         const thread = databaseService.getThreadById(threadId);
         if (!thread) return null;
-        const excluded = contextImageExclusions(thread.metadata);
+        const limit = this.resolveThreadContextImageLimit(threadId, thread.metadata);
+        const manualExcluded = contextImageExclusions(thread.metadata);
+        const manualIncluded = contextImageInclusions(thread.metadata);
         const effective: UIMessage[] = buildEffectiveMessages(databaseService.getActivePathMessages(threadId));
-        // One row per image, at its latest place, oldest first.
-        const latest = new Map<string, ContextImage>();
-        for (const image of listContextImages(effective)) {
-            latest.delete(image.key);
-            latest.set(image.key, image);
-        }
-        const images = [...latest.values()].map(image => ({ ...image, excluded: excluded.has(image.key) }));
-        return { threadId, images, excludedCount: images.filter(i => i.excluded).length };
+        const latest = latestContextImages(listContextImages(effective));
+        const { effective: excluded, autoExcluded } = effectiveContextImageExclusions(latest, limit.effective, manualExcluded, manualIncluded);
+        const images = latest.map(image => {
+            const ex = excluded.has(image.key);
+            return ex ? { ...image, excluded: true, excludedBy: autoExcluded.has(image.key) ? 'limit' : 'manual' } : { ...image, excluded: false };
+        });
+        return { threadId, images, excludedCount: images.filter(i => i.excluded).length, limit };
     }
 
     private getThreadContextImages(req: express.Request, res: express.Response) {
@@ -18874,25 +18950,103 @@ Write it in the same language as the user's message (or the agent's reply if the
             const { threadId } = req.params;
             const current = this.threadContextImages(threadId);
             if (!current) return res.status(404).json({ error: 'Thread not found' });
-            const body = (req.body ?? {}) as { excluded?: unknown; keepRecent?: unknown };
-            let next: string[] | null;
-            if (body.keepRecent !== undefined) {
+            const thread = databaseService.getThreadById(threadId);
+            const body = (req.body ?? {}) as { excluded?: unknown; keepRecent?: unknown; limit?: unknown; toggleKey?: unknown; restoreAll?: unknown };
+            const oldManualEx = contextImageExclusions(thread?.metadata);
+            const oldManualInc = contextImageInclusions(thread?.metadata);
+            const prevEffective = new Set(current.images.filter(i => i.excluded).map(i => i.key));
+            let nextEx = [...oldManualEx];
+            let nextInc = [...oldManualInc];
+            let nextLimitEff = current.limit.effective;
+            const metadataPatch: Record<string, unknown> = {};
+            let updateEx = false;
+            let updateInc = false;
+            let handled = false;
+
+            if (body.limit !== undefined) {
+                const parsed = parseOptionalContextImageLimit(body.limit);
+                if (!parsed.ok) return res.status(400).json({ error: 'limit must be unlimited, a positive whole number, or null' });
+                metadataPatch.contextImageLimit = parsed.value;
+                nextLimitEff = parsed.value !== null ? parsed.value : current.limit.bot !== null ? current.limit.bot : current.limit.global;
+                nextInc = [];
+                updateInc = true;
+                handled = true;
+            }
+            if (body.toggleKey !== undefined) {
+                if (typeof body.toggleKey !== 'string' || !body.toggleKey || body.toggleKey.length > 200) {
+                    return res.status(400).json({ error: 'toggleKey must be a non-empty string' });
+                }
+                const key = body.toggleKey;
+                let wantEx = !prevEffective.has(key);
+                if (body.excluded !== undefined) {
+                    if (typeof body.excluded !== 'boolean') {
+                        return res.status(400).json({ error: 'excluded must be a boolean when used with toggleKey' });
+                    }
+                    wantEx = body.excluded;
+                }
+                const win = contextImageWindowSet(current.images, nextLimitEff);
+                const inWin = win === null || win.has(key);
+                nextEx = nextEx.filter(k => k !== key);
+                nextInc = nextInc.filter(k => k !== key);
+                if (wantEx) {
+                    if (inWin) nextEx.push(key);
+                } else {
+                    if (!inWin) nextInc.push(key);
+                }
+                updateEx = true;
+                updateInc = true;
+                handled = true;
+            } else if (body.restoreAll) {
+                nextEx = [];
+                nextInc = [];
+                const win = contextImageWindowSet(current.images, nextLimitEff);
+                if (win !== null) {
+                    for (const img of current.images) {
+                        if (!win.has(img.key)) nextInc.push(img.key);
+                    }
+                }
+                updateEx = true;
+                updateInc = true;
+                handled = true;
+            } else if (body.keepRecent !== undefined) {
                 const n = Number(body.keepRecent);
                 if (!Number.isInteger(n) || n < 0) return res.status(400).json({ error: 'keepRecent must be a whole number' });
-                next = current.images.slice(0, Math.max(0, current.images.length - n)).map(i => i.key);
-            } else {
-                next = sanitizeExclusions(body.excluded);
-                if (!next) return res.status(400).json({ error: 'excluded must be a list of image keys' });
+                nextEx = current.images.slice(0, Math.max(0, current.images.length - n)).map(i => i.key);
+                nextInc = [];
+                const win = contextImageWindowSet(current.images, nextLimitEff);
+                if (win !== null) {
+                    for (const img of current.images.slice(Math.max(0, current.images.length - n))) {
+                        if (!win.has(img.key)) nextInc.push(img.key);
+                    }
+                }
+                updateEx = true;
+                updateInc = true;
+                handled = true;
+            } else if (body.excluded !== undefined || !handled) {
+                const san = sanitizeExclusions(body.excluded);
+                if (!san) return res.status(400).json({ error: 'excluded must be a list of image keys' });
+                nextEx = san;
+                nextInc = [];
+                const win = contextImageWindowSet(current.images, nextLimitEff);
+                if (win !== null) {
+                    const exSet = new Set(san);
+                    for (const img of current.images) {
+                        if (!win.has(img.key) && !exSet.has(img.key)) nextInc.push(img.key);
+                    }
+                }
+                updateEx = true;
+                updateInc = true;
+                handled = true;
             }
-            const thread = databaseService.getThreadById(threadId);
-            const metadataPatch: Record<string, unknown> = { contextImageExclusions: next };
+            if (updateEx) metadataPatch.contextImageExclusions = nextEx;
+            if (updateInc && (nextInc.length > 0 || oldManualInc.size > 0)) metadataPatch.contextImageInclusions = nextInc;
             const usageMsgId = this.latestUsageMessageId(databaseService.getActivePathMessages(threadId));
             if (usageMsgId) {
                 const existingBaseline = contextImageUsageBaseline(thread?.metadata);
                 if (!existingBaseline || existingBaseline.messageId !== usageMsgId) {
                     metadataPatch.contextImageExclusionsBaseline = {
                         messageId: usageMsgId,
-                        excluded: [...contextImageExclusions(thread?.metadata)],
+                        excluded: [...prevEffective].sort(),
                     };
                 }
             }
@@ -18944,8 +19098,8 @@ Write it in the same language as the user's message (or the agent's reply if the
             // Filter messages to match what will actually be sent to the LLM
             // (ONE shared rulebook: compaction-view.ts), excluding any images
             // the user removed via "Images in context".
-            const excludedImages = contextImageExclusions(thread.metadata);
             const rawEffectiveMessages: UIMessage[] = buildEffectiveMessages(messages);
+            const excludedImages = this.effectiveExcludedImagesForThread(threadId, thread.metadata, rawEffectiveMessages);
             const effectiveMessages: UIMessage[] = withoutExcludedContextImages(rawEffectiveMessages, excludedImages);
 
             // Try to get actual token usage from the last assistant message's usage metadata
@@ -30085,10 +30239,11 @@ ${memoryList}`;
                     if (baseline) {
                         const usageMsgId = this.latestUsageMessageId(activeRows);
                         if (usageMsgId && baseline.messageId === usageMsgId) {
+                            const effMsgs = buildEffectiveMessages(activeRows);
                             const delta = contextImageDelta(
-                                buildEffectiveMessages(activeRows),
+                                effMsgs,
                                 new Set(baseline.excluded),
-                                contextImageExclusions(threadRow?.metadata)
+                                this.effectiveExcludedImagesForThread(threadId, threadRow?.metadata, effMsgs)
                             );
                             excludedImageTokenDelta = delta * NATIVE_IMAGE_TOKEN_ESTIMATE;
                         }
@@ -30139,7 +30294,7 @@ ${memoryList}`;
                     // actual usage, output reserved, never re-compacting a summary.
                     // Exclude images the user took out via "Images in context" so they
                     // never trigger compaction or inflate the wire/estimate ratio.
-                    const excludedImages = contextImageExclusions(databaseService.getThreadById(threadId)?.metadata);
+                    const excludedImages = this.effectiveExcludedImagesForThread(threadId, databaseService.getThreadById(threadId)?.metadata, messagesWithMemory);
                     const decision = await decideTurnStartCompaction({
                         ...presendDecideInput!(),
                         messages: withoutExcludedContextImages(messagesWithMemory, excludedImages),
@@ -30408,7 +30563,7 @@ ${memoryList}`;
             // popover) go to the model as a note; the thread still shows them.
             const historyMessages = withoutExcludedContextImages(
                 messagesWithMemory,
-                contextImageExclusions(databaseService.getThreadById(threadId)?.metadata)
+                this.effectiveExcludedImagesForThread(threadId, databaseService.getThreadById(threadId)?.metadata, messagesWithMemory)
             );
             // go-bridge(turnhistory): Go converts the history when it can (turn-history.ts).
             let modelMessages = await buildTurnHistory({ ...turnHistoryRequest, messages: historyMessages }, async () => {
@@ -30500,7 +30655,7 @@ ${memoryList}`;
                 ...turnHistoryRequest,
                 messages: withoutExcludedContextImages(
                     turnHistoryRequest.messages,
-                    contextImageExclusions(databaseService.getThreadById(threadId)?.metadata)
+                    this.effectiveExcludedImagesForThread(threadId, databaseService.getThreadById(threadId)?.metadata, turnHistoryRequest.messages)
                 ),
             };
             const historyWire = turnHistoryWire(req);
@@ -31901,8 +32056,9 @@ ${memoryList}`;
 
                 // Filter out compacted messages and user-excluded images for accurate estimation
                 // (ONE shared rulebook: compaction-view.ts + contextImages.ts).
-                const threadExcluded = contextImageExclusions(databaseService.getThreadById(threadId)?.metadata);
-                const effectiveMessages: UIMessage[] = withoutExcludedContextImages(buildEffectiveMessages(dbMessages), threadExcluded);
+                const rawEff = buildEffectiveMessages(dbMessages);
+                const threadExcluded = this.effectiveExcludedImagesForThread(threadId, databaseService.getThreadById(threadId)?.metadata, rawEff);
+                const effectiveMessages: UIMessage[] = withoutExcludedContextImages(rawEff, threadExcluded);
 
                 // Prefer actual token usage from API response (input + output), fall back to estimation
                 // totalUsage is from the CURRENT generation response, so it already reflects

@@ -160,8 +160,9 @@ func (a *App) settingsChat(c *ui.Context, p *theme.Palette) {
 		a.chatSound(c.Key("sound"), p)
 		sGroup(c.Key("context"), p, T("settings.groups.context", "Context"), func() {
 			a.chatAutoCompact(c, p)
-			a.ux25AutoSettleRow(c, p) // ux25_autosettle.go
-			a.autoArchiveRow(c, p)    // ux_autoarchive.go
+			a.chatContextImageLimitRow(c, p) // context_image_limit.go
+			a.ux25AutoSettleRow(c, p)        // ux25_autosettle.go
+			a.autoArchiveRow(c, p)           // ux_autoarchive.go
 		})
 		sAdvanced(c, p, "chat", chatAdvancedAnchors, func() { a.chatAdvanced(c, p) })
 	})

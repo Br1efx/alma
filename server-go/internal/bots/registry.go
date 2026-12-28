@@ -81,29 +81,30 @@ type GroupTargetView struct {
 // BotProfile is a persistent personal bot with its own SOUL, isolated memory,
 // model/workspace overrides, daily budget, and group memberships.
 type BotProfile struct {
-	ID              string               `json:"id"`
-	Slug            string               `json:"slug"`
-	Name            string               `json:"name"`
-	Avatar          *string              `json:"avatar,omitempty"`
-	Color           string               `json:"color"`
-	Description     string               `json:"description"`
-	IsDefault       bool                 `json:"isDefault"`
-	SoulPath        string               `json:"soulPath"`
-	DmThreadID      *string              `json:"dmThreadId,omitempty"`
-	Model           *string              `json:"model,omitempty"`
-	ReasoningEffort *string              `json:"reasoningEffort,omitempty"`
-	WorkspaceID     *string              `json:"workspaceId,omitempty"`
-	SkillIDs        any                  `json:"skillIds,omitempty"`
-	Permissions     map[string]string    `json:"permissions,omitempty"`
-	DailyBudgetUsd  *float64             `json:"dailyBudgetUsd,omitempty"`
-	Proactive       bool                 `json:"proactive"`
-	Routing         map[string]any       `json:"routing,omitempty"`
-	ChannelConfig   map[string]any       `json:"channelConfig,omitempty"`
-	Enabled         bool                 `json:"enabled"`
-	CreatedAt       string               `json:"createdAt"`
-	UpdatedAt       string               `json:"updatedAt"`
-	SpentTodayUsd   float64              `json:"spentTodayUsd,omitempty"`
-	Groups          []BotGroupMembership `json:"groups,omitempty"`
+	ID                string               `json:"id"`
+	Slug              string               `json:"slug"`
+	Name              string               `json:"name"`
+	Avatar            *string              `json:"avatar,omitempty"`
+	Color             string               `json:"color"`
+	Description       string               `json:"description"`
+	IsDefault         bool                 `json:"isDefault"`
+	SoulPath          string               `json:"soulPath"`
+	DmThreadID        *string              `json:"dmThreadId,omitempty"`
+	Model             *string              `json:"model,omitempty"`
+	ReasoningEffort   *string              `json:"reasoningEffort,omitempty"`
+	WorkspaceID       *string              `json:"workspaceId,omitempty"`
+	SkillIDs          any                  `json:"skillIds,omitempty"`
+	Permissions       map[string]string    `json:"permissions,omitempty"`
+	DailyBudgetUsd    *float64             `json:"dailyBudgetUsd,omitempty"`
+	ContextImageLimit *int                 `json:"contextImageLimit,omitempty"`
+	Proactive         bool                 `json:"proactive"`
+	Routing           map[string]any       `json:"routing,omitempty"`
+	ChannelConfig     map[string]any       `json:"channelConfig,omitempty"`
+	Enabled           bool                 `json:"enabled"`
+	CreatedAt         string               `json:"createdAt"`
+	UpdatedAt         string               `json:"updatedAt"`
+	SpentTodayUsd     float64              `json:"spentTodayUsd,omitempty"`
+	Groups            []BotGroupMembership `json:"groups,omitempty"`
 	// Channels are the chats that belong to the bot (channelConfig's chats):
 	// their messages go to the bot's DM thread.
 	Channels []ChannelBinding `json:"channels,omitempty"`
@@ -124,48 +125,51 @@ type BotTemplate struct {
 
 // CreateBotInput creates a persistent bot.
 type CreateBotInput struct {
-	ID              string            `json:"id,omitempty"`
-	Slug            string            `json:"slug,omitempty"`
-	Name            string            `json:"name"`
-	Avatar          *string           `json:"avatar,omitempty"`
-	Color           string            `json:"color,omitempty"`
-	Description     string            `json:"description,omitempty"`
-	Soul            string            `json:"soul,omitempty"`
-	Model           *string           `json:"model,omitempty"`
-	ReasoningEffort *string           `json:"reasoningEffort,omitempty"`
-	WorkspaceID     *string           `json:"workspaceId,omitempty"`
-	SkillIDs        any               `json:"skillIds,omitempty"`
-	Permissions     map[string]string `json:"permissions,omitempty"`
-	DailyBudgetUsd  *float64          `json:"dailyBudgetUsd,omitempty"`
-	Proactive       *bool             `json:"proactive,omitempty"`
-	Routing         map[string]any    `json:"routing,omitempty"`
-	ChannelConfig   map[string]any    `json:"channelConfig,omitempty"`
-	Enabled         *bool             `json:"enabled,omitempty"`
+	ID                string            `json:"id,omitempty"`
+	Slug              string            `json:"slug,omitempty"`
+	Name              string            `json:"name"`
+	Avatar            *string           `json:"avatar,omitempty"`
+	Color             string            `json:"color,omitempty"`
+	Description       string            `json:"description,omitempty"`
+	Soul              string            `json:"soul,omitempty"`
+	Model             *string           `json:"model,omitempty"`
+	ReasoningEffort   *string           `json:"reasoningEffort,omitempty"`
+	WorkspaceID       *string           `json:"workspaceId,omitempty"`
+	SkillIDs          any               `json:"skillIds,omitempty"`
+	Permissions       map[string]string `json:"permissions,omitempty"`
+	DailyBudgetUsd    *float64          `json:"dailyBudgetUsd,omitempty"`
+	ContextImageLimit *int              `json:"contextImageLimit,omitempty"`
+	Proactive         *bool             `json:"proactive,omitempty"`
+	Routing           map[string]any    `json:"routing,omitempty"`
+	ChannelConfig     map[string]any    `json:"channelConfig,omitempty"`
+	Enabled           *bool             `json:"enabled,omitempty"`
 }
 
 // UpdateBotInput patches a bot profile (non-nil fields applied).
 type UpdateBotInput struct {
-	Slug               *string
-	Name               *string
-	Avatar             *string
-	ClearAvatar        bool
-	Color              *string
-	Description        *string
-	Soul               *string
-	DmThreadID         *string
-	ClearDmThreadID    bool
-	Model              *string
-	ClearModel         bool
-	ReasoningEffort    *string
-	ClearEffort        bool
-	WorkspaceID        *string
-	ClearWorkspaceID   bool
-	Permissions        map[string]string
-	ClearPermissions   bool
-	DailyBudgetUsd     *float64
-	ClearDailyBudget   bool
-	Proactive          *bool
-	Enabled            *bool
+	Slug                   *string
+	Name                   *string
+	Avatar                 *string
+	ClearAvatar            bool
+	Color                  *string
+	Description            *string
+	Soul                   *string
+	DmThreadID             *string
+	ClearDmThreadID        bool
+	Model                  *string
+	ClearModel             bool
+	ReasoningEffort        *string
+	ClearEffort            bool
+	WorkspaceID            *string
+	ClearWorkspaceID       bool
+	Permissions            map[string]string
+	ClearPermissions       bool
+	DailyBudgetUsd         *float64
+	ClearDailyBudget       bool
+	ContextImageLimit      *int
+	ClearContextImageLimit bool
+	Proactive              *bool
+	Enabled                *bool
 }
 
 // JoinGroupInput adds/updates a bot's membership in a Team channel or external group.
@@ -203,8 +207,8 @@ var (
 	validPlatforms   = map[string]bool{"team": true, "telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true}
 	slugNonAlnumRE   = lazyre.New(`[^a-z0-9_-]+`)
 	slugCollapseRE   = lazyre.New(`[-_]{2,}`)
-	hexColorRE      = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
-	botColorPalette = []string{
+	hexColorRE       = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
+	botColorPalette  = []string{
 		"#1f1f23", "#52647a", "#527966", "#9a6374", "#a8844c", "#565e8a",
 		"#447478", "#735f84", "#a86452", "#7c6352", "#6b6b70", "#eceae4",
 	}
@@ -386,7 +390,7 @@ type Registry struct {
 	configDir string
 	// Trash moves a deleted bot's folder to the user's trash; nil, or an
 	// error from it (Windows has none), keeps it in bots/.deleted.
-	Trash func(path string) error
+	Trash     func(path string) error
 	stateFile string
 	// uiLang reports Settings → General → Language ("" when unread or "auto"):
 	// templates are instantiated in it so a bot created from a template is not
@@ -572,7 +576,7 @@ func (r *Registry) ListBots(ctx context.Context, includeDisabled bool) ([]BotPro
 	if _, err := r.EnsureDefaultBot(ctx, ""); err != nil {
 		return nil, err
 	}
-	q := `SELECT id, slug, name, avatar, color, description, is_default, soul_path, dm_thread_id, model, reasoning_effort, workspace_id, skill_ids, permissions, daily_budget_usd, proactive, routing, channel_config, enabled, created_at, updated_at FROM bots`
+	q := `SELECT id, slug, name, avatar, color, description, is_default, soul_path, dm_thread_id, model, reasoning_effort, workspace_id, skill_ids, permissions, daily_budget_usd, context_image_limit, proactive, routing, channel_config, enabled, created_at, updated_at FROM bots`
 	if !includeDisabled {
 		q += ` WHERE enabled = 1`
 	}
@@ -704,7 +708,7 @@ func (r *Registry) getBotRaw(ctx context.Context, db *sql.DB, idOrSlug string) (
 	row := db.QueryRowContext(ctx, `
 		SELECT id, slug, name, avatar, color, description, is_default, soul_path, dm_thread_id,
 		       model, reasoning_effort, workspace_id, skill_ids, permissions, daily_budget_usd,
-		       proactive, routing, channel_config, enabled, created_at, updated_at
+		       context_image_limit, proactive, routing, channel_config, enabled, created_at, updated_at
 		FROM bots
 		WHERE id = ? OR lower(slug) = lower(?)
 		LIMIT 1`, idOrSlug, idOrSlug)
@@ -727,7 +731,7 @@ func (r *Registry) GetBotByDMThread(ctx context.Context, threadID string) (*BotP
 	row := db.QueryRowContext(ctx, `
 		SELECT id, slug, name, avatar, color, description, is_default, soul_path, dm_thread_id,
 		       model, reasoning_effort, workspace_id, skill_ids, permissions, daily_budget_usd,
-		       proactive, routing, channel_config, enabled, created_at, updated_at
+		       context_image_limit, proactive, routing, channel_config, enabled, created_at, updated_at
 		FROM bots
 		WHERE dm_thread_id = ?
 		LIMIT 1`, threadID)
@@ -746,10 +750,11 @@ func (r *Registry) scanBot(s scanner) (*BotProfile, error) {
 	var b BotProfile
 	var avatar, dm, model, effort, ws, skillRaw, permRaw, routingRaw, chanRaw sql.NullString
 	var budget sql.NullFloat64
+	var ctxImgLim sql.NullInt64
 	var isDef, proact, enabled int
 	if err := s.Scan(
 		&b.ID, &b.Slug, &b.Name, &avatar, &b.Color, &b.Description, &isDef, &b.SoulPath,
-		&dm, &model, &effort, &ws, &skillRaw, &permRaw, &budget,
+		&dm, &model, &effort, &ws, &skillRaw, &permRaw, &budget, &ctxImgLim,
 		&proact, &routingRaw, &chanRaw, &enabled, &b.CreatedAt, &b.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -795,6 +800,10 @@ func (r *Registry) scanBot(s scanner) (*BotProfile, error) {
 	if budget.Valid && !math.IsNaN(budget.Float64) && !math.IsInf(budget.Float64, 0) {
 		v := budget.Float64
 		b.DailyBudgetUsd = &v
+	}
+	if ctxImgLim.Valid && ctxImgLim.Int64 >= 0 {
+		v := int(ctxImgLim.Int64)
+		b.ContextImageLimit = &v
 	}
 	if routingRaw.Valid && routingRaw.String != "" {
 		var rm map[string]any
@@ -919,6 +928,10 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 	if in.DailyBudgetUsd != nil && !math.IsNaN(*in.DailyBudgetUsd) && *in.DailyBudgetUsd >= 0 {
 		budget = *in.DailyBudgetUsd
 	}
+	var ctxImgLim any
+	if in.ContextImageLimit != nil && *in.ContextImageLimit >= 0 {
+		ctxImgLim = *in.ContextImageLimit
+	}
 	proactive := 0
 	if in.Proactive != nil && *in.Proactive {
 		proactive = 1
@@ -932,12 +945,12 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 		INSERT INTO bots (
 			id, slug, name, avatar, color, description, is_default, soul_path,
 			dm_thread_id, model, reasoning_effort, workspace_id, skill_ids,
-			permissions, daily_budget_usd, proactive, routing, channel_config,
+			permissions, daily_budget_usd, context_image_limit, proactive, routing, channel_config,
 			enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, slug, name, avatar, color, desc, soulPath,
 		nullStrPtr(in.Model), nullStrPtr(in.ReasoningEffort), nullStrPtr(in.WorkspaceID),
-		skillJSON, permJSON, budget, proactive, routingJSON, chanJSON,
+		skillJSON, permJSON, budget, ctxImgLim, proactive, routingJSON, chanJSON,
 		enabled, now, now,
 	)
 	if err != nil {
@@ -1075,6 +1088,13 @@ func (r *Registry) UpdateBot(ctx context.Context, idOrSlug string, in UpdateBotI
 		v := *in.DailyBudgetUsd
 		budget = &v
 	}
+	ctxImgLim := existing.ContextImageLimit
+	if in.ClearContextImageLimit {
+		ctxImgLim = nil
+	} else if in.ContextImageLimit != nil && *in.ContextImageLimit >= 0 {
+		v := *in.ContextImageLimit
+		ctxImgLim = &v
+	}
 	proactive := existing.Proactive
 	if in.Proactive != nil {
 		proactive = *in.Proactive
@@ -1097,16 +1117,20 @@ func (r *Registry) UpdateBot(ctx context.Context, idOrSlug string, in UpdateBotI
 	if budget != nil {
 		budgetVal = *budget
 	}
+	var ctxImgLimVal any
+	if ctxImgLim != nil {
+		ctxImgLimVal = *ctxImgLim
+	}
 	now := nowISO()
 	_, err = db.ExecContext(ctx, `
 		UPDATE bots SET
 			slug = ?, name = ?, avatar = ?, color = ?, description = ?,
 			dm_thread_id = ?, model = ?, reasoning_effort = ?, workspace_id = ?,
-			permissions = ?, daily_budget_usd = ?, proactive = ?, enabled = ?, updated_at = ?
+			permissions = ?, daily_budget_usd = ?, context_image_limit = ?, proactive = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		slug, name, nullStrPtr(avatar), color, desc,
 		nullStrPtr(dm), nullStrPtr(model), nullStrPtr(effort), nullStrPtr(ws),
-		permJSON, budgetVal, boolInt(proactive), boolInt(enabled), now, existing.ID,
+		permJSON, budgetVal, ctxImgLimVal, boolInt(proactive), boolInt(enabled), now, existing.ID,
 	)
 	if err != nil {
 		return nil, err

@@ -1162,7 +1162,7 @@ func composeHistory(q *Request, c *Composed) {
 		c.not(why, keys...)
 		return
 	}
-	msgs := contextimages.Without(q.Messages, q.ImageExclusions)
+	msgs := contextimages.Without(q.Messages, contextimages.EffectiveExclusionsFromAny(q.Messages, q.ImageLimit, q.ImageExclusions, q.ImageInclusions))
 	vision := p.TurnVisionInput != nil && *p.TurnVisionInput
 	// G247: file parts go only as turnHistoryForGo hands them over.
 	filesOn := vision && composeFlag(env, "ALMA_GO_TURN_HISTORY_IMAGES") && composeFlag(env, "ALMA_GO_TURN_HISTORY_FILES") &&
@@ -1543,7 +1543,7 @@ func presendRewrites(q *Request, c *Composed) string {
 		return may + " (no decide block)"
 	}
 	d = d.Clone()
-	d.Set("messages", contextimages.Without(q.Messages, q.ImageExclusions))
+	d.Set("messages", contextimages.Without(q.Messages, contextimages.EffectiveExclusionsFromAny(q.Messages, q.ImageLimit, q.ImageExclusions, q.ImageInclusions)))
 	should, err := PresendDecide(d)
 	switch {
 	case err != nil:

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/yetone/alma/server-go/internal/contextimages"
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
 )
@@ -265,6 +266,13 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		}
 		var in CreateBotInput
 		_ = json.Unmarshal(body, &in)
+		if raw, exists := m["contextImageLimit"]; exists {
+			lim, ok := contextimages.ParseOptionalLimit(raw)
+			if !ok {
+				return writeErr(w, r, berr(400, `contextImageLimit must be "unlimited", a whole number >= 0, or null`))
+			}
+			in.ContextImageLimit = lim
+		}
 		bot, err := bots.CreateBot(r.Context(), in)
 		if err != nil {
 			return writeErr(w, r, err)
@@ -342,7 +350,10 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		if err := deps.requireUserAction(r, m); err != nil {
 			return writeErr(w, r, err)
 		}
-		patch := parseUpdateBot(m)
+		patch, err := parseUpdateBot(m)
+		if err != nil {
+			return writeErr(w, r, err)
+		}
 		before, _ := bots.GetBot(r.Context(), router.Param(r, "id"))
 		bot, err := bots.UpdateBot(r.Context(), router.Param(r, "id"), patch)
 		if err != nil {
@@ -1023,7 +1034,7 @@ func botDetailPayload(reg *Registry, ctx context.Context, bot *BotProfile) map[s
 	return out
 }
 
-func parseUpdateBot(m map[string]any) UpdateBotInput {
+func parseUpdateBot(m map[string]any) (UpdateBotInput, error) {
 	var in UpdateBotInput
 	if v, ok := m["slug"].(string); ok {
 		in.Slug = &v
@@ -1095,13 +1106,24 @@ func parseUpdateBot(m map[string]any) UpdateBotInput {
 			in.DailyBudgetUsd = &f
 		}
 	}
+	if raw, exists := m["contextImageLimit"]; exists {
+		lim, ok := contextimages.ParseOptionalLimit(raw)
+		if !ok {
+			return in, berr(400, `contextImageLimit must be "unlimited", a whole number >= 0, or null`)
+		}
+		if lim == nil {
+			in.ClearContextImageLimit = true
+		} else {
+			in.ContextImageLimit = lim
+		}
+	}
 	if v, ok := m["proactive"].(bool); ok {
 		in.Proactive = &v
 	}
 	if v, ok := m["enabled"].(bool); ok {
 		in.Enabled = &v
 	}
-	return in
+	return in, nil
 }
 
 func parseUpdateRoom(m map[string]any) UpdateRoomInput {

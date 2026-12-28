@@ -162,8 +162,8 @@ func (s *Server) turnPromptHead(threadID string, in, out *jsonx.Object) {
 		cancel()
 	}
 	s.prepReqs.Update(id, func(q *turnprep.Request) {
-		q.SkillIDs, q.SkillsWhy, q.SkillName = ids, skillsWhy, name                        // G7 step 4.2c
-		q.SkillsRequired = turnprep.SkillsRequired(out.Val("skills"))                      // group 3
+		q.SkillIDs, q.SkillsWhy, q.SkillName = ids, skillsWhy, name   // G7 step 4.2c
+		q.SkillsRequired = turnprep.SkillsRequired(out.Val("skills")) // group 3
 		q.SkillsAutoTools, q.SkillsPickedTools = turnprep.SkillsAutoTools(out.Val("skills"))
 		if q.Native != nil {
 			q.Native.Skills, q.Native.SkillsWhy = natSkills, natSkillsWhy // G7 part 4
@@ -372,8 +372,12 @@ func (s *Server) turnPromptRequest(threadID, id string, in *jsonx.Object) {
 		q.Attempt, q.AttemptWhy = attempt, attemptWhy
 		q.ProvOpts, q.ProvOptsWhy = provOpts, provOptsWhy
 		if thread != nil {
-			// G184: the images the user took out of the context.
-			q.ImageExclusions = contextimages.Exclusions(thread.Val("metadata"))
+			// G184: the images the user took out of the context, plus the
+			// resolved Thread -> Bot -> Global context image limit.
+			meta := thread.Val("metadata")
+			q.ImageExclusions = contextimages.Exclusions(meta)
+			q.ImageInclusions = contextimages.Inclusions(meta)
+			q.ImageLimit = contextimages.ResolveForThread(ctx, db, threadID, meta).Effective
 			a := jsonx.Truthy(thread.Val("enableArtifacts")) // gateChosenTools' artifacts
 			q.Artifacts = &a
 		}
@@ -636,7 +640,10 @@ func (s *Server) turnPresendInputs(ctx context.Context, db *sql.DB, threadID, mo
 					role, _ := o.Val("role").(string)
 					ciMsgs = append(ciMsgs, contextimages.Message{ID: o.Val("id"), Role: role, Parts: parts})
 				}
-				delta := contextimages.Delta(ciMsgs, baseEx, contextimages.Exclusions(thread.Val("metadata")))
+				meta := thread.Val("metadata")
+				lim := contextimages.ResolveForThread(ctx, db, threadID, meta)
+				curEx := contextimages.EffectiveExclusionsFromMessages(ciMsgs, lim.Effective, contextimages.Exclusions(meta), contextimages.Inclusions(meta))
+				delta := contextimages.Delta(ciMsgs, baseEx, curEx)
 				in.ExcludedImageTokenDelta = delta * compaction.NativeImageTokenEstimate
 			}
 		}

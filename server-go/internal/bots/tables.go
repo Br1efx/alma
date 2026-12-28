@@ -124,6 +124,16 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	// Per-bot default context image retention limit (NULL = inherit global, 0 = unlimited, >0 = keep recent N).
+	var hasImgLim int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('bots') WHERE name = 'context_image_limit'`).Scan(&hasImgLim); err != nil {
+		return err
+	}
+	if hasImgLim == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE bots ADD COLUMN context_image_limit INTEGER`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
 	// A group chat has no lead. Group rooms made by 0.4.2855 got one anyway.
 	for _, q := range []string{
 		`UPDATE bot_room_members SET role = 'member' WHERE role = 'lead' AND room_thread_id IN (SELECT thread_id FROM bot_rooms WHERE mode = 'group')`,

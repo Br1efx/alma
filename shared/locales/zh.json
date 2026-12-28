@@ -447,7 +447,11 @@
             "keepLatest": "只留最近",
             "restoreAll": "全部放回",
             "imageRemove": "点一下移出上下文",
-            "imageRestore": "已移出上下文，点一下放回"
+            "imageRestore": "已移出上下文，点一下放回",
+            "imageRestoreLimit": "已按图片数量上限自动移出，点一下放回",
+            "limitDefault": "默认 ({{value}})",
+            "limitInheritGlobalTip": "跟随全局默认 ({{value}})",
+            "limitInheritBotTip": "跟随 {{bot}} 默认 ({{value}})"
         },
         "queuedMessages": {
             "count_other": "{{count}} 条待发送消息",
@@ -1774,6 +1778,13 @@
                 "off": "关闭",
                 "day": "1 天",
                 "days": "%d 天"
+            },
+            "contextImageLimit": {
+                "title": "上下文保留图片数",
+                "description": "发送给模型时自动仅保留最近 N 张活跃上下文图片，更早的图片仍保留在聊天历史中。",
+                "unlimited": "不限",
+                "count_one": "1 张",
+                "count_other": "{{count}} 张"
             },
             "autoCompact": {
                 "title": "自动压缩",
@@ -3658,6 +3669,9 @@
             "model": "模型",
             "dailyBudget": "每日预算",
             "noLimit": "不限",
+            "contextImageLimit": "上下文保留图片数",
+            "contextImageLimitHint": "该机器人会话默认保留的最近上下文图片数量。",
+            "contextImageLimitDefault": "跟随全局 ({{value}})",
             "enabled": "启用",
             "enabledHint": "禁用后，该机器人不会响应 @ 提及，也不会参与协作房间。",
             "proactive": "主动模式",

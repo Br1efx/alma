@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
     contextImageDelta,
     contextImageExclusions,
+    contextImageInclusions,
     contextImageUsageBaseline,
+    effectiveContextImageExclusions,
     listContextImages,
+    parseContextImageLimit,
+    parseOptionalContextImageLimit,
     REMOVED_IMAGE_NOTE,
     sanitizeExclusions,
     withoutExcludedContextImages,
@@ -90,5 +94,31 @@ describe('contextImages', () => {
         expect(contextImageDelta(msgs, new Set(), new Set([keys[0], keys[1]]))).toBe(-2);
         expect(contextImageDelta(msgs, new Set([keys[0]]), new Set())).toBe(1);
         expect(contextImageDelta(msgs, new Set([keys[0]]), new Set([keys[0]]))).toBe(0);
+    });
+
+    it('parses context image limits and combines automatic limits with manual overrides', () => {
+        expect(parseContextImageLimit(0)).toBe(0);
+        expect(parseContextImageLimit('unlimited')).toBe(0);
+        expect(parseContextImageLimit(3)).toBe(3);
+        expect(parseContextImageLimit('5')).toBe(5);
+        expect(parseContextImageLimit(-1)).toBeNull();
+        expect(parseContextImageLimit(1.5)).toBeNull();
+        expect(parseContextImageLimit('bogus')).toBeNull();
+        expect(parseOptionalContextImageLimit(null)).toEqual({ value: null, ok: true });
+        expect(parseOptionalContextImageLimit('inherit')).toEqual({ value: null, ok: true });
+        expect(parseOptionalContextImageLimit('unlimited')).toEqual({ value: 0, ok: true });
+        expect(parseOptionalContextImageLimit(-1)).toEqual({ value: null, ok: false });
+
+        expect([...contextImageInclusions({ contextImageInclusions: ['k1', '', 42, 'k2'] })]).toEqual(['k1', 'k2']);
+
+        const keys = listContextImages(msgs).map(i => i.key);
+        // Limit 2 over 4 images: oldest 2 auto-excluded; manual include restores keys[0]; manual exclude drops keys[2].
+        const { effective, autoExcluded } = effectiveContextImageExclusions(msgs, 2, new Set([keys[2]]), new Set([keys[0]]));
+        expect([...effective].sort()).toEqual([keys[1], keys[2]].sort());
+        expect([...autoExcluded]).toEqual([keys[1]]);
+        // Unlimited (0): only manual exclusions apply.
+        const unlim = effectiveContextImageExclusions(msgs, 0, new Set([keys[2]]), new Set([keys[0]]));
+        expect([...unlim.effective]).toEqual([keys[2]]);
+        expect(unlim.autoExcluded.size).toBe(0);
     });
 });

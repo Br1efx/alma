@@ -45,6 +45,12 @@ type Image struct {
 
 // Object is the image as JSON, excluded last ({ ...image, excluded }).
 func (i Image) Object(excluded bool) *jsonx.Object {
+	return i.ObjectWithReason(excluded, "")
+}
+
+// ObjectWithReason is Object with an optional excludedBy reason ("limit" or
+// "manual") emitted only when excluded is true and excludedBy is non-empty.
+func (i Image) ObjectWithReason(excluded bool, excludedBy string) *jsonx.Object {
 	o := jsonx.NewObject()
 	o.Set("key", i.Key)
 	if i.MessageID != nil {
@@ -62,6 +68,9 @@ func (i Image) Object(excluded bool) *jsonx.Object {
 		o.Set("mediaType", i.MediaType)
 	}
 	o.Set("excluded", excluded)
+	if excluded && excludedBy != "" {
+		o.Set("excludedBy", excludedBy)
+	}
 	return o
 }
 

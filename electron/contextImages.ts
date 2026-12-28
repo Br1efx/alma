@@ -124,6 +124,81 @@ export function contextImageExclusions(metadata: unknown): Set<string> {
     return new Set(Array.isArray(list) ? list.filter((k): k is string => typeof k === 'string') : []);
 }
 
+/** The thread's manual inclusion set (keys kept in context despite the active limit). */
+export function contextImageInclusions(metadata: unknown): Set<string> {
+    const list = (metadata as { contextImageInclusions?: unknown } | null | undefined)?.contextImageInclusions;
+    return new Set(Array.isArray(list) ? list.filter((k): k is string => typeof k === 'string' && k.length > 0) : []);
+}
+
+export function parseContextImageLimit(raw: unknown): number | null {
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) return null;
+        return raw;
+    }
+    if (typeof raw === 'string') {
+        const s = raw.trim().toLowerCase();
+        if (s === 'unlimited') return 0;
+        if (!/^\d+$/.test(s)) return null;
+        return Number(s);
+    }
+    return null;
+}
+
+export function parseOptionalContextImageLimit(raw: unknown): { value: number | null; ok: boolean } {
+    if (raw === null) return { value: null, ok: true };
+    if (typeof raw === 'string') {
+        const s = raw.trim().toLowerCase();
+        if (s === '' || s === 'inherit' || s === 'default') return { value: null, ok: true };
+    }
+    const n = parseContextImageLimit(raw);
+    return n === null ? { value: null, ok: false } : { value: n, ok: true };
+}
+
+export function threadContextImageLimit(metadata: unknown): number | null {
+    const raw = (metadata as { contextImageLimit?: unknown } | null | undefined)?.contextImageLimit;
+    if (raw === undefined || raw === null) return null;
+    return parseContextImageLimit(raw);
+}
+
+export function latestContextImages(images: ContextImage[]): ContextImage[] {
+    const latest = new Map<string, ContextImage>();
+    for (const image of images) {
+        latest.delete(image.key);
+        latest.set(image.key, image);
+    }
+    return [...latest.values()];
+}
+
+export function contextImageWindowSet(images: ContextImage[], limit: number): Set<string> | null {
+    if (limit <= 0) return null;
+    const latest = latestContextImages(images);
+    if (latest.length <= limit) return null;
+    return new Set(latest.slice(latest.length - limit).map(i => i.key));
+}
+
+export function effectiveContextImageExclusions(
+    messages: UIMessage[] | ContextImage[],
+    limit: number,
+    manualExcluded: Set<string>,
+    manualIncluded: Set<string>
+): { effective: Set<string>; autoExcluded: Set<string> } {
+    const effective = new Set<string>(manualExcluded);
+    const autoExcluded = new Set<string>();
+    if (limit <= 0) return { effective, autoExcluded };
+    const imgs: ContextImage[] =
+        messages.length > 0 && 'key' in (messages[0] as object)
+            ? (messages as ContextImage[])
+            : listContextImages(messages as UIMessage[]);
+    const latest = latestContextImages(imgs);
+    if (latest.length <= limit) return { effective, autoExcluded };
+    for (const img of latest.slice(0, latest.length - limit)) {
+        if (manualExcluded.has(img.key) || manualIncluded.has(img.key)) continue;
+        effective.add(img.key);
+        autoExcluded.add(img.key);
+    }
+    return { effective, autoExcluded };
+}
+
 export interface ContextImageUsageBaseline {
     messageId: string;
     excluded: string[];

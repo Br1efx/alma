@@ -65,6 +65,12 @@ type Request struct {
 	// the history Go converts sends those images as a note
 	// (withoutExcludedContextImages, convertTurnHistory's first step).
 	ImageExclusions map[string]bool
+	// ImageInclusions is metadata.contextImageInclusions: keys explicitly
+	// pinned back into context despite ImageLimit.
+	ImageInclusions map[string]bool
+	// ImageLimit is the resolved effective active context image cap for the
+	// thread (0 = unlimited, >0 = keep newest N active images).
+	ImageLimit int
 	// Tail, or TailWhy.
 	Tail    *nodebridge.TurnSystemTail
 	TailWhy string

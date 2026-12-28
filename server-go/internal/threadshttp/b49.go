@@ -981,7 +981,9 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	if err != nil {
 		return err
 	}
-	excluded := contextimages.Exclusions(t.Val("metadata"))
+	ciMsgs := effAsContextImageMsgs(rawEffective)
+	imgLim := contextimages.ResolveForThread(r.Context(), db, id, t.Val("metadata"))
+	excluded := contextimages.EffectiveExclusionsFromMessages(ciMsgs, imgLim.Effective, contextimages.Exclusions(t.Val("metadata")), contextimages.Inclusions(t.Val("metadata")))
 	effective := withoutExcludedEff(rawEffective, excluded)
 	total, usageMsgID, found, err := storedUsage(rows, msgs)
 	if err != nil {
@@ -1004,7 +1006,7 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	}
 	if found && usageMsgID != "" {
 		if baseID, baseEx, ok := contextimages.UsageBaseline(t.Val("metadata")); ok && baseID == usageMsgID {
-			if delta := contextimages.Delta(effAsContextImageMsgs(rawEffective), baseEx, excluded); delta != 0 {
+			if delta := contextimages.Delta(ciMsgs, baseEx, excluded); delta != 0 {
 				total = math.Max(0, total+float64(delta*compaction.NativeImageTokenEstimate))
 			}
 		}

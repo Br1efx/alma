@@ -468,17 +468,32 @@ func (c *Client) ContextUsage(ctx context.Context, threadID, model string) (*Con
 // attachment or a tool's picture, and whether the user took it out of the
 // context (GET/PUT /api/threads/:id/context-images).
 type ContextImage struct {
-	Key       string `json:"key"`
-	MessageID string `json:"messageId"`
-	Source    string `json:"source"` // "attachment" or "tool"
-	ToolName  string `json:"toolName"`
-	URL       string `json:"url"` // a /api/gallery/cache/ path or an http(s) URL; "" when inline
-	Excluded  bool   `json:"excluded"`
+	Key        string `json:"key"`
+	MessageID  string `json:"messageId"`
+	Source     string `json:"source"` // "attachment" or "tool"
+	ToolName   string `json:"toolName"`
+	URL        string `json:"url"` // a /api/gallery/cache/ path or an http(s) URL; "" when inline
+	Excluded   bool   `json:"excluded"`
+	ExcludedBy string `json:"excludedBy,omitempty"` // "limit" or "manual"
+}
+
+// ContextImageLimit describes the effective image retention limit for a thread
+// and which configuration tier provided it ("thread", "bot", or "global").
+type ContextImageLimit struct {
+	Effective int    `json:"effective"` // 0 = unlimited, >0 = keep recent N
+	Source    string `json:"source"`    // "thread" | "bot" | "global"
+	Thread    *int   `json:"thread"`
+	Bot       *int   `json:"bot"`
+	BotID     string `json:"botId,omitempty"`
+	BotName   string `json:"botName,omitempty"`
+	Global    int    `json:"global"`
 }
 
 // ContextImages is a thread's images, oldest first.
 type ContextImages struct {
-	Images []ContextImage `json:"images"`
+	Images        []ContextImage     `json:"images"`
+	ExcludedCount int                `json:"excludedCount,omitempty"`
+	Limit         *ContextImageLimit `json:"limit,omitempty"`
 }
 
 // ContextImages lists the images in a thread's context.
@@ -500,6 +515,43 @@ func (c *Client) SetContextImages(ctx context.Context, threadID string, excluded
 	} else if excluded == nil {
 		body["excluded"] = []string{}
 	}
+	var out ContextImages
+	if err := c.do(ctx, http.MethodPut, "/api/threads/"+url.PathEscape(threadID)+"/context-images", body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ToggleContextImage manually excludes or includes a single image key without
+// disturbing auto-excluded images from the active retention limit.
+func (c *Client) ToggleContextImage(ctx context.Context, threadID, key string, excluded bool) (*ContextImages, error) {
+	body := map[string]any{"toggleKey": key, "excluded": excluded}
+	var out ContextImages
+	if err := c.do(ctx, http.MethodPut, "/api/threads/"+url.PathEscape(threadID)+"/context-images", body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SetContextImageLimit sets a per-thread image retention override (nil =
+// inherit Bot/Global default, 0 = unlimited, >0 = keep recent N).
+func (c *Client) SetContextImageLimit(ctx context.Context, threadID string, limit *int) (*ContextImages, error) {
+	var limVal any
+	if limit != nil {
+		limVal = *limit
+	}
+	body := map[string]any{"limit": limVal}
+	var out ContextImages
+	if err := c.do(ctx, http.MethodPut, "/api/threads/"+url.PathEscape(threadID)+"/context-images", body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RestoreAllContextImages clears manual exclusions and includes all current
+// images in the thread's context.
+func (c *Client) RestoreAllContextImages(ctx context.Context, threadID string) (*ContextImages, error) {
+	body := map[string]any{"restoreAll": true}
 	var out ContextImages
 	if err := c.do(ctx, http.MethodPut, "/api/threads/"+url.PathEscape(threadID)+"/context-images", body, &out); err != nil {
 		return nil, err

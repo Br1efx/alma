@@ -131,8 +131,14 @@ func EstimateTurnContextTokens(ctx context.Context, db *sql.DB, threadID, hostZo
 		return 0, err
 	}
 	var metaRaw sql.NullString
+	var meta any
 	if err := db.QueryRowContext(ctx, `SELECT metadata FROM chat_threads WHERE id = ?`, threadID).Scan(&metaRaw); err == nil && metaRaw.Valid && metaRaw.String != "" {
-		built = withoutExcludedEff(built, contextimages.Exclusions(jsonx.Raw(metaRaw.String)))
+		meta = jsonx.Raw(metaRaw.String)
+	}
+	imgLim := contextimages.ResolveForThread(ctx, db, threadID, meta)
+	effEx := contextimages.EffectiveExclusionsFromMessages(effAsContextImageMsgs(built), imgLim.Effective, contextimages.Exclusions(meta), contextimages.Inclusions(meta))
+	if len(effEx) > 0 {
+		built = withoutExcludedEff(built, effEx)
 	}
 	n, err := estimate(built)
 	if err != nil {
