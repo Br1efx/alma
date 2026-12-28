@@ -149,7 +149,7 @@ func (t *Transcript) parseCodex(src *span, tools map[string]*Item) []*Item {
 					p.push(item)
 				}
 			case "assistant":
-				cleaned := trim(stripCodexCitations(text))
+				cleaned := trim(replaceCodexVisualize(stripCodexCitations(text)))
 				if cleaned != "" && !isGuardianAssessment(cleaned) {
 					item := &Item{ID: id(), Kind: "assistant", Time: time(), Text: cleaned}
 					p.local[codexSaid] = item
@@ -643,7 +643,7 @@ func (t *Transcript) KeepSaid(tools map[string]*Item, items []*Item) {
 // pages of notes to itself aren't read as an answer (X: elespitter).
 func (p *parser) codexCompacted(id, time, message string) {
 	const marker = "Context compacted"
-	summary := trim(stripCodexCitations(message))
+	summary := trim(replaceCodexVisualize(stripCodexCitations(message)))
 	if summary == "" { // done by OpenAI's servers, which hand back no text
 		p.push(&Item{ID: id, Kind: "notice", Time: time, Text: marker})
 		return

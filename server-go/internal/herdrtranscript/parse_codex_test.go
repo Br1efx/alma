@@ -253,3 +253,83 @@ func TestCodexCompactedAcrossPages(t *testing.T) {
 		t.Errorf("items %q, want %q", got, want)
 	}
 }
+
+func TestParseCodexVisualizeMarkers(t *testing.T) {
+	type line struct {
+		Timestamp string `json:"timestamp"`
+		Type      string `json:"type"`
+		Payload   any    `json:"payload"`
+	}
+	msg := func(id, text string) line {
+		return line{
+			Timestamp: "2026-12-28T10:00:00Z",
+			Type:      "response_item",
+			Payload: map[string]any{
+				"type":    "message",
+				"id":      id,
+				"role":    "assistant",
+				"content": []map[string]any{{"type": "output_text", "text": text}},
+			},
+		}
+	}
+
+	issueSample := "\ue200visualize\ue202{\"path\":\"/tmp/alma-demo/demo.html\",\"mode\":\"wide\"}\ue201"
+	multi := "预览 1：\n" +
+		"\ue200visualize\ue202{\"path\":\"/tmp/alma-demo/first.html\",\"mode\":\"wide\"}\ue201\n" +
+		"预览 2：\n" +
+		"\ue200visualize\ue202{\"path\":\"/tmp/my demo/报告 [v1] (draft).html\",\"mode\":\"inline\"}\ue201\n" +
+		"其余说明保持不变。"
+	specialPaths := "\ue200visualize\ue202{\"path\":\"C:\\\\Users\\\\me\\\\alma-demo\\\\win.html\"}\ue201\n" +
+		"\ue200visualize\ue202{\"path\":\"file:///tmp/alma-demo/url%20file.html\"}\ue201\n" +
+		"\ue200visualize\ue202{\"path\":\"out/rel.html\"}\ue201"
+	withCitation := issueSample + "\n<oai-mem-citation>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>"
+	malformed := "Bad: \ue200visualize\ue202not-json\ue201 / \ue200visualize\ue202{\"mode\":\"wide\"}\ue201 / \ue200visualize\ue202{\"path\":\"  \"}\ue201"
+	plain := "Plain reply mentioning visualize and {\"path\":\"/tmp/alma-demo/demo.html\"} stays untouched."
+
+	records := []line{
+		{Timestamp: "2026-12-28T09:59:00Z", Type: "session_meta", Payload: map[string]any{"id": "abc"}},
+		msg("v1", issueSample),
+		msg("v2", multi),
+		msg("v3", specialPaths),
+		msg("v4", withCitation),
+		msg("v5", malformed),
+		msg("v6", plain),
+	}
+
+	file := filepath.Join(t.TempDir(), "rollout.jsonl")
+	var buf []byte
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf = append(append(buf, b...), '\n')
+	}
+	if err := os.WriteFile(file, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := &Transcript{Path: file, Format: Codex}
+	page, err := tr.ReadBefore(-1, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := [][2]string{
+		{"v1", "[Open demo.html](file:///tmp/alma-demo/demo.html)"},
+		{"v2", "预览 1：\n[Open first.html](file:///tmp/alma-demo/first.html)\n预览 2：\n[Open 报告 \\[v1\\] (draft).html](file:///tmp/my%20demo/%E6%8A%A5%E5%91%8A%20%5Bv1%5D%20%28draft%29.html)\n其余说明保持不变。"},
+		{"v3", "[Open win.html](file:///C:/Users/me/alma-demo/win.html)\n[Open url file.html](file:///tmp/alma-demo/url%20file.html)\n[Open rel.html](out/rel.html)"},
+		{"v4", "[Open demo.html](file:///tmp/alma-demo/demo.html)"},
+		{"v5", malformed},
+		{"v6", plain},
+	}
+	if len(page.Items) != len(want) {
+		t.Fatalf("got %d items (%+v), want %d", len(page.Items), page.Items, len(want))
+	}
+	for i, w := range want {
+		got := page.Items[i]
+		if got.Kind != "assistant" || got.ID != w[0] || got.Text != w[1] {
+			t.Errorf("item[%d] = (%s, %s, %q), want (assistant, %s, %q)", i, got.Kind, got.ID, got.Text, w[0], w[1])
+		}
+	}
+}

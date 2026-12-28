@@ -76,7 +76,7 @@ func (a *App) hdcFileLinkTarget(dest string, l ui.Element) {
 // chat, false for any other link.
 func (a *App) hdcFileLinkMenu(link string) ([]ui.LinkMenuItem, bool) {
 	defer pathsPatient()() // slow_paths.go
-	if raw, ok := strings.CutPrefix(link, hdcFileScheme); ok {
+	if raw, ok := strings.CutPrefix(link, hdcFileScheme); ok || strings.HasPrefix(link, "file://") {
 		if sel := a.hdcFileSelection(); sel != nil && !sel.Remote && sel.Machine == "" {
 			if d := hdcFolderLinkPath(link, hdcHome()); d != "" {
 				return mxDirLinkMenu(d), true
@@ -84,8 +84,14 @@ func (a *App) hdcFileLinkMenu(link string) ([]ui.LinkMenuItem, bool) {
 		}
 		// Its file is gone since: its full path still copies, the one
 		// in the chat's own folder.
-		if p, err := url.PathUnescape(raw); err == nil {
+		if ok {
+			if p, err := url.PathUnescape(raw); err == nil {
+				raw = p
+			}
+		} else if p, _, _, lok := hdcLinkLoc(link); lok {
 			raw = p
+		} else {
+			raw = link
 		}
 		if _, _, _, tried := hdcFileLinkPathIn(link, a.hdcLinkDirs(a.hdcFileSelection()), hdcHome()); len(tried) > 0 {
 			raw = tried[0]

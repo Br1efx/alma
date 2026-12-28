@@ -26,6 +26,7 @@ var (
 	reANSI             = lazyre.New(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]`)
 	reSystemReminder   = lazyre.New(`(?s)<system-reminder>.*?</system-reminder>`)
 	reCodexMemCitation = lazyre.New(`(?s)<oai-mem-citation>.*?</oai-mem-citation>`)
+	reCodexVisualize   = lazyre.New("\ue200visualize\ue202([^\ue200\ue201]+)\ue201")
 	reCommandName      = lazyre.New(`(?s)<command-name>(.*?)</command-name>`)
 	reCommandArgs      = lazyre.New(`(?s)<command-args>(.*?)</command-args>`)
 	reCommandOut       = lazyre.New(`(?s)<local-command-(?:stdout|stderr)>(.*?)</local-command-(?:stdout|stderr)>`)
@@ -54,6 +55,132 @@ func stripANSI(s string) string { return reANSI.ReplaceAllString(s, "") }
 func stripReminders(s string) string { return reSystemReminder.ReplaceAllString(s, "") }
 
 func stripCodexCitations(s string) string { return reCodexMemCitation.ReplaceAllString(s, "") }
+
+const codexVisualizePrefix = "\ue200visualize\ue202"
+
+// replaceCodexVisualize turns Codex's inline visualize markers
+// (\uE200visualize\uE202{"path":"...","mode":"..."}\uE201) into clickable
+// Markdown links pointing at the local file so Herdr clients open them via
+// their existing file-link flow instead of showing raw marker JSON.
+func replaceCodexVisualize(s string) string {
+	if !strings.Contains(s, codexVisualizePrefix) {
+		return s
+	}
+	return reCodexVisualize.ReplaceAllStringFunc(s, func(match string) string {
+		m := reCodexVisualize.FindStringSubmatch(match)
+		if m == nil {
+			return match
+		}
+		if link := formatCodexVisualizeLink(m[1]); link != "" {
+			return link
+		}
+		return match
+	})
+}
+
+func formatCodexVisualizeLink(rawJSON string) string {
+	v, ok := parseJSONString(rawJSON)
+	if !ok {
+		return ""
+	}
+	o, isO := jsonx.AsObject(v)
+	if !isO {
+		return ""
+	}
+	rawPath, ok := o.Val("path").(string)
+	if !ok {
+		return ""
+	}
+	p := normalizeCodexVisualizePath(trim(rawPath))
+	if p == "" {
+		return ""
+	}
+	name := codexVisualizeBaseName(p)
+	if name == "" {
+		name = p
+	}
+	return "[Open " + escapeMarkdownLinkText(name) + "](" + codexVisualizeLinkDest(p) + ")"
+}
+
+func normalizeCodexVisualizePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "file://") {
+		p = codexFileURLPath(p)
+		if p == "" {
+			return ""
+		}
+		if len(p) >= 4 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
+			p = p[1:]
+		}
+	}
+	return p
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isWindowsDrivePath(p string) bool {
+	return len(p) >= 3 && isASCIILetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func codexVisualizeBaseName(p string) string {
+	s := strings.TrimRight(p, `/\`)
+	if s == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+func escapeMarkdownLinkText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\r', '\n':
+			b.WriteByte(' ')
+		case '\\', '[', ']':
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func encodeFileLinkPath(p string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
+func codexVisualizeLinkDest(p string) string {
+	if isWindowsDrivePath(p) {
+		return "file:///" + encodeFileLinkPath(strings.ReplaceAll(p, `\`, "/"))
+	}
+	if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+		return "file://" + encodeFileLinkPath(p)
+	}
+	return encodeFileLinkPath(p)
+}
 
 // PlainMark is the invisible character herdr.PlainPrompt puts before a message
 // that an agent would run as a shell command.

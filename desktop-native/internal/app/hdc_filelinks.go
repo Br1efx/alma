@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"net/url"
 	"os"
 	pathpkg "path"
@@ -26,6 +27,101 @@ import (
 
 // hdcFileScheme marks a link made from a path in code.
 const hdcFileScheme = "alma-file:"
+
+const hdcCodexVisualizePrefix = "\ue200visualize\ue202"
+
+var hdcCodexVisualizeRe = lazyre.New("\ue200visualize\ue202([^\ue200\ue201]+)\ue201")
+
+// hdcFormatCodexVisualize rewrites raw Codex inline visualize markers
+// (\uE200visualize\uE202{"path":"...","mode":"..."}\uE201) into clickable
+// local-file Markdown links when they reach the chat renderer directly
+// (e.g. from an older remote server).
+func hdcFormatCodexVisualize(text string) string {
+	if !strings.Contains(text, hdcCodexVisualizePrefix) {
+		return text
+	}
+	return hdcCodexVisualizeRe.ReplaceAllStringFunc(text, func(match string) string {
+		m := hdcCodexVisualizeRe.FindStringSubmatch(match)
+		if m == nil {
+			return match
+		}
+		var payload struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(m[1]), &payload); err != nil {
+			return match
+		}
+		p := strings.TrimSpace(payload.Path)
+		if p == "" {
+			return match
+		}
+		if strings.HasPrefix(p, "file://") {
+			u, err := url.Parse(p)
+			if err != nil || u.Path == "" {
+				return match
+			}
+			p = fileLinkClean(u.Path)
+		}
+		if p == "" {
+			return match
+		}
+		s := strings.TrimRight(p, `/\`)
+		name := s
+		if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+			name = s[i+1:]
+		}
+		if name == "" {
+			name = p
+		}
+		label := i18n.T("chat.endResource.openResource", "Open {{filename}}", "filename", name)
+		return "[" + hdcEscapeLinkText(label) + "](" + hdcVisualizeLinkDest(p) + ")"
+	})
+}
+
+func hdcEscapeLinkText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\r', '\n':
+			b.WriteByte(' ')
+		case '\\', '[', ']':
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func hdcEncodeFileLinkPath(p string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
+func hdcVisualizeLinkDest(p string) string {
+	if fileLinkDrive(p) {
+		return "file:///" + hdcEncodeFileLinkPath(strings.ReplaceAll(p, `\`, "/"))
+	}
+	if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+		return "file://" + hdcEncodeFileLinkPath(p)
+	}
+	return hdcEncodeFileLinkPath(p)
+}
 
 // hdcCodePathRe is code that reads as a path: a folder or a name with an
 // extension, then perhaps :line and :column.
@@ -754,8 +850,15 @@ func (a *App) hdcOpenFileLink(link string, mods ui.Modifiers) bool {
 			mxOpenDirOrReveal(d)
 			return true
 		}
-		if strings.HasPrefix(link, hdcFileScheme) || len(tried) > 0 && len(dirs) > 1 {
-			name, _ := url.PathUnescape(strings.TrimPrefix(link, hdcFileScheme))
+		if strings.HasPrefix(link, hdcFileScheme) || strings.HasPrefix(link, "file://") || len(tried) > 0 && len(dirs) > 1 {
+			name := ""
+			if strings.HasPrefix(link, hdcFileScheme) {
+				name, _ = url.PathUnescape(strings.TrimPrefix(link, hdcFileScheme))
+			} else if p, _, _, ok := hdcLinkLoc(link); ok {
+				name = p
+			} else {
+				name = link
+			}
 			a.showToast(fileLinkNotFound(name, hdcFileLinkLooked(tried, dirs), func() string {
 				return i18n.T("herdr.chat.fileGone", "That file isn't there anymore")
 			}))

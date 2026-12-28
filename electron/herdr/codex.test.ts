@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HERDR_IMAGE_PREFIX, HerdrImageStore, HerdrTranscript, codexTool, findCodexTranscript, type HerdrChatItem } from './transcript';
+import { HERDR_IMAGE_PREFIX, HerdrImageStore, HerdrTranscript, codexTool, findCodexTranscript, replaceCodexVisualize, type HerdrChatItem } from './transcript';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const dirs: string[] = [];
@@ -227,6 +227,51 @@ describe('Codex rollouts', () => {
             ['a3', 'First part.\n\nSecond part.'],
             ['a4', 'Codex uses `<oai-mem-citation>` for memory.'],
         ]);
+    });
+
+    it('rewrites Codex visualize markers into clickable local file links while preserving surrounding text', () => {
+        const issueSample = '\uE200visualize\uE202{"path":"/tmp/alma-demo/demo.html","mode":"wide"}\uE201';
+        const multi = [
+            '预览 1：',
+            '\uE200visualize\uE202{"path":"/tmp/alma-demo/first.html","mode":"wide"}\uE201',
+            '预览 2：',
+            '\uE200visualize\uE202{"path":"/tmp/my demo/报告 [v1] (draft).html","mode":"inline"}\uE201',
+            '其余说明保持不变。',
+        ].join('\n');
+        const specialPaths = [
+            '\uE200visualize\uE202{"path":"C:\\\\Users\\\\me\\\\alma-demo\\\\win.html"}\uE201',
+            '\uE200visualize\uE202{"path":"file:///tmp/alma-demo/url%20file.html"}\uE201',
+            '\uE200visualize\uE202{"path":"out/rel.html"}\uE201',
+        ].join('\n');
+        const withCitation = `${issueSample}\n<oai-mem-citation>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>`;
+        const malformed = 'Bad: \uE200visualize\uE202not-json\uE201 / \uE200visualize\uE202{"mode":"wide"}\uE201 / \uE200visualize\uE202{"path":"  "}\uE201';
+        const plain = 'Plain reply mentioning visualize and {"path":"/tmp/alma-demo/demo.html"} stays untouched.';
+
+        const t = rollout(
+            ['session_meta', { id: 'abc' }],
+            item({ type: 'message', id: 'v1', role: 'assistant', content: [{ type: 'output_text', text: issueSample }] }),
+            item({ type: 'message', id: 'v2', role: 'assistant', content: [{ type: 'output_text', text: multi }] }),
+            item({ type: 'message', id: 'v3', role: 'assistant', content: [{ type: 'output_text', text: specialPaths }] }),
+            item({ type: 'message', id: 'v4', role: 'assistant', content: [{ type: 'output_text', text: withCitation }] }),
+            item({ type: 'message', id: 'v5', role: 'assistant', content: [{ type: 'output_text', text: malformed }] }),
+            item({ type: 'message', id: 'v6', role: 'assistant', content: [{ type: 'output_text', text: plain }] })
+        );
+        const items = t.readBefore(-1, 50).items;
+        expect(items.map(i => [i.id, i.text])).toEqual([
+            ['v1', '[Open demo.html](file:///tmp/alma-demo/demo.html)'],
+            [
+                'v2',
+                '预览 1：\n[Open first.html](file:///tmp/alma-demo/first.html)\n预览 2：\n[Open 报告 \\[v1\\] (draft).html](file:///tmp/my%20demo/%E6%8A%A5%E5%91%8A%20%5Bv1%5D%20%28draft%29.html)\n其余说明保持不变。',
+            ],
+            [
+                'v3',
+                '[Open win.html](file:///C:/Users/me/alma-demo/win.html)\n[Open url file.html](file:///tmp/alma-demo/url%20file.html)\n[Open rel.html](out/rel.html)',
+            ],
+            ['v4', '[Open demo.html](file:///tmp/alma-demo/demo.html)'],
+            ['v5', malformed],
+            ['v6', plain],
+        ]);
+        expect(replaceCodexVisualize(plain)).toBe(plain);
     });
 
     it('attaches an output that arrives in a later read', () => {

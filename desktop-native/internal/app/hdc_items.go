@@ -814,6 +814,7 @@ func hdcStreaming(ps *hdcPaneSt, it *herdr.ChatItem) bool {
 }
 
 func (a *App) hdcAssistant(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id, text string, live bool) {
+	text = hdcFormatCodexVisualize(text)
 	md := a.hdcMarkdown(p)
 	col := ui.Column(c.Key("reply")).FillWidth().MinWidth(0).Gap(6.5)
 	if id != "" { // hdc_cite.go: a selection's reply is the one under it

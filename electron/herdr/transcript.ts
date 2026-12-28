@@ -1180,8 +1180,9 @@ export class HerdrTranscript {
                         if (item) out.push(item);
                     } else if (p.role === 'assistant') {
                         // Codex hides `<oai-mem-citation>…</oai-mem-citation>` in its TUI/event
-                        // stream, but writes the raw markup into rollout `response_item` text.
-                        const cleaned = stripCodexCitations(text).trim();
+                        // stream, but writes the raw markup into rollout `response_item` text,
+                        // and wraps HTML preview directives in `\uE200visualize\uE202...\uE201`.
+                        const cleaned = replaceCodexVisualize(stripCodexCitations(text)).trim();
                         // The approval reviewer's verdict, wherever Codex wrote it.
                         if (cleaned && !isGuardianAssessment(cleaned)) {
                             const item: HerdrChatItem = { id, kind: 'assistant', time, text: cleaned };
@@ -2084,6 +2085,8 @@ function isMachineMessage(text: string): boolean {
 
 const RE_SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 const RE_CODEX_MEM_CITATION = /<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/g;
+const RE_CODEX_VISUALIZE = /\uE200visualize\uE202([^\uE200\uE201]+)\uE201/g;
+const CODEX_VISUALIZE_PREFIX = '\uE200visualize\uE202';
 
 /** Marks the last thing Codex said, by the key it has in the map of calls. */
 const CODEX_SAID = 'codex:said';
@@ -2104,7 +2107,7 @@ function codexCompacted(
     tools: Map<string, HerdrChatItem> | null
 ): void {
     const text = 'Context compacted';
-    let summary = stripCodexCitations(message).trim();
+    let summary = replaceCodexVisualize(stripCodexCitations(message)).trim();
     if (!summary) {
         // Done by OpenAI's servers, which hand back no text.
         out.push({ id, kind: 'notice', time, text });
@@ -2128,6 +2131,106 @@ function codexCompacted(
 /** Strip Codex's hidden memory-citation XML blocks from assistant rollout text. */
 export function stripCodexCitations(text: string): string {
     return text.replace(RE_CODEX_MEM_CITATION, '');
+}
+
+function isAsciiLetter(code: number): boolean {
+    return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
+}
+
+function isWindowsDrivePath(p: string): boolean {
+    return p.length >= 3 && isAsciiLetter(p.charCodeAt(0)) && p.charCodeAt(1) === 0x3a && (p.charCodeAt(2) === 0x5c || p.charCodeAt(2) === 0x2f);
+}
+
+function normalizeCodexVisualizePath(p: string): string {
+    if (!p) return '';
+    if (p.startsWith('file://')) {
+        const decoded = codexFileUrlPath(p);
+        if (!decoded) return '';
+        p = decoded;
+        if (p.length >= 4 && p.charCodeAt(0) === 0x2f && isWindowsDrivePath(p.slice(1))) {
+            p = p.slice(1);
+        }
+    }
+    return p;
+}
+
+function codexVisualizeBaseName(p: string): string {
+    const s = p.replace(/[/\\]+$/, '');
+    if (!s) return '';
+    const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i >= 0 ? s.slice(i + 1) : s;
+}
+
+function escapeMarkdownLinkText(s: string): string {
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '\r' || ch === '\n') out += ' ';
+        else if (ch === '\\' || ch === '[' || ch === ']') out += '\\' + ch;
+        else out += ch;
+    }
+    return out;
+}
+
+function encodeFileLinkPath(p: string): string {
+    const buf = Buffer.from(p, 'utf8');
+    let out = '';
+    for (let i = 0; i < buf.length; i++) {
+        const c = buf[i];
+        if (
+            (c >= 0x41 && c <= 0x5a) ||
+            (c >= 0x61 && c <= 0x7a) ||
+            (c >= 0x30 && c <= 0x39) ||
+            c === 0x2d ||
+            c === 0x5f ||
+            c === 0x2e ||
+            c === 0x7e ||
+            c === 0x2f ||
+            c === 0x3a
+        ) {
+            out += String.fromCharCode(c);
+        } else {
+            out += '%' + c.toString(16).toUpperCase().padStart(2, '0');
+        }
+    }
+    return out;
+}
+
+function codexVisualizeLinkDest(p: string): string {
+    if (isWindowsDrivePath(p)) {
+        return 'file:///' + encodeFileLinkPath(p.replace(/\\/g, '/'));
+    }
+    if (p.startsWith('/') && !p.startsWith('//')) {
+        return 'file://' + encodeFileLinkPath(p);
+    }
+    return encodeFileLinkPath(p);
+}
+
+function formatCodexVisualizeLink(rawJson: string): string {
+    let v: unknown;
+    try {
+        v = JSON.parse(rawJson);
+    } catch {
+        return '';
+    }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return '';
+    const rawPath = (v as { path?: unknown }).path;
+    if (typeof rawPath !== 'string') return '';
+    const p = normalizeCodexVisualizePath(rawPath.trim());
+    if (!p) return '';
+    const name = codexVisualizeBaseName(p) || p;
+    return `[Open ${escapeMarkdownLinkText(name)}](${codexVisualizeLinkDest(p)})`;
+}
+
+/**
+ * Rewrite Codex's inline visualize markers
+ * (`\uE200visualize\uE202{"path":"...","mode":"..."}\uE201`) into clickable
+ * local-file Markdown links so Herdr chat views open them via their existing
+ * file-link flow instead of showing raw marker JSON.
+ */
+export function replaceCodexVisualize(text: string): string {
+    if (!text.includes(CODEX_VISUALIZE_PREFIX)) return text;
+    return text.replace(RE_CODEX_VISUALIZE, (match, payload: string) => formatCodexVisualizeLink(payload) || match);
 }
 const RE_COMMAND_NAME = /<command-name>([\s\S]*?)<\/command-name>/;
 const RE_COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
