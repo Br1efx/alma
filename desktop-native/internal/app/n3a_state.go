@@ -101,7 +101,9 @@ func (a *App) n3aAddCite(threadID string, rt *n3aReplyTo) {
 }
 
 // n3aDropCite removes the cite at idx from threadID's pending quotes, or
-// clears the pending reply when no cites remain.
+// clears the pending reply when no cites remain. When only one quote
+// remains, its per-quote note is no longer shown in its own box, so any
+// non-empty note moves back into the composer draft.
 func (a *App) n3aDropCite(threadID string, idx int) {
 	s := a.n3aS()
 	cur := s.pending[threadID]
@@ -119,6 +121,20 @@ func (a *App) n3aDropCite(threadID string, idx int) {
 	if len(next) == 0 {
 		delete(s.pending, threadID)
 		return
+	}
+	if len(next) == 1 && next[0] != nil {
+		if note := strings.TrimSpace(next[0].Note); note != "" {
+			if a.draft == nil {
+				a.draft = map[string]string{}
+			}
+			if curDraft := a.draft[threadID]; strings.TrimSpace(curDraft) == "" {
+				a.draft[threadID] = note
+			} else {
+				a.draft[threadID] = note + "\n\n" + strings.TrimLeft(curDraft, "\r\n")
+			}
+			a.n1NewChatDraftSave(threadID, a.draft[threadID])
+		}
+		next[0].Note = ""
 	}
 	cur.cites = next
 	cur.syncPrimaryCite()

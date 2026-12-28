@@ -178,7 +178,11 @@ func (a *App) composer(c *ui.Context, p *theme.Palette, home bool) {
 			})
 		}
 		if !home {
+			prevDraft := a.draft[key]
 			a.n3aReplyBar(c, p, key) // n3a_reply.go: ComposerReplyBar
+			if a.draft[key] != prevDraft {
+				text = a.draft[key]
+			}
 		}
 		a.cmpAttachments(c, p, key)
 		// pk_stage.go: staged element picks

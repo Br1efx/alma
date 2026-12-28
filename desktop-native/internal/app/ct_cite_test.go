@@ -463,3 +463,104 @@ func TestCtSecondQuoteTakesTheDraft(t *testing.T) {
 		t.Fatalf("a third quote moved the overall comment: %+v, draft %q", cites[1], a.draft["t1"])
 	}
 }
+
+// TestCtDropToSingleQuoteRestoresNoteToDraft: dropping extra quotes down to
+// one merges the remaining quote's per-quote note back into the main composer
+// draft and clears Note, so the typed reply never vanishes behind the hidden
+// note box.
+func TestCtDropToSingleQuoteRestoresNoteToDraft(t *testing.T) {
+	full := "First assistant point. Second assistant point. Third one."
+	makeApp := func() (*App, *threadState, func(string)) {
+		a, ts := liveApp()
+		ts.data.Messages = []api.Message{mustMsg("a0", "assistant", full, 1)}
+		quote := func(s string) {
+			i := strings.Index(full, s)
+			a.msgSelQuote(ts, "t1", "a0", s, []ui.SelectedText{{Text: full, Start: len([]rune(full[:i])), End: len([]rune(full[:i])) + len([]rune(s))}})
+		}
+		return a, ts, quote
+	}
+
+	// Empty main draft: dropping the 2nd quote restores the 1st quote's note.
+	a, _, quote := makeApp()
+	quote("First assistant point.")
+	a.draft["t1"] = "  Why this one?\n"
+	quote("Second assistant point.")
+	a.n3aDropCite("t1", 1)
+	cites := a.n3aS().pending["t1"].allCites()
+	if len(cites) != 1 || cites[0].Note != "" || a.draft["t1"] != "Why this one?" {
+		t.Fatalf("empty draft drop: len=%d note=%q draft=%q", len(cites), cites[0].Note, a.draft["t1"])
+	}
+	if ctHasNotes(cites) || ctSendCites(cites) {
+		t.Fatalf("single quote after drop should not carry hidden note: %+v", cites[0])
+	}
+	// Adding a 2nd quote again moves the restored draft back into cites[0].Note.
+	quote("Second assistant point.")
+	cites = a.n3aS().pending["t1"].allCites()
+	if len(cites) != 2 || cites[0].Note != "Why this one?" || a.draft["t1"] != "" {
+		t.Fatalf("re-adding 2nd quote after restore: notes=%q/%q draft=%q", cites[0].Note, cites[1].Note, a.draft["t1"])
+	}
+
+	// Non-empty main draft: note is prepended with a blank line separator.
+	a, _, quote = makeApp()
+	quote("First assistant point.")
+	quote("Second assistant point.")
+	a.n3aS().pending["t1"].allCites()[0].Note = "  Why this one?  "
+	a.draft["t1"] = "Overall: fine."
+	a.n3aDropCite("t1", 1)
+	cites = a.n3aS().pending["t1"].allCites()
+	if len(cites) != 1 || cites[0].Note != "" || a.draft["t1"] != "Why this one?\n\nOverall: fine." {
+		t.Fatalf("non-empty draft drop: len=%d note=%q draft=%q", len(cites), cites[0].Note, a.draft["t1"])
+	}
+
+	// 3 quotes -> drop 1 leaves 2 quotes (notes stay in place) -> drop another restores remaining note.
+	a, _, quote = makeApp()
+	quote("First assistant point.")
+	quote("Second assistant point.")
+	quote("Third one.")
+	cites = a.n3aS().pending["t1"].allCites()
+	cites[0].Note = "Note 1"
+	cites[1].Note = "Note 2"
+	a.n3aDropCite("t1", 2)
+	cites = a.n3aS().pending["t1"].allCites()
+	if len(cites) != 2 || cites[0].Note != "Note 1" || cites[1].Note != "Note 2" || a.draft["t1"] != "" {
+		t.Fatalf("dropping 3->2 should keep notes in boxes: %+v draft=%q", cites, a.draft["t1"])
+	}
+	a.n3aDropCite("t1", 0)
+	cites = a.n3aS().pending["t1"].allCites()
+	if len(cites) != 1 || cites[0].Text != "Second assistant point." || cites[0].Note != "" || a.draft["t1"] != "Note 2" {
+		t.Fatalf("dropping 2->1 (idx 0): cites=%+v draft=%q", cites, a.draft["t1"])
+	}
+
+	// Live composer frame: clicking Remove quote on the 2nd quote restores the
+	// 1st quote's note into the textarea and draft store rather than letting the
+	// frame tail overwrite it.
+	prev := i18n.Language()
+	i18n.SetLanguage("en")
+	defer i18n.SetLanguage(prev)
+
+	a, _, quote = makeApp()
+	quote("First assistant point.")
+	quote("Second assistant point.")
+	a.n3aS().pending["t1"].allCites()[0].Note = "Keep this reply"
+	tt := ui.NewTester(a.View, 1200, 800)
+	ctFrames(tt, 6)
+	btns := tt.FindAll("Remove quote")
+	if len(btns) != 2 {
+		t.Fatalf("expected 2 Remove quote buttons, got %d", len(btns))
+	}
+	tt.ClickAt(btns[1].X+btns[1].W/2, btns[1].Y+btns[1].H/2)
+	ctFrames(tt, 4)
+	cites = a.n3aS().pending["t1"].allCites()
+	if len(cites) != 1 || cites[0].Text != "First assistant point." || cites[0].Note != "" {
+		t.Fatalf("after UI remove: cites=%+v", cites)
+	}
+	if tt.HasText("Reply to this passage…") {
+		t.Fatalf("per-quote note input should disappear with 1 quote left: %q", tt.Texts())
+	}
+	if a.draft["t1"] != "Keep this reply" {
+		t.Fatalf("UI remove overwrote restored draft: got %q", a.draft["t1"])
+	}
+	if got := a.uxDrafts().all["t1"].Text; got != "Keep this reply" {
+		t.Fatalf("draft store not synced after UI remove: got %q", got)
+	}
+}
