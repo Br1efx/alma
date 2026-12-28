@@ -106,18 +106,21 @@ type qwNtItem struct {
 	hovered   bool
 	presented bool
 
-	index int     // place in the stack (visible), as of the last repack
-	cardH float32 // the card's measured height (cardHeight)
+	index    int     // place in the stack (visible), as of the last repack
+	cardH    float32 // the card's measured height (cardHeight)
+	hitDirty bool    // cardH changed; one more frame needed after reposition to update hit
 
 	// The card's window (nil headless) and its pointer poll.
-	win      *mygo.Window
-	card     *qwNtCard // the pooled window win belongs to
-	opening  bool
-	pollStop chan struct{}
-	hitMu    sync.Mutex
-	hit      ui.Rect // the card's box in window DIPs, for the poll
-	through  bool    // the window lets clicks through (under hitMu)
-	vbLast   mygo.VibrancyRegion
+	win         *mygo.Window
+	card        *qwNtCard // the pooled window win belongs to
+	opening     bool
+	pollStop    chan struct{}
+	hitMu       sync.Mutex
+	hit         ui.Rect // the card's box in window DIPs, for the poll
+	fallbackHit ui.Rect // expected card box until the first layout fills hit
+	hitDisabled bool    // leaving/dismissed: keep click-through on
+	through     bool    // the window lets clicks through (under hitMu)
+	vbLast      mygo.VibrancyRegion
 }
 
 type qwNtManager struct {
@@ -138,12 +141,16 @@ type qwNtManager struct {
 
 // qwNtCard is one card window, shown for one card at a time.
 type qwNtCard struct {
-	win *mygo.Window
-	it  *qwNtItem // the card it draws; nil while hidden in the pool
+	win  *mygo.Window
+	hwnd uintptr   // cached native window handle for OS style checks
+	it   *qwNtItem // the card it draws; nil while hidden in the pool
 }
 
 // qwNtNewWindow makes a card window; tests count the calls.
-var qwNtNewWindow = mygo.NewWindow
+var (
+	qwNtNewWindow        = mygo.NewWindow
+	qwNtRealClickThrough = qwNtWindowClickThrough
+)
 
 // qwNtWindows reports whether card windows open (the main window exists;
 // headless, tests drive qwNtPanelView themselves), and qwNtOnMain runs fn
@@ -400,23 +407,30 @@ func (a *App) qwNtEnsureWindow(it *qwNtItem) {
 		cw := a.qwNtTakeCard(x, y, pw, ph)
 		cw.it = it
 		it.card, it.win = cw, cw.win
+		fallback := qwNtFallbackHit(it.cardH, qwNtStackOffset(it.index), float32(pw), qwNtAtBottom)
 		it.hitMu.Lock()
 		it.hit = ui.Rect{}
+		it.fallbackHit = fallback
+		it.hitDisabled = false
+		it.through = true
 		it.hitMu.Unlock()
 		w := cw.win
 		if w == nil {
 			return // a test's window
 		}
+		if cw.hwnd == 0 {
+			cw.hwnd = w.NativeHandle()
+		}
 		vbNtInit(it)
-		it.hitMu.Lock()
-		it.through = true
-		it.hitMu.Unlock()
 		w.SetIgnoreMouseEvents(true)
+		w.ShowInactive()
+		// Re-assert topmost after Hide -> ShowInactive reuse of a pooled
+		// window so the card stays above other windows without activating.
+		w.SetAlwaysOnTop(true)
+		w.Invalidate()
 		stop := make(chan struct{})
 		it.pollStop = stop
-		go qwNtPollPointer(it, w, stop)
-		w.Invalidate()
-		w.ShowInactive()
+		go qwNtPollPointer(it, cw, w, stop)
 	})
 }
 
@@ -465,6 +479,78 @@ func (a *App) qwNtTakeCard(x, y, pw, ph int) *qwNtCard {
 	return cw
 }
 
+// qwNtFallbackHit is the card's expected hit box in window DIPs before
+// frame 2 fills it.hit from frame.Bounds(). On Windows (atBottom), the
+// single-card window anchors the card to the bottom, so covering the full
+// card slot keeps clicks landing even before the exact height is measured.
+func qwNtFallbackHit(cardH, stackOff, winW float32, atBottom bool) ui.Rect {
+	if winW <= 0 {
+		winW = qwNtPanelW
+	}
+	if cardH <= 0 {
+		cardH = qwNtCardH
+	}
+	cardX := winW - qwNtPadRight - qwNtCardW
+	top := float32(qwNtPadTop - qwNtHitPad)
+	h := cardH + qwNtHitPad
+	if atBottom {
+		h = qwNtCardMaxH + qwNtHitPad
+	} else {
+		top += stackOff
+	}
+	return ui.Rect{
+		X: cardX - qwNtHitPad,
+		Y: top,
+		W: qwNtCardW + qwNtHitPad,
+		H: h,
+	}
+}
+
+// qwNtPollStep computes the click-through decision for one poll tick.
+// Until frame.Bounds() populates it.hit, it falls back to it.fallbackHit
+// and asks for a frame so the real hit box is measured; when actualKnown
+// is true (Windows HWND), it also compares against the real OS style so
+// any drift self-heals on the next tick.
+func qwNtPollStep(it *qwNtItem, x, y float32, actualThrough, actualKnown bool) (wantThrough, apply, needFrame bool) {
+	it.hitMu.Lock()
+	defer it.hitMu.Unlock()
+	if it.hitDisabled {
+		wantThrough = true
+	} else {
+		r := it.hit
+		if r.W <= 0 {
+			r = it.fallbackHit
+			needFrame = true
+		}
+		in := r.W > 0 && x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
+		wantThrough = !in
+	}
+	apply = wantThrough != it.through || (actualKnown && wantThrough != actualThrough)
+	if apply {
+		it.through = wantThrough
+	}
+	return wantThrough, apply, needFrame
+}
+
+// qwNtApplyPoll applies a poll tick's window changes on the main thread
+// only while cw still owns it and it is not exiting, so a stale tick from
+// an earlier card cannot flip a reused window back to click-through.
+func qwNtApplyPoll(cw *qwNtCard, it *qwNtItem, wantThrough, apply, needFrame bool, setIgnore func(bool), invalidate func()) bool {
+	if cw == nil || cw.it != it || it.exiting {
+		return false
+	}
+	if apply {
+		setIgnore(wantThrough)
+		invalidate()
+		return true
+	}
+	if needFrame {
+		invalidate()
+		return true
+	}
+	return false
+}
+
 // qwNtPollPointer turns click-through off while the pointer is over the
 // card: Electron forwards mouse moves to the page on macOS, and polls the
 // cursor every 50ms against the card's rect on Windows; mygo has no
@@ -474,9 +560,10 @@ func (a *App) qwNtTakeCard(x, y, pw, ph int) *qwNtCard {
 // made the window click-through, a click-through window hears no mouse
 // to undo that, and the poll still thought it had clicks on, so Allow and
 // Deny stopped answering after a click or two (Discord: Freedom).
-func qwNtPollPointer(it *qwNtItem, w *mygo.Window, stop chan struct{}) {
+func qwNtPollPointer(it *qwNtItem, cw *qwNtCard, w *mygo.Window, stop chan struct{}) {
 	t := time.NewTicker(szNtPollInterval) // sz_nt.go
 	defer t.Stop()
+	hwnd := cw.hwnd
 	for {
 		select {
 		case <-stop:
@@ -488,19 +575,23 @@ func qwNtPollPointer(it *qwNtItem, w *mygo.Window, stop chan struct{}) {
 		}
 		p := mygo.Screen.CursorScreenPoint()
 		wx, wy := w.Position()
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		actualThrough, actualKnown := qwNtRealClickThrough(hwnd)
 		x, y := float32(p.X-wx), float32(p.Y-wy)
-		it.hitMu.Lock()
-		r := it.hit
-		in := r.W > 0 && x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
-		change := in == it.through
-		if change {
-			it.through = !in
+		wantThrough, apply, needFrame := qwNtPollStep(it, x, y, actualThrough, actualKnown)
+		if !apply && !needFrame {
+			continue
 		}
-		it.hitMu.Unlock()
-		if change {
-			w.SetIgnoreMouseEvents(!in)
-			w.Invalidate()
-		}
+		w.Post(func() {
+			if w.IsDestroyed() {
+				return
+			}
+			qwNtApplyPoll(cw, it, wantThrough, apply, needFrame, w.SetIgnoreMouseEvents, w.Invalidate)
+		})
 	}
 }
 
@@ -511,6 +602,8 @@ func (a *App) qwNtSetClickThrough(it *qwNtItem, v bool) {
 	it.through = v
 	if v {
 		it.hit = ui.Rect{}
+		it.fallbackHit = ui.Rect{}
+		it.hitDisabled = true
 	}
 	it.hitMu.Unlock()
 	if w := it.win; w != nil && !w.IsDestroyed() {
@@ -649,16 +742,29 @@ func (a *App) qwNtFrame(c *ui.Context, p *theme.Palette, it *qwNtItem, ww float3
 	// The hover is the card's look only: whether clicks land is the poll's
 	// (qwNtPollPointer), from where the pointer really is.
 	it.hovered = hovered
-	if b := frame.Bounds(); b.W > 0 && !it.exiting {
-		it.hitMu.Lock()
-		it.hit = b
-		it.hitMu.Unlock()
+	if !it.exiting {
+		if b := frame.Bounds(); b.W > 0 {
+			it.hitMu.Lock()
+			it.hit = b
+			it.hitMu.Unlock()
+		} else {
+			// Frame 1 has no previous-frame Bounds() yet; request a second
+			// frame so sticky cards with reduced motion still measure hit
+			// and cardH instead of staying stuck at zero bounds.
+			c.AnimationFrame()
+		}
+		if it.hitDirty {
+			it.hitDirty = false
+			c.AnimationFrame()
+		}
 	}
 	if lb := frame.LayoutBounds(); lb.W > 0 && !it.exiting {
 		// The 'height:' event: the stack makes room for the card's content
 		// (measured before the transform, so the enter scale does not move it).
 		if h := min(lb.H-qwNtHitPad, qwNtCardMaxH); h > 0 && h != it.cardH {
 			it.cardH = h
+			it.hitDirty = true
+			c.Invalidate()
 			m.invalidate()
 		}
 	}

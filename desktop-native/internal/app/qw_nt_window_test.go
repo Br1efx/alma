@@ -168,3 +168,224 @@ func TestQwNtWindowReuse(t *testing.T) {
 		t.Fatalf("cards after a pause made %d windows, want 2 reused", made)
 	}
 }
+
+// TestQwNtPollClickThroughTransitions locks down the Windows click-through
+// state machine across pooled window reuse, unmeasured hit boxes, real OS
+// style drift, dismissal, and stale ticks from an earlier card.
+func TestQwNtPollClickThroughTransitions(t *testing.T) {
+	chime, speak, use, bottom, maxV := qwNtChime, qwNtSpeak, hdnUseSystem, qwNtAtBottom, qwNtMaxVisible
+	newWin, wins, onMain, area := qwNtNewWindow, qwNtWindows, qwNtOnMain, qwNtWorkArea
+	qwNtChime, qwNtSpeak = func() {}, func(*App, string) {}
+	hdnUseSystem = func() bool { return false }
+	qwNtAtBottom, qwNtMaxVisible = true, 1
+	made := 0
+	qwNtNewWindow = func(mygo.WindowOptions) *mygo.Window { made++; return nil }
+	qwNtWindows = func(*App) bool { return true }
+	qwNtOnMain = func(_ *App, fn func()) { fn() }
+	qwNtWorkArea = func() mygo.Rectangle { return mygo.Rectangle{Width: 2560, Height: 1392} }
+	qwNt = qwNtManager{}
+	t.Cleanup(func() {
+		qwNtChime, qwNtSpeak, hdnUseSystem, qwNtAtBottom, qwNtMaxVisible = chime, speak, use, bottom, maxV
+		qwNtNewWindow, qwNtWindows, qwNtOnMain, qwNtWorkArea = newWin, wins, onMain, area
+		qwNt = qwNtManager{}
+	})
+
+	a := New()
+	// Card 1 opens a window, then leaves so the pooled window returns to idle.
+	a.qwNtNotify(qwNtNotification{Title: "Approval 1", Message: "Run tool", Sticky: true})
+	first := qwNtTop()
+	cw := first.card
+	if made != 1 || cw == nil {
+		t.Fatalf("first card: made=%d cw=%v", made, cw)
+	}
+	a.qwNtDismiss(first, 0)
+	a.qwNtFinish(first)
+
+	// Card 2 reuses the pooled window; before any frame renders, it.hit is empty
+	// while it.fallbackHit covers the card slot so the pointer can enter clicks.
+	a.qwNtNotify(qwNtNotification{Title: "Approval 2", Message: "Run tool again", Sticky: true})
+	second := qwNtTop()
+	if made != 1 || second.card != cw || cw.it != second {
+		t.Fatalf("second card did not reuse pooled window: made=%d card=%v", made, second.card)
+	}
+	second.hitMu.Lock()
+	gotHit, gotFallback, gotThrough := second.hit, second.fallbackHit, second.through
+	second.hitMu.Unlock()
+	if gotHit.W != 0 || gotFallback.W <= 0 || !gotThrough {
+		t.Fatalf("reused initial state: hit=%+v fallback=%+v through=%v", gotHit, gotFallback, gotThrough)
+	}
+
+	// Pointer over the card while hit is still empty must turn click-through off
+	// and request a frame to measure the real bounds.
+	cx, cy := gotFallback.X+gotFallback.W/2, gotFallback.Y+gotFallback.H/2
+	wantThrough, apply, needFrame := qwNtPollStep(second, cx, cy, true, true)
+	if wantThrough || !apply || !needFrame {
+		t.Fatalf("unmeasured pointer inside card: wantThrough=%v apply=%v needFrame=%v, want false,true,true", wantThrough, apply, needFrame)
+	}
+
+	// Real OS style drift (cached through=false while HWND still has
+	// WS_EX_TRANSPARENT) must still request an apply to heal the window.
+	wantThrough, apply, needFrame = qwNtPollStep(second, cx, cy, true, true)
+	if wantThrough || !apply || !needFrame {
+		t.Fatalf("OS drift recovery: wantThrough=%v apply=%v needFrame=%v, want false,true,true", wantThrough, apply, needFrame)
+	}
+
+	// Steady state when OS matches cached state: no redundant apply.
+	wantThrough, apply, needFrame = qwNtPollStep(second, cx, cy, false, true)
+	if wantThrough || apply || !needFrame {
+		t.Fatalf("steady clickable before hit measured: wantThrough=%v apply=%v needFrame=%v, want false,false,true", wantThrough, apply, needFrame)
+	}
+
+	// Once qwNtFrame fills exact it.hit (shorter than max height), poll uses it
+	// exclusively and stops requesting frames.
+	measured := ui.Rect{X: gotFallback.X, Y: gotFallback.Y + 30, W: gotFallback.W, H: gotFallback.H - 30}
+	second.hitMu.Lock()
+	second.hit = measured
+	second.hitMu.Unlock()
+
+	// Point in the transparent strip above the measured card becomes click-through.
+	wantThrough, apply, needFrame = qwNtPollStep(second, cx, gotFallback.Y+5, false, true)
+	if !wantThrough || !apply || needFrame {
+		t.Fatalf("above measured card: wantThrough=%v apply=%v needFrame=%v, want true,true,false", wantThrough, apply, needFrame)
+	}
+	// Point inside the measured card becomes clickable again.
+	wantThrough, apply, needFrame = qwNtPollStep(second, cx, measured.Y+measured.H/2, true, true)
+	if wantThrough || !apply || needFrame {
+		t.Fatalf("inside measured card: wantThrough=%v apply=%v needFrame=%v, want false,true,false", wantThrough, apply, needFrame)
+	}
+
+	// Stale poll tick from card 1 must never touch the reused window now owned by card 2.
+	var ignores []bool
+	invalidates := 0
+	if qwNtApplyPoll(cw, first, true, true, false, func(v bool) { ignores = append(ignores, v) }, func() { invalidates++ }) {
+		t.Fatal("stale poll tick from previous card modified reused window")
+	}
+	if len(ignores) != 0 || invalidates != 0 {
+		t.Fatalf("stale poll side effects: ignores=%v invalidates=%d", ignores, invalidates)
+	}
+	// Active tick for card 2 applies normally.
+	if !qwNtApplyPoll(cw, second, false, true, false, func(v bool) { ignores = append(ignores, v) }, func() { invalidates++ }) {
+		t.Fatal("active poll tick did not apply")
+	}
+	if len(ignores) != 1 || ignores[0] || invalidates != 1 {
+		t.Fatalf("active poll side effects: ignores=%v invalidates=%d", ignores, invalidates)
+	}
+
+	// Dismissing the card disables hit-testing so the exiting card stays click-through.
+	a.qwNtDismiss(second, 0)
+	wantThrough, apply, needFrame = qwNtPollStep(second, cx, measured.Y+measured.H/2, true, true)
+	if !wantThrough || apply || needFrame {
+		t.Fatalf("exiting card: wantThrough=%v apply=%v needFrame=%v, want true,false,false", wantThrough, apply, needFrame)
+	}
+	if qwNtApplyPoll(cw, second, false, true, false, func(v bool) { ignores = append(ignores, v) }, func() { invalidates++ }) {
+		t.Fatal("exiting card poll tick should be ignored")
+	}
+}
+
+// TestQwNtStickyReducedMotionMeasuresHit verifies that a sticky approval card
+// with reduced motion enabled (no running enter spring and no auto-dismiss
+// timer) still schedules a second frame to populate it.hit and answers Allow
+// and Deny across pooled window reuse.
+func TestQwNtStickyReducedMotionMeasuresHit(t *testing.T) {
+	chime, speak, use, bottom, maxV := qwNtChime, qwNtSpeak, hdnUseSystem, qwNtAtBottom, qwNtMaxVisible
+	newWin, wins, onMain, area := qwNtNewWindow, qwNtWindows, qwNtOnMain, qwNtWorkArea
+	qwNtChime, qwNtSpeak = func() {}, func(*App, string) {}
+	hdnUseSystem = func() bool { return false }
+	qwNtAtBottom, qwNtMaxVisible = true, 1
+	qwNtNewWindow = func(mygo.WindowOptions) *mygo.Window { return nil }
+	qwNtWindows = func(*App) bool { return true }
+	qwNtOnMain = func(_ *App, fn func()) { fn() }
+	qwNtWorkArea = func() mygo.Rectangle { return mygo.Rectangle{Width: 2560, Height: 1392} }
+	qwNt = qwNtManager{}
+	t.Cleanup(func() {
+		qwNtChime, qwNtSpeak, hdnUseSystem, qwNtAtBottom, qwNtMaxVisible = chime, speak, use, bottom, maxV
+		qwNtNewWindow, qwNtWindows, qwNtOnMain, qwNtWorkArea = newWin, wins, onMain, area
+		qwNt = qwNtManager{}
+	})
+
+	a := New()
+	var got []string
+	raise := func(title string) {
+		a.qwNtNotify(qwNtNotification{
+			Title:   title,
+			Message: "Run command",
+			Sticky:  true,
+			Actions: []qwNtAction{
+				{ID: "allow", Label: "Allow"},
+				{ID: "deny", Label: "Deny", Destructive: true},
+			},
+			OnAction: func(id string) { got = append(got, title+":"+id) },
+		})
+	}
+	// Set ReduceMotion before any card mounts (as on Windows with Animation
+	// Effects disabled): SetPreferences runs an initial settle pass.
+	pw, ph := qwNtWindowSize(qwNtWorkArea())
+	var cw *qwNtCard
+	tt := ui.NewTester(func(c *ui.Context) {
+		if cw != nil {
+			a.qwNtCardView(c, cw)
+		}
+	}, pw, ph)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+
+	raise("Card 1")
+	raise("Card 2")
+
+	first := qwNtTop()
+	cw = first.card
+
+	// Frame 1 has empty frame.Bounds() and must schedule a follow-up frame even
+	// with ReduceMotion + Sticky so t.settle() reaches frame 2 and fills it.hit
+	// without needing another Advance, then stops requesting frames.
+	tt.Frame()
+	if tt.FramePending() {
+		t.Fatal("sticky card with ReduceMotion kept requesting frames after measuring it.hit")
+	}
+	first.hitMu.Lock()
+	h1 := first.hit
+	first.hitMu.Unlock()
+	if h1.W <= 0 || h1.H <= 0 {
+		t.Fatalf("card 1 hit rect not measured after settle: %+v", h1)
+	}
+	rAllow, ok := tt.Find("Allow")
+	if !ok {
+		t.Fatalf("Allow button missing: %v", tt.Texts())
+	}
+	ax, ay := rAllow.X+rAllow.W/2, rAllow.Y+rAllow.H/2
+	if wantThrough, _, _ := qwNtPollStep(first, ax, ay, true, true); wantThrough {
+		t.Fatalf("Allow button (%v,%v) fell outside measured hit %+v", ax, ay, h1)
+	}
+	tt.ClickAt(ax, ay)
+	tt.Advance(time.Second)
+
+	// Card 2 should now occupy the reused pooled window and likewise measure hit
+	// in its settle pass and answer Deny.
+	second := qwNtTop()
+	if second == nil || second.n.Title != "Card 2" || second.card != cw {
+		t.Fatalf("card 2 did not promote into reused window: %+v", second)
+	}
+	tt.Frame()
+	if tt.FramePending() {
+		t.Fatal("card 2 on reused window kept requesting frames after measuring it.hit")
+	}
+	second.hitMu.Lock()
+	h2 := second.hit
+	second.hitMu.Unlock()
+	if h2.W <= 0 || h2.H <= 0 {
+		t.Fatalf("card 2 hit rect not measured on reused window: %+v", h2)
+	}
+	rDeny, ok := tt.Find("Deny")
+	if !ok {
+		t.Fatalf("Deny button missing on card 2: %v", tt.Texts())
+	}
+	dx, dy := rDeny.X+rDeny.W/2, rDeny.Y+rDeny.H/2
+	if wantThrough, _, _ := qwNtPollStep(second, dx, dy, true, true); wantThrough {
+		t.Fatalf("Deny button (%v,%v) fell outside measured hit %+v", dx, dy, h2)
+	}
+	tt.ClickAt(dx, dy)
+	tt.Advance(time.Second)
+
+	if len(got) != 2 || got[0] != "Card 1:allow" || got[1] != "Card 2:deny" {
+		t.Fatalf("actions = %v, want [Card 1:allow Card 2:deny]", got)
+	}
+}
