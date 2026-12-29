@@ -20,7 +20,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/yetone/alma/server-go/internal/lazyre"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
 
@@ -627,7 +626,110 @@ var mimeTypes = map[string]string{
 	".xls":  "application/vnd.ms-excel",
 }
 
-var rangeRe = lazyre.New(`^bytes=(\d{1,15})-(\d{0,15})$`)
+type byteRangeMode int
+
+const (
+	byteRangeNone byteRangeMode = iota
+	byteRangeInvalid
+	byteRangeSpan
+	byteRangeSuffix
+)
+
+type byteRangeSpec struct {
+	mode   byteRangeMode
+	start  int64
+	end    int64
+	hasEnd bool
+	suffix int64
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseByteRange(hdr string) byteRangeSpec {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "" || len(hdr) < 6 || !strings.EqualFold(hdr[:6], "bytes=") {
+		return byteRangeSpec{mode: byteRangeNone}
+	}
+	spec := strings.TrimSpace(hdr[6:])
+	if strings.Contains(spec, ",") {
+		return byteRangeSpec{mode: byteRangeNone}
+	}
+	loStr, hiStr, ok := strings.Cut(spec, "-")
+	if !ok || strings.Contains(hiStr, "-") {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	loStr, hiStr = strings.TrimSpace(loStr), strings.TrimSpace(hiStr)
+	if loStr == "" && hiStr == "" {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	if loStr == "" {
+		if !isASCIIDigits(hiStr) {
+			return byteRangeSpec{mode: byteRangeInvalid}
+		}
+		suf, err := strconv.ParseInt(hiStr, 10, 64)
+		if err != nil || suf <= 0 {
+			return byteRangeSpec{mode: byteRangeInvalid}
+		}
+		return byteRangeSpec{mode: byteRangeSuffix, suffix: suf}
+	}
+	if !isASCIIDigits(loStr) {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	start, err := strconv.ParseInt(loStr, 10, 64)
+	if err != nil || start < 0 {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	if hiStr == "" {
+		return byteRangeSpec{mode: byteRangeSpan, start: start}
+	}
+	if !isASCIIDigits(hiStr) {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	end, err := strconv.ParseInt(hiStr, 10, 64)
+	if err != nil || end < start {
+		return byteRangeSpec{mode: byteRangeInvalid}
+	}
+	return byteRangeSpec{mode: byteRangeSpan, start: start, end: end, hasEnd: true}
+}
+
+func resolveByteRange(spec byteRangeSpec, size int64) (start, end int64, partial, ok bool) {
+	switch spec.mode {
+	case byteRangeNone:
+		return 0, size - 1, false, true
+	case byteRangeInvalid:
+		return 0, 0, false, false
+	case byteRangeSuffix:
+		if size <= 0 {
+			return 0, 0, false, false
+		}
+		start = size - spec.suffix
+		if start < 0 {
+			start = 0
+		}
+		return start, size - 1, true, true
+	case byteRangeSpan:
+		if size <= 0 || spec.start >= size {
+			return 0, 0, false, false
+		}
+		end = size - 1
+		if spec.hasEnd && spec.end < end {
+			end = spec.end
+		}
+		return spec.start, end, true, true
+	default:
+		return 0, size - 1, false, true
+	}
+}
 
 func (s *Service) fileBinary(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -738,35 +840,34 @@ func serveContent(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, size 
 		return nil
 	}
 	rangeHdr := r.Header.Values("Range")
-	if len(rangeHdr) > 1 {
-		return errDefer
-	}
-	if len(rangeHdr) == 1 && rangeHdr[0] != "" && rangeStands(r, size, mod) {
-		m := rangeRe.FindStringSubmatch(rangeHdr[0])
-		if m == nil {
-			return errDefer
-		}
-		start, _ := strconv.ParseInt(m[1], 10, 64)
-		end := size - 1
-		if m[2] != "" {
-			end, _ = strconv.ParseInt(m[2], 10, 64)
-		}
-		if start > end || end >= size {
-			return errDefer
-		}
-		httpx.Common(h)
-		setValidators(h, size, mod)
-		h.Set("Accept-Ranges", "bytes")
-		h.Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(size, 10))
-		h.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
-		h.Set("Content-Type", ct)
-		w.WriteHeader(http.StatusPartialContent)
-		if r.Method != http.MethodHead {
-			if _, err := f.Seek(start, io.SeekStart); err == nil {
-				io.CopyN(w, f, end-start+1) //nolint:errcheck
+	if len(rangeHdr) > 0 && rangeStands(r, size, mod) {
+		joined := strings.TrimSpace(strings.Join(rangeHdr, ","))
+		if joined != "" {
+			start, end, partial, ok := resolveByteRange(parseByteRange(joined), size)
+			if !ok {
+				httpx.Common(h)
+				setValidators(h, size, mod)
+				h.Set("Accept-Ranges", "bytes")
+				h.Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return nil
+			}
+			if partial {
+				httpx.Common(h)
+				setValidators(h, size, mod)
+				h.Set("Accept-Ranges", "bytes")
+				h.Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(size, 10))
+				h.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+				h.Set("Content-Type", ct)
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method != http.MethodHead {
+					if _, err := f.Seek(start, io.SeekStart); err == nil {
+						io.CopyN(w, f, end-start+1) //nolint:errcheck
+					}
+				}
+				return nil
 			}
 		}
-		return nil
 	}
 	httpx.Common(h)
 	setValidators(h, size, mod)

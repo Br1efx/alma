@@ -212,6 +212,7 @@ import { registerHerdrComputerRoutes } from './herdr/computers';
 import { HERDR_REMOTE_PREFIX, handleHerdrRemoteSocket, registerHerdrRemoteRoutes } from './herdr-remote';
 import { agentInstalled, defaultHerdrAgent } from './herdr/default-agent';
 import { installedAgentKinds } from './herdr/installed-agents';
+import { parseMachineByteRange, resolveMachineByteRange } from './herdr/machine-files';
 import type { TaskAgent } from './herdr/task';
 import { MobileRelayOAuthFlow, escapeHtml, looksLikeRelayToken, renderRelayCallbackPage } from './mobile-relay-oauth';
 import type { StoredProviderModel, ChatThreadWithMessages, ChatMessage, ReasoningEffort, ChatMessageMetadata } from './database-schema';
@@ -40444,17 +40445,28 @@ ${memoryList}`;
         // Support Range requests for PDF.js and media streaming
         res.setHeader('Accept-Ranges', 'bytes');
 
-        const range = !facts || rangeStands(req.headers, facts) ? req.headers.range : undefined;
-        if (range) {
-            const parts = range.replace(/bytes=/, '').split('-');
-            const start = parseInt(parts[0], 10);
-            const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const range =
+            (!facts || rangeStands(req.headers, facts)) && typeof req.headers.range === 'string'
+                ? req.headers.range
+                : undefined;
+        const resolved = resolveMachineByteRange(parseMachineByteRange(range), fileSize);
+        if (!resolved) {
+            res.setHeader('Content-Range', `bytes */${fileSize}`);
+            res.status(416).end();
+            return;
+        }
+        if (resolved.partial) {
+            const { start, end } = resolved;
             const chunkSize = end - start + 1;
 
             res.status(206);
             res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
             res.setHeader('Content-Length', chunkSize);
             res.setHeader('Content-Type', contentType);
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
+            }
 
             const readStream = fs.createReadStream(fullPath, { start, end });
             readStream.on('error', err => {
@@ -40474,6 +40486,10 @@ ${memoryList}`;
                 const fallback = base.replace(/[^\x20-\x7e]|["\\]/g, '_');
                 const ascii = fallback.replace(/[._ ]/g, '') ? fallback : 'download';
                 res.setHeader('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(base)}`);
+            }
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
             }
             const readStream = fs.createReadStream(fullPath);
             readStream.on('error', err => {

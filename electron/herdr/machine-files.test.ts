@@ -83,4 +83,15 @@ describe('machine files', () => {
 
         fs.rmSync(d, { recursive: true, force: true });
     });
+
+    it('clamps end >= size and rejects unsatisfiable ranges per RFC 9110', () => {
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=0-99999'), 1024)).toEqual({ start: 0, end: 1023, partial: true });
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=500-99999'), 1024)).toEqual({ start: 500, end: 1023, partial: true });
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=0-'), 1024)).toEqual({ start: 0, end: 1023, partial: true });
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=1024-'), 1024)).toBeNull();
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=1024-2000'), 1024)).toBeNull();
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=20-10'), 1024)).toBeNull();
+        expect(resolveMachineByteRange(parseMachineByteRange('bytes=0-'), 0)).toBeNull();
+        expect(resolveMachineByteRange(parseMachineByteRange(undefined), 1024)).toEqual({ start: 0, end: 1023, partial: false });
+    });
 });

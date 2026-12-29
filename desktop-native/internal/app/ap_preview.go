@@ -32,6 +32,9 @@ type apPrev struct {
 	seq                 int
 	view                int
 	web                 *apWeb
+	cl                  *api.Client
+	src                 string
+	openExt             func()
 	loading             bool
 	err                 string
 
@@ -79,13 +82,35 @@ func (a *App) apFilePreview(c *ui.Context, p *theme.Palette, s *artState) {
 	if cl != nil && (s.wsID != "" || c1ArtIsAbs(v.path)) {
 		src = c1ArtBinaryURL(cl, s.wsID, v.path)
 	}
-	a.apBinaryPreview(c, p, cl, s.wsID, s.wsID+"\x00"+v.path, v.path, v.kind, v.seq, src)
+	var openExt func()
+	if webFileUI && v.path != "" {
+		filePath := v.path
+		openExt = func() { a.webDownloadArtFile(s, filePath) }
+	} else if a.artCanReveal(s) && v.path != "" {
+		target := v.path
+		if !c1ArtIsAbs(target) && s.wsPath != "" {
+			target = rcJoin(s.wsPath, target)
+		}
+		if target != "" && (c1ArtIsAbs(target) || s.wsPath != "") {
+			sd := a.artSide(s)
+			openExt = func() {
+				if mygo.App.IsReady() {
+					_ = a.sideOpenPath(sd, target)
+				}
+			}
+		}
+	}
+	a.apBinaryPreviewWithOpen(c, p, cl, s.wsID, s.wsID+"\x00"+v.path, v.path, v.kind, v.seq, src, openExt)
 }
 
 // apBinaryPreview renders a PDF, video, audio, DOCX, Excel, ZIP or PPTX file
 // fed from src via cl, shared by the workspace Files tab and the hc-machine
 // Files dock (hd_machine_files.go).
 func (a *App) apBinaryPreview(c *ui.Context, p *theme.Palette, cl *api.Client, ws, key, filePath, kind string, viewSeq int, src string) {
+	a.apBinaryPreviewWithOpen(c, p, cl, ws, key, filePath, kind, viewSeq, src, nil)
+}
+
+func (a *App) apBinaryPreviewWithOpen(c *ui.Context, p *theme.Palette, cl *api.Client, ws, key, filePath, kind string, viewSeq int, src string, openExt func()) {
 	ps := a.apS()
 	ps.pvDrawn = true
 	pv := ps.pv
@@ -94,9 +119,11 @@ func (a *App) apBinaryPreview(c *ui.Context, p *theme.Palette, cl *api.Client, w
 			pv.web.destroy()
 			delete(ps.webs, "file|"+pv.key)
 		}
-		pv = &apPrev{key: key, ws: ws, path: filePath, kind: kind, view: viewSeq, loading: true, scale: 1, page: 1}
+		pv = &apPrev{key: key, ws: ws, path: filePath, kind: kind, view: viewSeq, cl: cl, src: src, openExt: openExt, loading: true, scale: 1, page: 1}
 		ps.pv = pv
 		a.apPrevLoadURL(ps, cl, ws, pv, src, p.Dark, apCSSHex(p.Background))
+	} else {
+		pv.cl, pv.src, pv.openExt = cl, src, openExt
 	}
 	ui.Column(c.Key("ap-fp:" + kind)).Grow(1).FillWidth().MinHeight(0).Children(func() {
 		switch kind {
@@ -148,7 +175,23 @@ func (a *App) apPrevLoad(ps *apState, s *artState, pv *apPrev, dark bool, bg str
 	a.apPrevLoadURL(ps, cl, s.wsID, pv, c1ArtBinaryURL(cl, s.wsID, pv.path), dark, bg)
 }
 
+func (a *App) apPrevRetry(pv *apPrev, dark bool, bg string) {
+	ps := a.apS()
+	pv.seq++
+	pv.err = ""
+	pv.loading = true
+	pv.cur, pv.dur = 0, 0
+	pv.playing = false
+	if pv.web != nil {
+		pv.web.destroy()
+		delete(ps.webs, "file|"+pv.key)
+		pv.web = nil
+	}
+	a.apPrevLoadURL(ps, pv.cl, pv.ws, pv, pv.src, dark, bg)
+}
+
 func (a *App) apPrevLoadURL(ps *apState, cl *api.Client, ws string, pv *apPrev, src string, dark bool, bg string) {
+	pv.cl, pv.src = cl, src
 	if cl == nil || src == "" {
 		pv.loading = false
 		return
@@ -535,13 +578,43 @@ pdfjs.getDocument({ url: ` + apJSString(file) + ` }).promise.then(async d => {
 // --- video and audio
 
 // apMediaPost is the script a media page reports its state with, and the
-// commands it takes.
+// commands it takes. Callers define apMediaKind ('video' or 'audio') before it.
 const apMediaPost = `
 let lastVol = 1;
+const apMediaErr = (what) => {
+  const e = m.error;
+  if (!e) return 'Could not load ' + what;
+  if (e.code === 4) return 'Unsupported ' + what + ' format or codec (MEDIA_ERR_SRC_NOT_SUPPORTED)';
+  if (e.code === 3) return 'Could not decode ' + what + ' (MEDIA_ERR_DECODE)';
+  if (e.code === 2) return 'Network error while loading ' + what + ' (MEDIA_ERR_NETWORK)';
+  if (e.code === 1) return 'Playback aborted (MEDIA_ERR_ABORTED)';
+  return e.message || ('Could not load ' + what);
+};
+const apPlayFail = (err) => {
+  if (err && err.name === 'AbortError') return;
+  const msg = (err && err.name === 'NotSupportedError')
+    ? 'Unsupported ' + apMediaKind + ' format or codec (MEDIA_ERR_SRC_NOT_SUPPORTED)'
+    : ((err && err.message) || apMediaErr(apMediaKind));
+  document.title = 'ap:err:' + msg;
+};
+const apPlay = () => {
+  try {
+    const p = m.play();
+    if (p && typeof p.catch === 'function') p.catch(apPlayFail);
+  } catch (err) {
+    apPlayFail(err);
+  }
+};
+window.addEventListener('unhandledrejection', ev => {
+  const err = ev && ev.reason;
+  if (!err || err.name === 'AbortError') return;
+  ev.preventDefault();
+  apPlayFail(err);
+});
 const post = () => { document.title = 'ap:m:' + m.currentTime.toFixed(2) + ':' + (isFinite(m.duration) ? m.duration : 0).toFixed(2) + ':' + (m.paused ? 0 : 1) + ':' + (m.muted ? 1 : 0) + ':' + (isFinite(m.volume) ? m.volume : 1).toFixed(2); };
 ['timeupdate', 'loadedmetadata', 'play', 'pause', 'ended', 'volumechange', 'seeked', 'durationchange'].forEach(n => m.addEventListener(n, post));
 window.apCmd = (c, v) => {
-  if (c === 'toggle') { if (m.paused) m.play(); else m.pause(); }
+  if (c === 'toggle') { if (m.paused) apPlay(); else m.pause(); }
   else if (c === 'seek') { m.currentTime = v; post(); }
   else if (c === 'vol') {
     const nv = Math.max(0, Math.min(1, Number(v)));
@@ -576,8 +649,8 @@ video{max-width:100%;max-height:100%}
 </style></head><body><video id="m" playsinline preload="metadata" src=` + apJSString(cvVidFrameSrc(file)) + `></video>
 ` + cvVidPlayBtn + `
 <script>
-const m = document.getElementById('m');
-m.addEventListener('error', () => { document.title = 'ap:err:Could not load video'; });` + apMediaPost + cvVidPlayJS + cvVidFullJS + `
+const m = document.getElementById('m'), apMediaKind = 'video';` + apMediaPost + `
+m.addEventListener('error', () => { document.title = 'ap:err:' + apMediaErr('video'); });` + cvVidPlayJS + cvVidFullJS + `
 </script></body></html>`
 }
 
@@ -642,10 +715,11 @@ function setup() {
 m.addEventListener('play', () => { b.innerHTML = PAUSE; if (an) { if (ctx.state === 'suspended') ctx.resume(); cancelAnimationFrame(raf); live(); } });
 m.addEventListener('pause', () => { b.innerHTML = PLAY; cancelAnimationFrame(raf); idle(); });
 m.addEventListener('ended', () => { b.innerHTML = PLAY; cancelAnimationFrame(raf); idle(); });
-m.addEventListener('error', () => { document.title = 'ap:err:Could not load audio'; });
-b.addEventListener('click', () => { setup(); if (m.paused) m.play(); else m.pause(); });
+const apMediaKind = 'audio';` + apMediaPost + `
+m.addEventListener('error', () => { document.title = 'ap:err:' + apMediaErr('audio'); });
+b.addEventListener('click', () => { setup(); if (m.paused) apPlay(); else m.pause(); });
 window.addEventListener('resize', () => { if (m.paused) idle(); });
-idle();` + apMediaPost + `
+idle();
 const cmd = window.apCmd; window.apCmd = (c, v) => { if (c === 'toggle') setup(); cmd(c, v); };
 </script></body></html>`
 }
@@ -661,12 +735,32 @@ func apFmtTime(t float64) string {
 
 // apMediaView is VideoPreview / AudioPreview: the page over the controls.
 func (a *App) apMediaView(c *ui.Context, p *theme.Palette, pv *apPrev, video bool) {
-	if pv.err != "" {
+	errMsg := pv.err
+	if errMsg == "" && pv.web != nil && pv.web.failed {
+		errMsg = "Embedded web view unavailable"
+	}
+	if errMsg != "" {
 		what := "audio"
 		if video {
 			what = "video"
 		}
-		apCenterErr(c, p, "Failed to load "+what+": "+pv.err)
+		ui.Column(c.Key("ap-media-err")).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Center).Justify(ui.Center).Padding(13).Children(func() {
+			ui.Text(c, "Failed to load "+what+": "+errMsg).FontSize(13).LineHeight(1.5).TextColor(p.Destructive).MaxWidth(320).TextAlign(ui.Center)
+			ui.Row(c.Key("ap-media-err-acts")).Gap(6.5).AlignItems(ui.Center).Margin(9.75, 0, 0, 0).Children(func() {
+				if mgBtn(c.Key("pv-media-retry"), p, btnOpt{V: btnOutline, Sm: true, Label: i18n.T("common.retry", "Retry")}).Clicked() {
+					a.apPrevRetry(pv, p.Dark, apCSSHex(p.Background))
+				}
+				if pv.openExt != nil {
+					lbl := i18n.T("chat.endResource.openInApp", "Open in default app")
+					if webFileUI {
+						lbl = webDownloadLabel()
+					}
+					if mgBtn(c.Key("pv-media-open"), p, btnOpt{V: btnOutline, Sm: true, Label: lbl}).Clicked() {
+						pv.openExt()
+					}
+				}
+			})
+		})
 		return
 	}
 	w := pv.web
@@ -676,7 +770,7 @@ func (a *App) apMediaView(c *ui.Context, p *theme.Palette, pv *apPrev, video boo
 	}
 	ui.Column(c.Key("ap-media")).Grow(1).FillWidth().MinHeight(0).Background(bg).Children(func() {
 		ui.Box(c.Key("view")).Grow(1).FillWidth().MinHeight(0).Background(bg).Children(func() {
-			if a.apS().fullWeb != w { // full screen: cvVidFullscreen draws it
+			if w != nil && a.apS().fullWeb != w { // full screen: cvVidFullscreen draws it
 				w.build(c, bg)
 			}
 		})
