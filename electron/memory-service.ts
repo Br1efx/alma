@@ -138,6 +138,7 @@ export interface AddMemoryWithDedupOptions extends AddMemoryOptions {
     candidateLimit?: number; // top-K vector search (default 5)
     candidateThreshold?: number; // minimum cosine score to consider (default 0.3)
     userIds?: string[]; // namespace scope for the candidate search
+    excludeIds?: string[]; // memory IDs excluded from dedup comparison (e.g. targets being replaced)
 }
 
 export interface AddMemoryWithDedupResult {
@@ -145,6 +146,10 @@ export interface AddMemoryWithDedupResult {
     skipped: boolean;
     reason?: string;
     duplicateOf?: { id: string; content: string; score: number };
+}
+
+export interface ReplaceMemoryWithDedupResult extends AddMemoryWithDedupResult {
+    deletedIds: string[];
 }
 
 export interface RebuildProgress {
@@ -655,8 +660,7 @@ export class MemoryService {
         return data.embedding.values;
     }
 
-    // Add a new memory with embedding
-    async addMemory(content: string, embedding: number[], options?: AddMemoryOptions): Promise<Memory> {
+    private insertMemorySync(content: string, embedding: number[], options?: AddMemoryOptions): Memory {
         if (!this.db || !this.sqlite) {
             throw new Error('MemoryService not initialized');
         }
@@ -708,6 +712,121 @@ export class MemoryService {
         return result;
     }
 
+    private deleteMemorySync(id: string): boolean {
+        if (!this.db || !this.sqlite) {
+            throw new Error('MemoryService not initialized');
+        }
+
+        // Delete from vector table first
+        this.sqlite.prepare('DELETE FROM memory_embeddings WHERE memory_id = ?').run(id);
+
+        // Delete from memories table
+        const result = this.db.delete(memories).where(eq(memories.id, id)).run();
+
+        return result.changes > 0;
+    }
+
+    // Add a new memory with embedding
+    async addMemory(content: string, embedding: number[], options?: AddMemoryOptions): Promise<Memory> {
+        if (!this.db || !this.sqlite) {
+            throw new Error('MemoryService not initialized');
+        }
+
+        const tx = this.sqlite.transaction(() => this.insertMemorySync(content, embedding, options));
+        return tx.immediate();
+    }
+
+    private async checkLLMDedup(
+        trimmed: string,
+        embedding: number[],
+        llmModel: LanguageModel,
+        options?: AddMemoryWithDedupOptions
+    ): Promise<{
+        skipped: boolean;
+        reason?: string;
+        duplicateOf?: { id: string; content: string; score: number };
+        survivingCandidateIds: string[];
+    }> {
+        const excludeSet = new Set(options?.excludeIds ?? []);
+        const candidateLimit = options?.candidateLimit ?? 5;
+        const rawCandidates = await this.searchMemories(embedding, {
+            limit: candidateLimit + excludeSet.size,
+            threshold: options?.candidateThreshold ?? 0.3,
+            userIds: options?.userIds,
+        });
+        const candidates = rawCandidates.filter(m => !excludeSet.has(m.id)).slice(0, candidateLimit);
+
+        if (candidates.length === 0) {
+            return { skipped: false, survivingCandidateIds: [] };
+        }
+
+        console.log(`[Memory] Dedup: ${candidates.length} similar candidate(s)`);
+        candidates.forEach((m, i) => {
+            console.log(`[Memory]   ${i + 1}. score=${m.score.toFixed(3)}: "${m.content.substring(0, 60)}..."`);
+        });
+
+        const candidateList = candidates
+            .map((m, i) => {
+                const meta = m.metadata as MemoryMetadata;
+                const durability = meta.durability === 'temporary' ? '[temporary]' : '[permanent]';
+                return `${i + 1}. ${durability} ${m.content} ${memoryTemporalContext(m)}`;
+            })
+            .join('\n');
+
+        const dedupPrompt = `${MEMORY_TIME_RULES}\n\nNew memory to add: "${trimmed}" ${memoryTemporalContext({ createdAt: new Date().toISOString(), metadata: options?.metadata })}
+
+Existing memories in the database:
+${candidateList}
+
+Is the new memory essentially a duplicate of any existing memory? Consider it a duplicate if ANY of these hold:
+- It carries the same core fact (even if worded differently).
+- It is a subset of an existing memory (the existing one already implies it) — adding it would be redundant.
+- It is a vaguer or noisier restatement of an existing, cleaner memory.
+
+It is NOT a duplicate if it adds a materially new fact, constraint, or detail not present in any existing memory.
+
+Respond with ONLY a JSON object:
+- If duplicate: {"isDuplicate": true, "reason": "brief explanation", "duplicateOf": <number>}
+- If not duplicate: {"isDuplicate": false}
+
+Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`;
+
+        const survivingCandidateIds = candidates.map(c => c.id);
+
+        try {
+            const dedupResult = await generateText({
+                model: llmModel,
+                messages: [{ role: 'user', content: dedupPrompt }],
+            });
+            console.log(`[Memory] Dedup LLM response: ${dedupResult.text}`);
+
+            const jsonMatch = dedupResult.text.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+                try {
+                    const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number };
+                    if (parsed.isDuplicate === true) {
+                        const idx = typeof parsed.duplicateOf === 'number' ? parsed.duplicateOf - 1 : -1;
+                        const dup = idx >= 0 ? candidates[idx] : undefined;
+                        const reason = parsed.reason || (dup ? `duplicate of #${idx + 1}` : 'LLM marked as duplicate');
+                        console.log(`[Memory] Skipping duplicate — ${reason}`);
+                        return {
+                            skipped: true,
+                            reason,
+                            duplicateOf: dup ? { id: dup.id, content: dup.content, score: dup.score } : undefined,
+                            survivingCandidateIds,
+                        };
+                    }
+                } catch {
+                    console.log('[Memory] Failed to parse dedup response, proceeding with add');
+                }
+            }
+        } catch (err) {
+            console.error('[Memory] Dedup LLM call failed, proceeding with add:', err);
+        }
+
+        return { skipped: false, survivingCandidateIds };
+    }
+
     // Two-stage dedup-aware insert. Stage 1 vector-searches for similar memories;
     // Stage 2 asks an LLM whether the new content is genuinely redundant. Falls
     // through to a normal insert if no candidates exist or the LLM call fails.
@@ -726,78 +845,79 @@ export class MemoryService {
             return { memory: null, skipped: true, reason: 'empty content' };
         }
 
-        const candidates = await this.searchMemories(embedding, {
-            limit: options?.candidateLimit ?? 5,
-            threshold: options?.candidateThreshold ?? 0.3,
-            userIds: options?.userIds,
-        });
-
-        if (candidates.length > 0) {
-            console.log(`[Memory] Dedup: ${candidates.length} similar candidate(s)`);
-            candidates.forEach((m, i) => {
-                console.log(`[Memory]   ${i + 1}. score=${m.score.toFixed(3)}: "${m.content.substring(0, 60)}..."`);
-            });
-
-            const candidateList = candidates
-                .map((m, i) => {
-                    const meta = m.metadata as MemoryMetadata;
-                    const durability = meta.durability === 'temporary' ? '[temporary]' : '[permanent]';
-                    return `${i + 1}. ${durability} ${m.content} ${memoryTemporalContext(m)}`;
-                })
-                .join('\n');
-
-            const dedupPrompt = `${MEMORY_TIME_RULES}\n\nNew memory to add: "${trimmed}" ${memoryTemporalContext({ createdAt: new Date().toISOString(), metadata: options?.metadata })}
-
-Existing memories in the database:
-${candidateList}
-
-Is the new memory essentially a duplicate of any existing memory? Consider it a duplicate if ANY of these hold:
-- It carries the same core fact (even if worded differently).
-- It is a subset of an existing memory (the existing one already implies it) — adding it would be redundant.
-- It is a vaguer or noisier restatement of an existing, cleaner memory.
-
-It is NOT a duplicate if it adds a materially new fact, constraint, or detail not present in any existing memory.
-
-Respond with ONLY a JSON object:
-- If duplicate: {"isDuplicate": true, "reason": "brief explanation", "duplicateOf": <number>}
-- If not duplicate: {"isDuplicate": false}
-
-Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`;
-
-            try {
-                const dedupResult = await generateText({
-                    model: llmModel,
-                    messages: [{ role: 'user', content: dedupPrompt }],
-                });
-                console.log(`[Memory] Dedup LLM response: ${dedupResult.text}`);
-
-                const jsonMatch = dedupResult.text.match(/\{[\s\S]*\}/);
-                if (jsonMatch) {
-                    try {
-                        const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number };
-                        if (parsed.isDuplicate === true) {
-                            const idx = typeof parsed.duplicateOf === 'number' ? parsed.duplicateOf - 1 : -1;
-                            const dup = idx >= 0 ? candidates[idx] : undefined;
-                            const reason = parsed.reason || (dup ? `duplicate of #${idx + 1}` : 'LLM marked as duplicate');
-                            console.log(`[Memory] Skipping duplicate — ${reason}`);
-                            return {
-                                memory: null,
-                                skipped: true,
-                                reason,
-                                duplicateOf: dup ? { id: dup.id, content: dup.content, score: dup.score } : undefined,
-                            };
-                        }
-                    } catch {
-                        console.log('[Memory] Failed to parse dedup response, proceeding with add');
-                    }
-                }
-            } catch (err) {
-                console.error('[Memory] Dedup LLM call failed, proceeding with add:', err);
-            }
+        const dedup = await this.checkLLMDedup(trimmed, embedding, llmModel, options);
+        if (dedup.skipped) {
+            return {
+                memory: null,
+                skipped: true,
+                reason: dedup.reason,
+                duplicateOf: dedup.duplicateOf,
+            };
         }
 
         const memory = await this.addMemory(trimmed, embedding, options);
         return { memory, skipped: false };
+    }
+
+    // Atomically replace target memory IDs with a new memory in one SQLite
+    // transaction. If inserting the new memory fails (trigger, constraint,
+    // vector mismatch, etc.), the transaction rolls back and the target
+    // memories stay intact.
+    async replaceMemoryWithLLMDedup(
+        replaceIds: string[],
+        content: string,
+        embedding: number[],
+        llmModel: LanguageModel,
+        options?: AddMemoryWithDedupOptions
+    ): Promise<ReplaceMemoryWithDedupResult> {
+        if (!this.db || !this.sqlite) {
+            throw new Error('MemoryService not initialized');
+        }
+        const trimmed = content.trim();
+        if (!trimmed) {
+            return { memory: null, skipped: true, deletedIds: [], reason: 'empty content' };
+        }
+
+        const uniqueReplaceIds = [...new Set(replaceIds.filter(Boolean))];
+        const dedup = await this.checkLLMDedup(trimmed, embedding, llmModel, {
+            ...options,
+            excludeIds: [...new Set([...(options?.excludeIds ?? []), ...uniqueReplaceIds])],
+        });
+
+        const tx = this.sqlite.transaction((): ReplaceMemoryWithDedupResult => {
+            let skipInsert = false;
+            if (dedup.skipped) {
+                const checkIds = dedup.duplicateOf ? [dedup.duplicateOf.id] : dedup.survivingCandidateIds;
+                const existsStmt = this.sqlite!.prepare('SELECT 1 FROM memories WHERE id = ? LIMIT 1');
+                for (const id of checkIds) {
+                    if (existsStmt.get(id) !== undefined) {
+                        skipInsert = true;
+                        break;
+                    }
+                }
+            }
+
+            const memory = skipInsert ? null : this.insertMemorySync(trimmed, embedding, options);
+            const deletedIds: string[] = [];
+            for (const id of uniqueReplaceIds) {
+                if (this.deleteMemorySync(id)) {
+                    deletedIds.push(id);
+                }
+            }
+
+            if (skipInsert) {
+                return {
+                    memory: null,
+                    skipped: true,
+                    deletedIds,
+                    reason: dedup.reason,
+                    duplicateOf: dedup.duplicateOf,
+                };
+            }
+            return { memory, skipped: false, deletedIds };
+        });
+
+        return tx.immediate();
     }
 
     /**
@@ -1026,13 +1146,8 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
             throw new Error('MemoryService not initialized');
         }
 
-        // Delete from vector table first
-        this.sqlite.prepare('DELETE FROM memory_embeddings WHERE memory_id = ?').run(id);
-
-        // Delete from memories table
-        const result = this.db.delete(memories).where(eq(memories.id, id)).run();
-
-        return result.changes > 0;
+        const tx = this.sqlite.transaction(() => this.deleteMemorySync(id));
+        return tx.immediate();
     }
 
     // Delete all memories for a thread
@@ -1422,12 +1537,13 @@ export function formatMemoriesForContext(memories: MemoryWithScore[]): string {
 }
 
 // Type for parsed memory operation from LLM response
-export type MemoryOperation = 'add' | 'delete';
+export type MemoryOperation = 'add' | 'delete' | 'replace';
 
 export interface ParsedMemory {
     content: string;
     durability: 'permanent' | 'temporary';
     operation: MemoryOperation;
+    replaces?: string;
 }
 
 /**
@@ -1529,16 +1645,23 @@ ${MEMORY_TIME_RULES}
 - Important deadlines or time-sensitive commitments
 - Temporary life situations (e.g., "User is preparing for a job interview next month")
 
-### DELETE - Memories to remove
+### DELETE - Memories to remove (standalone forget)
 
-Detect explicit requests to forget:
+Detect explicit requests to forget with no replacement:
 - "Forget that I...", "Delete the memory about...", "Don't remember..."
-- "That's no longer true", "I was wrong about..."
-- Corrections that invalidate previous information
+- "That's no longer true", "I was wrong about..." (when no new fact replaces it)
 
 **For DELETE**: Use specific keywords to match stored memories:
 - "forget where I'm from" → "User is from" or "User's hometown"
 - "forget my job" → "User works as" or "User's occupation"
+
+### REPLACE - Corrections that update an existing memory
+
+When the user corrects, changes, or updates a previously stored fact or preference (e.g., "Actually I prefer green folders, not violet", "I moved from Beijing to Shanghai"):
+- Emit a single "operation": "replace" object instead of separate "delete" and "add" objects, so the old memory is removed only if the new memory is saved.
+- Set "replaces" to specific keywords describing the old memory to remove (same style as DELETE).
+- Set "content" to the new memory text and "durability" to "permanent" or "temporary".
+- Only use "replace" when the new memory directly supersedes the old one. If the user asks to forget one topic and separately mentions an unrelated new fact in the same turn, emit independent "delete" and "add" objects instead.
 
 ## What to Extract (for ADD)
 
@@ -1573,14 +1696,16 @@ Write each memory's content in the language the user writes in: when the user wr
 Respond with a JSON array of memory operation objects, or ["NO_MEMORY"] if nothing worth remembering.
 
 Each object should have:
-- "operation": either "add" or "delete"
-- "content": the memory text (for add) or description of memory to delete (for delete)
-- "durability": "permanent" or "temporary" (only required for "add" operation)
+- "operation": "add", "delete", or "replace"
+- "content": the memory text (for add/replace) or description of memory to delete (for delete)
+- "replaces": description of the old memory to remove (required for "replace" operation)
+- "durability": "permanent" or "temporary" (only required for "add" and "replace" operations)
 
 Example of GOOD memories:
 [
   {"operation": "add", "content": "User is a backend developer who prefers Go over Python", "durability": "permanent"},
-  {"operation": "add", "content": "User's name is Alex and works at a fintech startup", "durability": "permanent"}
+  {"operation": "add", "content": "User's name is Alex and works at a fintech startup", "durability": "permanent"},
+  {"operation": "replace", "replaces": "User prefers violet folders", "content": "User prefers green folders", "durability": "permanent"}
 ]
 
 Example of BAD memories (DO NOT create these):

@@ -19,6 +19,7 @@ package memories
 // Node's TypeError does, but with Go's message in the log.
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -135,26 +136,27 @@ var errNoMemoryModel = errors.New("no model to extract memories with")
 type extracted struct{ id, content string }
 
 type memoryOp struct {
-	content, durability, operation string
+	content, durability, operation, replaces string
 }
 
 // memoryRun is one extraction's state once the model is known.
 type memoryRun struct {
-	s        *Service
-	db       *sql.DB
-	pid, mid string
-	in       TurnMemory
-	userID   string
-	linked   []string
-	botID    string // the bot whose memories these are ("" = Alma's)
-	botDir   string // its memory folder, for people facts
-	scoped   bool   // ThreadBot is set: dedup against this agent's alone
-	guest    bool   // someone else than the owner speaks: the owner's memories stay
-	byWords  bool   // nothing can embed here: search by words, store the text
-	clock    func(time.Time) string
-	loc      *time.Location
-	created  []extracted
-	deleted  []extracted
+	s         *Service
+	db        *sql.DB
+	pid, mid  string
+	in        TurnMemory
+	userID    string
+	linked    []string
+	botID     string // the bot whose memories these are ("" = Alma's)
+	botDir    string // its memory folder, for people facts
+	scoped    bool   // ThreadBot is set: dedup against this agent's alone
+	guest     bool   // someone else than the owner speaks: the owner's memories stay
+	byWords   bool   // nothing can embed here: search by words, store the text
+	clock     func(time.Time) string
+	loc       *time.Location
+	created   []extracted
+	deleted   []extracted
+	preserved map[string]struct{} // targets kept after a failed replacement
 }
 
 // hostZoneName is a zone Go's tzdata reads as ICU does (threadshttp's
@@ -472,6 +474,14 @@ func (r *memoryRun) extract(ctx context.Context, conversation, ownerHint string,
 	}
 	anchors := memoryAnchors(recent)
 	for _, op := range ops {
+		if op.operation != "replace" || jsonx.TrimJS(op.content) == "" || strings.HasPrefix(jsonx.TrimJS(op.content), "PERSON:") {
+			continue
+		}
+		if err := r.replaceOp(ctx, op, anchors); err != nil {
+			log.Printf("[Memory] Error replacing memory: %v", err)
+		}
+	}
+	for _, op := range ops {
 		if isPerson(op) || op.operation != "add" || jsonx.TrimJS(op.content) == "" {
 			continue
 		}
@@ -510,16 +520,53 @@ func parseMemoryResponse(text string) []memoryOp {
 				continue
 			}
 			op := memoryOp{content: content, durability: "permanent", operation: "add"}
-			if v, _ := m.Get("operation"); v == "delete" {
-				op.operation = "delete"
-			}
+			rawOp, _ := m.Get("operation")
 			if v, _ := m.Get("durability"); v == "temporary" {
 				op.durability = "temporary"
+			}
+			switch rawOp {
+			case "delete":
+				op.operation = "delete"
+				op.durability = "permanent"
+			case "replace":
+				if jsonx.TrimJS(content) == "" {
+					continue
+				}
+				replaces := replacementTarget(m, true)
+				if replaces != "" {
+					op.operation = "replace"
+					op.replaces = replaces
+				}
+			default:
+				if replaces := replacementTarget(m, false); replaces != "" {
+					if jsonx.TrimJS(content) == "" {
+						continue
+					}
+					op.operation = "replace"
+					op.replaces = replaces
+				}
 			}
 			out = append(out, op)
 		}
 	}
 	return out
+}
+
+func replacementTarget(m *jsjson.Object, allowAliases bool) string {
+	keys := []string{"replaces"}
+	if allowAliases {
+		keys = append(keys, "oldContent", "target")
+	}
+	for _, k := range keys {
+		if v, ok := m.Get(k); ok {
+			if s, isStr := v.(string); isStr {
+				if trimmed := jsonx.TrimJS(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // embedVec is generateEmbedding(text, provider) as a query vector.
@@ -619,21 +666,31 @@ func durabilityTag(m *sleepMemory) (string, error) {
 	return "[permanent]", nil
 }
 
+func deleteMemoryTx(tx *sql.Tx, id string) (bool, error) {
+	if _, err := tx.Exec(`DELETE FROM memory_embeddings WHERE memory_id = ?`, id); err != nil {
+		return false, err
+	}
+	res, err := tx.Exec(`DELETE FROM "memories" WHERE "memories"."id" = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // deleteMemory is memoryService.deleteMemory.
 func (r *memoryRun) deleteMemory(ctx context.Context, id string) (bool, error) {
-	var n int64
-	err := writeTx(ctx, r.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`DELETE FROM memory_embeddings WHERE memory_id = ?`, id); err != nil {
-			return err
-		}
-		res, err := tx.Exec(`DELETE FROM "memories" WHERE "memories"."id" = ?`, id)
-		if err != nil {
-			return err
-		}
-		n, err = res.RowsAffected()
+	var deleted bool
+	var why error
+	err := writeTx(ctx, r.db, func(tx *sql.Tx) (err error) {
+		defer func() { why = err }()
+		deleted, err = deleteMemoryTx(tx, id)
 		return err
 	})
-	return n > 0, err
+	if err != nil {
+		return false, cmp.Or(why, err)
+	}
+	return deleted, nil
 }
 
 var indexSpan = lazyre.New(`\[[\d,` + jsSpace + `]*\]`)
@@ -641,52 +698,69 @@ var indexSpan = lazyre.New(`\[[\d,` + jsSpace + `]*\]`)
 // jsSpace is JavaScript's \s inside a character class.
 const jsSpace = `\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
 
-func (r *memoryRun) deleteOp(ctx context.Context, op memoryOp) error {
-	candidates, err := r.deletable(ctx, jsonx.TrimJS(op.content), 10, 0)
+func (r *memoryRun) selectDeleteTargets(ctx context.Context, query string) ([]extracted, error) {
+	candidates, err := r.deletable(ctx, jsonx.TrimJS(query), 10, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(candidates) == 0 {
 		log.Print("[Memory] No candidate memories found")
-		return nil
+		return nil, nil
 	}
 	lines := make([]string, len(candidates))
 	for i, m := range candidates {
 		tag, err := durabilityTag(m)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		lines[i] = strconv.Itoa(i+1) + ". " + tag + " " + m.content
 	}
-	prompt := "The user wants to delete memories about: \"" + op.content + "\"\n\nHere are the candidate memories from the database:\n" + strings.Join(lines, "\n") +
+	prompt := "The user wants to delete memories about: \"" + query + "\"\n\nHere are the candidate memories from the database:\n" + strings.Join(lines, "\n") +
 		"\n\nWhich memories should be deleted? Respond with ONLY a JSON array of the numbers (1-indexed) of memories that should be deleted.\nIf none should be deleted, respond with [].\nExample response: [1, 3, 5] or []\n\nBe precise - only select memories that truly match what the user wants to delete."
 	text, err := r.prompt(ctx, prompt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	log.Printf("[Memory] LLM judgment response: %s", text)
 	span := indexSpan.FindString(text)
 	if span == "" {
 		log.Print("[Memory] Could not parse LLM judgment response")
-		return nil
+		return nil, nil
 	}
 	v, err := jsonx.Parse([]byte(span))
 	if err != nil {
 		log.Print("[Memory] Failed to parse indices from LLM response")
-		return nil
+		return nil, nil
 	}
+	seen := make(map[string]struct{})
+	var targets []extracted
 	for _, x := range v.([]any) {
 		f, _ := x.(float64)
 		if f < 1 || f > float64(len(candidates)) || f != math.Trunc(f) {
 			continue // candidates[idx - 1] is undefined
 		}
 		c := candidates[int(f)-1]
+		if _, dup := seen[c.id]; dup {
+			continue
+		}
+		seen[c.id] = struct{}{}
+		targets = append(targets, extracted{c.id, c.content})
+	}
+	return targets, nil
+}
+
+func (r *memoryRun) deleteOp(ctx context.Context, op memoryOp) error {
+	targets, err := r.selectDeleteTargets(ctx, op.content)
+	if err != nil {
+		return err
+	}
+	for _, c := range targets {
 		ok, err := r.deleteMemory(ctx, c.id)
 		if err != nil {
 			return err
 		}
 		if ok {
-			r.deleted = append(r.deleted, extracted{c.id, c.content})
+			r.deleted = append(r.deleted, c)
 		}
 	}
 	return nil
@@ -807,6 +881,177 @@ func memoryAnchors(msgs []TurnMessage) []any {
 
 var objectSpan = lazyre.New(`\{[\s\S]*\}`)
 
+type dedupDecision struct {
+	emb          *nodebridge.MemoryEmbedding
+	isDuplicate  bool
+	dupID        string
+	survivingIDs []string
+}
+
+func (r *memoryRun) checkAddDedup(ctx context.Context, trimmed string, meta *jsonx.Object, exclude map[string]struct{}) (dedupDecision, error) {
+	// With screen activity's memories kept out of chats, one of them must
+	// not stand in for what this chat learned.
+	limit := int64(5 + len(exclude))
+	emb, rawCandidates, err := r.find(ctx, trimmed, limit, 0.3, !activityInChats(r.db))
+	if err != nil {
+		return dedupDecision{}, err
+	}
+	var candidates []*sleepMemory
+	for _, m := range rawCandidates {
+		if _, skip := exclude[m.id]; skip {
+			continue
+		}
+		candidates = append(candidates, m)
+		if len(candidates) == 5 {
+			break
+		}
+	}
+	dec := dedupDecision{emb: emb}
+	if len(candidates) == 0 {
+		return dec, nil
+	}
+	lines := make([]string, len(candidates))
+	dec.survivingIDs = make([]string, len(candidates))
+	for i, m := range candidates {
+		tag, err := durabilityTag(m)
+		if err != nil {
+			return dedupDecision{}, err
+		}
+		lines[i] = strconv.Itoa(i+1) + ". " + tag + " " + m.content + " " + memoryTemporalContext(m)
+		dec.survivingIDs[i] = m.id
+	}
+	self := &sleepMemory{createdAt: dbrow.Now(), metadata: meta}
+	prompt := memoryTimeRules + "\n\nNew memory to add: \"" + trimmed + "\" " + memoryTemporalContext(self) + "\n\nExisting memories in the database:\n" + strings.Join(lines, "\n") + dedupTail
+	text, err := r.prompt(ctx, prompt)
+	if err != nil {
+		log.Printf("[Memory] Dedup LLM call failed, proceeding with add: %v", err)
+		return dec, nil
+	}
+	if span := objectSpan.FindString(text); span != "" {
+		v, err := jsonx.Parse([]byte(span))
+		if err != nil {
+			log.Print("[Memory] Failed to parse dedup response, proceeding with add")
+		} else if o, ok := jsonx.AsObject(v); ok && o.Val("isDuplicate") == true {
+			log.Print("[Memory] Skipping duplicate")
+			dec.isDuplicate = true
+			if f, ok := o.Val("duplicateOf").(float64); ok && f >= 1 && f <= float64(len(candidates)) && f == math.Trunc(f) {
+				dec.dupID = candidates[int(f)-1].id
+			}
+			return dec, nil
+		}
+	}
+	return dec, nil
+}
+
+func (r *memoryRun) markPreserved(targets []extracted) {
+	if len(targets) == 0 {
+		return
+	}
+	if r.preserved == nil {
+		r.preserved = make(map[string]struct{}, len(targets))
+	}
+	for _, t := range targets {
+		r.preserved[t.id] = struct{}{}
+	}
+}
+
+func memoryExistsTx(tx *sql.Tx, id string) (bool, error) {
+	var one int
+	err := tx.QueryRow(`SELECT 1 FROM "memories" WHERE "id" = ? LIMIT 1`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// replaceOp resolves the old memories to replace without deleting them yet,
+// prepares the replacement, and commits insert + delete in one SQLite
+// transaction so a failed insert leaves the old memory intact.
+func (r *memoryRun) replaceOp(ctx context.Context, op memoryOp, anchors []any) error {
+	trimmed := jsonx.TrimJS(op.content)
+	replaces := jsonx.TrimJS(op.replaces)
+	if trimmed == "" {
+		return nil
+	}
+	if replaces == "" {
+		return r.addOp(ctx, memoryOp{content: op.content, durability: op.durability, operation: "add"}, anchors)
+	}
+	targets, err := r.selectDeleteTargets(ctx, replaces)
+	if err != nil {
+		return err
+	}
+	exclude := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		exclude[t.id] = struct{}{}
+	}
+	meta := jsonx.NewObject()
+	meta.Set("source", "auto")
+	meta.Set("tags", []any{"conversation-summary"})
+	meta.Set("durability", op.durability)
+	meta.Set("originAnchors", anchors)
+	dec, err := r.checkAddDedup(ctx, trimmed, meta, exclude)
+	if err != nil {
+		r.markPreserved(targets)
+		return err
+	}
+	var row *jsonx.Object
+	var removed []extracted
+	var why error
+	err = writeTx(ctx, r.db, func(tx *sql.Tx) (err error) {
+		defer func() { why = err }()
+		row = nil
+		removed = removed[:0]
+		skipInsert := false
+		if dec.isDuplicate {
+			checkIDs := dec.survivingIDs
+			if dec.dupID != "" {
+				checkIDs = []string{dec.dupID}
+			}
+			for _, id := range checkIDs {
+				exists, err := memoryExistsTx(tx, id)
+				if err != nil {
+					return err
+				}
+				if exists {
+					skipInsert = true
+					break
+				}
+			}
+		}
+		if !skipInsert {
+			if r.botID != "" {
+				meta.Set("botId", r.botID)
+			}
+			row, err = insertMemory(tx, trimmed, dec.emb, addOpts{threadID: r.in.ThreadID, messageID: r.in.MessageID, userID: r.userID, metadata: meta})
+			if err != nil {
+				return err
+			}
+		}
+		for _, target := range targets {
+			ok, err := deleteMemoryTx(tx, target.id)
+			if err != nil {
+				return err
+			}
+			if ok {
+				removed = append(removed, target)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		r.markPreserved(targets)
+		return cmp.Or(why, err)
+	}
+	if row != nil {
+		id, _ := row.Val("id").(string)
+		content, _ := row.Val("content").(string)
+		r.created = append(r.created, extracted{id, content})
+		log.Printf("[Memory] Stored new memory [%s]", op.durability)
+	}
+	r.deleted = append(r.deleted, removed...)
+	return nil
+}
+
 // addOp is the ADD branch: generateEmbedding, then addMemoryWithLLMDedup.
 func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error {
 	trimmed := jsonx.TrimJS(op.content)
@@ -815,46 +1060,25 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 	meta.Set("tags", []any{"conversation-summary"})
 	meta.Set("durability", op.durability)
 	meta.Set("originAnchors", anchors)
-	// With screen activity's memories kept out of chats, one of them must
-	// not stand in for what this chat learned.
-	emb, candidates, err := r.find(ctx, trimmed, 5, 0.3, !activityInChats(r.db))
+	dec, err := r.checkAddDedup(ctx, trimmed, meta, nil)
 	if err != nil {
 		return err
 	}
-	if len(candidates) > 0 {
-		lines := make([]string, len(candidates))
-		for i, m := range candidates {
-			tag, err := durabilityTag(m)
-			if err != nil {
-				return err
-			}
-			lines[i] = strconv.Itoa(i+1) + ". " + tag + " " + m.content + " " + memoryTemporalContext(m)
-		}
-		self := &sleepMemory{createdAt: dbrow.Now(), metadata: meta}
-		prompt := memoryTimeRules + "\n\nNew memory to add: \"" + trimmed + "\" " + memoryTemporalContext(self) + "\n\nExisting memories in the database:\n" + strings.Join(lines, "\n") + dedupTail
-		text, err := r.prompt(ctx, prompt)
-		if err != nil {
-			log.Printf("[Memory] Dedup LLM call failed, proceeding with add: %v", err)
-		} else if span := objectSpan.FindString(text); span != "" {
-			v, err := jsonx.Parse([]byte(span))
-			if err != nil {
-				log.Print("[Memory] Failed to parse dedup response, proceeding with add")
-			} else if o, ok := jsonx.AsObject(v); ok && o.Val("isDuplicate") == true {
-				log.Print("[Memory] Skipping duplicate")
-				return nil
-			}
-		}
+	if dec.isDuplicate {
+		return nil
 	}
 	var row *jsonx.Object
+	var why error
 	err = writeTx(ctx, r.db, func(tx *sql.Tx) (err error) {
+		defer func() { why = err }()
 		if r.botID != "" {
 			meta.Set("botId", r.botID)
 		}
-		row, err = insertMemory(tx, trimmed, emb, addOpts{threadID: r.in.ThreadID, messageID: r.in.MessageID, userID: r.userID, metadata: meta})
+		row, err = insertMemory(tx, trimmed, dec.emb, addOpts{threadID: r.in.ThreadID, messageID: r.in.MessageID, userID: r.userID, metadata: meta})
 		return err
 	})
 	if err != nil {
-		return err
+		return cmp.Or(why, err)
 	}
 	id, _ := row.Val("id").(string)
 	content, _ := row.Val("content").(string)
@@ -894,6 +1118,9 @@ func (r *memoryRun) cleanup(ctx context.Context, conversation string) error {
 	}
 	var temporary []*sleepMemory
 	for _, m := range related {
+		if _, keep := r.preserved[m.id]; keep {
+			continue
+		}
 		tag, err := durabilityTag(m)
 		if err != nil {
 			return err

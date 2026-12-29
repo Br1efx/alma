@@ -16,12 +16,18 @@ func TestParseMemoryResponse(t *testing.T) {
 		{"nothing here", nil},
 		{`["NO_MEMORY"]`, nil},
 		{"```json\n[\"likes tea\", {\"content\": \"meeting at 3\", \"durability\": \"temporary\"}]\n```", []memoryOp{
-			{"likes tea", "permanent", "add"},
-			{"meeting at 3", "temporary", "add"},
+			{content: "likes tea", durability: "permanent", operation: "add"},
+			{content: "meeting at 3", durability: "temporary", operation: "add"},
 		}},
 		{`[{"content": "old job", "operation": "delete"}, {"content": "NO_MEMORY"}, {"content": 7}, null, 3, {"content": "x", "operation": "ADD", "durability": "TEMPORARY"}]`, []memoryOp{
-			{"old job", "permanent", "delete"},
-			{"x", "permanent", "add"},
+			{content: "old job", durability: "permanent", operation: "delete"},
+			{content: "x", durability: "permanent", operation: "add"},
+		}},
+		{`[{"operation": "replace", "replaces": "violet folders", "content": "I prefer green folders.", "durability": "permanent"}, {"operation": "add", "replaces": "old desk", "content": "new desk", "durability": "temporary"}, {"operation": "replace", "oldContent": "old city", "content": "new city"}, {"operation": "replace", "content": "just add"}, {"operation": "replace", "replaces": "keep me", "content": "   "}, {"operation": "replace", "replaces": "keep me", "content": "NO_MEMORY"}]`, []memoryOp{
+			{content: "I prefer green folders.", durability: "permanent", operation: "replace", replaces: "violet folders"},
+			{content: "new desk", durability: "temporary", operation: "replace", replaces: "old desk"},
+			{content: "new city", durability: "permanent", operation: "replace", replaces: "old city"},
+			{content: "just add", durability: "permanent", operation: "add"},
 		}},
 		{`{"content": "not an array"}`, nil},
 	}

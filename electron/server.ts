@@ -234,11 +234,11 @@ import {
     memoryLanguageLine,
     memoriesLanguage,
     TEMPORARY_MEMORY_CLEANUP_PROMPT,
-    type ParsedMemory,
 } from './memory-service';
+import { applyMemoryOperations, resolveMemoryOperations } from './memory-extraction';
 import { LAYER3_MERGE_SYSTEM_PROMPT, memorySleepService } from './memory-sleep-service';
 import { localEmbeddingService } from './local-embedding-service';
-import type { MemoryMetadata, MemoryDurability, MCPServerConfigData } from './database-schema';
+import type { MemoryMetadata, MCPServerConfigData } from './database-schema';
 import { isMCPStdioConfig, isMCPRemoteConfig, getEmbeddingSdkType, type MCPRemoteConfigData, type MCPStdioConfigData } from './database-schema';
 import { getShellInfo, configureWindowsShellPreference, configureTerminalShell, isPwsh, getInteractiveShell, getTerminalShell } from './shellDetector';
 import { terminalEnv } from './terminalEnv';
@@ -27653,206 +27653,36 @@ Do NOT include any explanation, just output the title directly.${
             // Parse the response
             const responseText = result.text.trim();
             console.log(`[Memory] LLM response: ${responseText}`);
-            let memoryOperations: ParsedMemory[] = [];
-
-            // Best effort JSON array parsing - supports new format with operations
-            const parseMemoryResponse = (text: string): ParsedMemory[] => {
-                // Extract JSON array from text (handles markdown code blocks, surrounding text, etc.)
-                const arrayMatch = text.match(/\[[\s\S]*\]/);
-                if (!arrayMatch) return [];
-
-                try {
-                    const parsed = bestEffortJsonParse(arrayMatch[0]);
-                    if (Array.isArray(parsed)) {
-                        return parsed
-                            .filter(m => {
-                                // Filter out NO_MEMORY entries
-                                if (typeof m === 'string') return m !== 'NO_MEMORY';
-                                if (typeof m === 'object' && m !== null) return m.content !== 'NO_MEMORY';
-                                return false;
-                            })
-                            .map(m => {
-                                // Handle both new format (object with operation) and legacy format (string or object without operation)
-                                if (typeof m === 'string') {
-                                    return { content: m, durability: 'permanent' as const, operation: 'add' as const };
-                                }
-                                if (typeof m === 'object' && m !== null && typeof m.content === 'string') {
-                                    const operation = m.operation === 'delete' ? 'delete' : 'add';
-                                    const durability: MemoryDurability = m.durability === 'temporary' ? 'temporary' : 'permanent';
-                                    return { content: m.content, durability, operation } as ParsedMemory;
-                                }
-                                return null;
-                            })
-                            .filter((m): m is ParsedMemory => m !== null);
-                    }
-                } catch {
-                    // Not valid JSON
-                }
-                return [];
-            };
-
-            const parsed = parseMemoryResponse(responseText);
-            console.log(`[Memory] Parsed operations: ${parsed.length}, operations: ${JSON.stringify(parsed)}`);
-            if (parsed.length > 0) {
-                memoryOperations = parsed;
-            } else if (!responseText.includes('NO_MEMORY') && !responseText.includes('[')) {
-                // Fallback: use as single memory only if it doesn't look like a failed JSON array
-                memoryOperations = [{ content: responseText, durability: 'permanent', operation: 'add' }];
-            }
+            const memoryOperations = resolveMemoryOperations(responseText);
             console.log(`[Memory] Final memory operations: ${memoryOperations.length}`);
 
-            // Process DELETE operations first using a two-stage approach:
-            // 1. Vector search to get candidate memories
-            // 2. LLM to determine which candidates should actually be deleted
-            for (const op of memoryOperations.filter(m => m.operation === 'delete')) {
-                if (op.content.trim().length === 0) continue;
-
-                try {
-                    console.log(`[Memory] Processing DELETE: "${op.content}"`);
-                    // Stage 1: Vector search to get candidate memories
-                    const queryEmbedding = await memoryService.generateEmbedding(op.content.trim(), embeddingProvider);
-                    const candidates = await memoryService.searchMemories(queryEmbedding, {
-                        limit: 10,
-                        threshold: 0, // Get top candidates regardless of score
-                        userIds: memoryLinkedIds,
-                        ownOnly: memoryGuest,
-                    });
-
-                    if (candidates.length === 0) {
-                        console.log('[Memory] No candidate memories found');
-                        continue;
-                    }
-
-                    console.log(`[Memory] Found ${candidates.length} candidate memories`);
-                    candidates.forEach((m, i) => {
-                        console.log(`[Memory]   ${i + 1}. score=${m.score.toFixed(3)}: "${m.content.substring(0, 60)}..."`);
-                    });
-
-                    // Stage 2: Use LLM to determine which memories should be deleted
-                    const candidateList = candidates
-                        .map((m, i) => {
-                            const meta = m.metadata as MemoryMetadata;
-                            const durability = meta.durability === 'temporary' ? '[temporary]' : '[permanent]';
-                            return `${i + 1}. ${durability} ${m.content}`;
-                        })
-                        .join('\n');
-                    const deleteJudgmentPrompt = `The user wants to delete memories about: "${op.content}"
-
-Here are the candidate memories from the database:
-${candidateList}
-
-Which memories should be deleted? Respond with ONLY a JSON array of the numbers (1-indexed) of memories that should be deleted.
-If none should be deleted, respond with [].
-Example response: [1, 3, 5] or []
-
-Be precise - only select memories that truly match what the user wants to delete.`;
-
-                    const judgmentResult = await generateText({
-                        model: aiModel,
-                        messages: [{ role: 'user', content: deleteJudgmentPrompt }],
-                    });
-
-                    console.log(`[Memory] LLM judgment response: ${judgmentResult.text}`);
-
-                    // Parse the LLM response to get indices
-                    const indexMatch = judgmentResult.text.match(/\[[\d,\s]*\]/);
-                    if (!indexMatch) {
-                        console.log('[Memory] Could not parse LLM judgment response');
-                        continue;
-                    }
-
-                    let indicesToDelete: number[] = [];
-                    try {
-                        indicesToDelete = JSON.parse(indexMatch[0]);
-                    } catch {
-                        console.log('[Memory] Failed to parse indices from LLM response');
-                        continue;
-                    }
-
-                    console.log(`[Memory] LLM selected indices to delete: ${indicesToDelete.join(', ')}`);
-
-                    // Delete the selected memories
-                    for (const idx of indicesToDelete) {
-                        const candidate = candidates[idx - 1]; // Convert to 0-indexed
-                        if (!candidate) continue;
-
-                        const success = memoryService.deleteMemory(candidate.id);
-                        if (success) {
-                            deletedMemories.push({ id: candidate.id, content: candidate.content });
-                            console.log(`[Memory] Deleted memory: "${candidate.content.substring(0, 50)}..."`);
-                        }
-                    }
-                } catch (error) {
-                    console.error('[Memory] Error processing delete operation:', error);
-                }
-            }
-
-            // Route PERSON: entries to people profiles instead of memory store
-            const personOps = memoryOperations.filter(m => m.operation === 'add' && m.content.trim().startsWith('PERSON:'));
-            const regularOps = memoryOperations.filter(m => !(m.operation === 'add' && m.content.trim().startsWith('PERSON:')));
-
-            for (const op of personOps) {
-                try {
-                    // Parse "PERSON:Name: fact" format
-                    const match = op.content.trim().match(/^PERSON:([^:]+):\s*(.+)$/s);
-                    if (!match) continue;
-                    const [, personName, fact] = match;
-                    const safeName = personName.trim();
-                    const safeFact = fact.trim();
-                    if (!safeName || !safeFact) continue;
-
-                    // Use alma people append to add the fact
-                    const { execFile } = await import('child_process');
-                    const { promisify } = await import('util');
-                    await promisify(execFile)('alma', ['people', 'append', safeName, safeFact.replace(/\n/g, ' ')], {
-                        timeout: 5000,
-                        env: { ...process.env, PATH: `${process.env.HOME}/.local/bin:/usr/local/bin:/opt/homebrew/bin:${process.env.PATH}` },
-                        windowsHide: true,
-                    });
-                    console.log(`[Memory] Routed to people profile: ${safeName} → "${safeFact.substring(0, 60)}..."`);
-                } catch (err) {
-                    console.error('[Memory] Failed to route PERSON entry:', err);
-                }
-            }
-
-            // Process ADD operations with LLM-based deduplication
-            for (const op of regularOps.filter(m => m.operation === 'add')) {
-                if (op.content.trim().length === 0) continue;
-
-                try {
-                    console.log(`[Memory] Processing ADD: "${op.content.substring(0, 50)}..."`);
-                    const embedding = await memoryService.generateEmbedding(op.content.trim(), embeddingProvider);
-
-                    console.log(
-                        `[ToolModel] Starting deduplication check with model: ${toolModelResult.model} (auto-detected: ${toolModelResult.isAutoDetected})`
-                    );
-                    const { memory, skipped } = await memoryService.addMemoryWithLLMDedup(op.content.trim(), embedding, aiModel, {
-                        threadId,
-                        messageId: assistantMessageId,
-                        userId: memoryUserId,
-                        userIds: memoryLinkedIds,
-                        metadata: {
-                            source: 'auto',
-                            tags: ['conversation-summary'],
-                            durability: op.durability,
-                            originAnchors: memoryAnchorsFromMessages(recentMessages),
-                        },
-                    });
-
-                    if (skipped || !memory) {
-                        continue;
-                    }
-
-                    createdMemories.push({ id: memory.id, content: memory.content });
-                    const durabilityLabel = op.durability === 'temporary' ? '[temporary]' : '[permanent]';
-                    console.log(`[Memory] Stored new memory ${durabilityLabel}: ${op.content.substring(0, 50)}...`);
-                } catch (error) {
-                    console.error('[Memory] Error storing memory:', error);
-                }
-            }
+            const applied = await applyMemoryOperations({
+                operations: memoryOperations,
+                memoryService,
+                aiModel,
+                embeddingProvider,
+                threadId,
+                messageId: assistantMessageId,
+                userId: memoryUserId,
+                userIds: memoryLinkedIds,
+                ownOnly: memoryGuest,
+                originAnchors: memoryAnchorsFromMessages(recentMessages),
+                toolModelLabel: toolModelResult.model,
+                isAutoDetected: toolModelResult.isAutoDetected,
+            });
+            createdMemories.push(...applied.created);
+            deletedMemories.push(...applied.deleted);
 
             // Cleanup outdated temporary memories based on conversation context
-            await this.cleanupTemporaryMemories(conversationText, aiModel, embeddingProvider, deletedMemories, memoryLinkedIds, memoryGuest);
+            await this.cleanupTemporaryMemories(
+                conversationText,
+                aiModel,
+                embeddingProvider,
+                deletedMemories,
+                memoryLinkedIds,
+                memoryGuest,
+                applied.preservedIds
+            );
         } catch (error) {
             console.error('[Memory] Error summarizing and storing memories:', error);
         }
@@ -27869,7 +27699,8 @@ Be precise - only select memories that truly match what the user wants to delete
         embeddingProvider: EmbeddingProvider,
         deletedMemories: Array<{ id: string; content: string }>,
         memoryLinkedIds?: string[],
-        memoryGuest = false
+        memoryGuest = false,
+        preservedIds?: Set<string>
     ): Promise<void> {
         try {
             // Generate embedding for the conversation to find related temporary memories
@@ -27883,8 +27714,9 @@ Be precise - only select memories that truly match what the user wants to delete
                 ownOnly: memoryGuest,
             });
 
-            // Filter to only temporary memories
+            // Filter to only temporary memories (skip any preserved by a failed replace this turn)
             const relatedTemporaryMemories = relatedMemories.filter(m => {
+                if (preservedIds?.has(m.id)) return false;
                 const meta = m.metadata as MemoryMetadata;
                 return meta.durability === 'temporary';
             });
