@@ -211,9 +211,10 @@ type cmpAtt struct {
 	filePath  string // non-image files on disk
 	thumb     ui.ImageSource
 	uploading bool
-	failed    bool       // ux_attretry.go: its upload failed; the chip retries it
-	retry     func()     // ux_attretry.go
-	slices    []cmpSlice // a long image's parts, sent in its place (d1_image_slices.go)
+	failed    bool        // ux_attretry.go: its upload failed; the chip retries it
+	retry     func()      // ux_attretry.go
+	slices    []cmpSlice  // a long image's parts, sent in its place (d1_image_slices.go)
+	anno      *cmpAttAnno // cmp_draft_annotate.go: non-destructive draft annotations
 }
 
 // cmpSlice is one uploaded part of a long image: one chip, several images.
@@ -1032,6 +1033,7 @@ func (a *App) cmpSubmit(key, text string) bool {
 	if (strings.TrimSpace(text) == "" && len(atts) == 0 && len(picks) == 0 && !a.x1QuoteFor(key)) || a.pickModel() == "" {
 		return false
 	}
+	rawDraft := text
 	delete(a.cmp.picks, key)
 	text = a.cmpRefMaterialize(key, text)
 	if a.x1QuoteFor(key) {
@@ -1044,30 +1046,43 @@ func (a *App) cmpSubmit(key, text string) bool {
 	a.artMentionsAfterSend() // p2: tabsAfterSend, only pins survive a send
 	atts = a.cmpTakeReadyAtts(key, true)
 	text = a.asInject(text, atts) // hidden <appshot> blocks (as_composer.go)
-	a.n3aReplyTake(key)           // n3a_state.go: the pending reply rides this turn
+	steer := a.cmpFollowUpSteers()
+	bg := a.cmp.bgOnce
+	if cmpHasAnnotatedAtts(atts) {
+		a.cmpSubmitWithAnnotatedAtts(key, text, rawDraft, atts, steer, bg)
+		return true
+	}
+	a.n3aReplyTake(key) // n3a_state.go: the pending reply rides this turn
+	a.cmpDispatchSend(key, text, atts, steer, bg)
+	return true
+}
+
+func (a *App) cmpDispatchSend(key, text string, atts []*cmpAtt, steer, bg bool) {
 	// A bot room has no one turn to steer or wait behind: its members
 	// think at once and every one of them reads a new message, so it goes
 	// straight out (server-go/internal/bots/room_lanes.go).
 	if key != "" && a.botRoomFor(key) != nil {
 		a.cmpSend(key, "generate_response", text, atts, nil)
-		return true
+		return
 	}
 	// c2: QuickChat steers the running turn; elsewhere the follow-up
 	// setting picks, and ⌘↩ does the other
-	if key != "" && a.generating[key] && a.cmpFollowUpSteers() {
+	if key != "" && a.generating[key] && steer {
 		a.cmpSend(key, "steer_generation", text, atts, nil)
-		return true
+		return
 	}
 	if key != "" && (a.generating[key] || a.cmpCompacting(key)) {
 		a.cmpEnqueue(key, text, atts)
-		return true
+		return
 	}
 	if key == "" {
+		prevBG := a.cmp.bgOnce
+		a.cmp.bgOnce = bg
 		a.cmpCreateAndSend(strings.TrimSpace(text), atts)
-		return true
+		a.cmp.bgOnce = prevBG
+		return
 	}
 	a.cmpSend(key, "generate_response", text, atts, nil)
-	return true
 }
 
 // cmpFollowUpSteers reports whether a submit while a reply runs steers

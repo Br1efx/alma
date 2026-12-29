@@ -447,7 +447,8 @@ func (a *App) cmpAttChip(c *ui.Context, p *theme.Palette, key string, at *cmpAtt
 			} else if at.thumb != nil {
 				ui.Box(c).Size(32.5, 32.5).Shrink(0).Children(func() {
 					ui.Image(c, at.thumb).Size(32.5, 32.5).Radius(cmpRadiusLg)
-					a.asChipBadge(c, p, at) // the Appshot's source-app icon (as_composer.go)
+					a.asChipBadge(c, p, at)     // the Appshot's source-app icon (as_composer.go)
+					a.cmpAttAnnoBadge(c, p, at) // cmp_draft_annotate.go: annotated indicator
 				})
 			} else {
 				ui.Box(c).Size(32.5, 32.5).Radius(cmpRadiusLg).Shrink(0).Background(ui.Hex("#b38094")).Justify(ui.Center).AlignItems(ui.Center).Children(func() {

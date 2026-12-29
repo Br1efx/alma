@@ -5,10 +5,11 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 )
 
-// gwAnnoT picks the herdr wording (AnnotateDialog, herdr.annotate.*) when
-// the image being marked is a herdr chat's, else the thread's.
+// gwAnnoT picks the neutral annotation wording (herdr.annotate.*) when
+// the image being marked is a herdr chat's or a composer draft, else the
+// thread image-edit wording.
 func gwAnnoT(an *gwAnno, herdrKey, herdrFallback, key, fallback string) string {
-	if an != nil && an.herdr {
+	if an != nil && (an.herdr || an.draft) {
 		return i18n.T(herdrKey, herdrFallback)
 	}
 	return i18n.T(key, fallback)

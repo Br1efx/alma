@@ -62,6 +62,9 @@ type gwLb struct {
 	// between images when stepping with arrows or the filename pill bar.
 	slideDir int
 	slideGen int
+
+	// draft: non-nil when opened from composer draft attachments (ux25AttOpen).
+	draft *gwLbDraft
 }
 
 // gwOpenLightbox opens the Lightbox window on images at index, for any
@@ -86,6 +89,7 @@ func (a *App) gwOpenLightboxFull(images []api.GwImage, index, total int, hasMore
 	lb := &a.gw().lb
 	lb.gen++
 	lb.fromGallery = false
+	lb.draft = nil
 	lb.images = append([]api.GwImage(nil), images...)
 	lb.total = max(total, len(images))
 	lb.hasMore = hasMore
@@ -118,6 +122,7 @@ func (a *App) gwOpenLightboxFull(images []api.GwImage, index, total int, hasMore
 					lb.images = nil
 					lb.anno = nil
 					lb.annotate = false
+					lb.draft = nil
 					a.gwKeepFull()
 				}
 			})
@@ -271,10 +276,11 @@ func (a *App) gwLightboxView(c *ui.Context) {
 	case pic != nil && pic.failed:
 		loadErr = "Failed to load image"
 	}
-	canAnnotate := (cur.ThreadID != "" || a.hdcLbChat(cur)) && pic != nil && pic.src != nil && loadErr == ""
+	_, draftAtt := a.gwLbDraftAtt(lb)
+	canAnnotate := (cur.ThreadID != "" || a.hdcLbChat(cur) || draftAtt != nil) && pic != nil && pic.src != nil && loadErr == ""
 	if lb.annotate && canAnnotate {
 		if lb.anno == nil || lb.anno.url != u {
-			lb.anno = gwNewAnno(u, pic)
+			lb.anno = a.gwStartAnno(lb, u, pic)
 		}
 		root.Children(func() { a.gwAnnotateView(c, p, lb, cur) })
 		return
@@ -328,7 +334,10 @@ func (a *App) gwLightboxView(c *ui.Context) {
 			})
 			ui.Spacer(c)
 			ui.Row(c).Gap(6.5).AlignItems(ui.Center).Shrink(0).Children(func() {
-				annoLabel, annoTitle := gwLbAnnoLabels(a.hdcLbChat(cur))
+				annoLabel, annoTitle := gwLbAnnoLabels(a.hdcLbChat(cur) || draftAtt != nil)
+				if draftAtt != nil && draftAtt.anno != nil && len(draftAtt.anno.regions) > 0 {
+					annoLabel += " (" + strconv.Itoa(len(draftAtt.anno.regions)) + ")"
+				}
 				if canAnnotate && gwLbTextButton(c.Key("gw-lb-anno"), gwiWand2, annoLabel, annoTitle) {
 					lb.annotate = true
 					lb.annoDirect = false
@@ -568,6 +577,11 @@ func (a *App) gwLbArea(c *ui.Context, pic *gwPic, loadErr string) {
 				if sc != 1 || x != 0 || y != 0 || slideX != 0 {
 					stage.Translate(x+slideX, y).Scale(sc, sc)
 				}
+				_, draftAtt := a.gwLbDraftAtt(lb)
+				var draftAnno *cmpAttAnno
+				if draftAtt != nil && draftAtt.anno != nil && len(draftAtt.anno.regions) > 0 {
+					draftAnno = draftAtt.anno
+				}
 				stage.Children(func() {
 					img := movingImage(c, pic.src, pic.play).Size(pic.w*s, pic.h*s).Fit(ui.Contain).Radius(10)
 					cur := ui.CursorGrab
@@ -575,6 +589,11 @@ func (a *App) gwLbArea(c *ui.Context, pic *gwPic, loadErr string) {
 						cur = ui.CursorGrabbing
 					}
 					img.Cursor(cur)
+					if draftAnno != nil {
+						ui.Box(c.Key("gw-lb-marks")).Absolute().Left(0).Top(0).Size(pic.w*s, pic.h*s).PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
+							gwLbDrawDraftMarks(pt, r, draftAnno)
+						})
+					}
 				})
 			}
 		}

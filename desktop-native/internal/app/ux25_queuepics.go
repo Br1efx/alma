@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
@@ -21,8 +22,45 @@ func ux25AttViewable(at *cmpAtt) bool {
 	return strings.HasPrefix(at.mediaType, "image/") && !at.uploading && at.dataURL != "" && !strings.HasPrefix(at.dataURL, "data:text")
 }
 
-// ux25AttOpen opens at in the lightbox.
+// ux25DraftSet collects all viewable draft images in key's composer and the
+// index of target among them. Returns nil when target is not a draft in key
+// (for example, a queued message thumbnail).
+func (a *App) ux25DraftSet(key string, target *cmpAtt) (imgs []api.GwImage, attIDs []string, idx int) {
+	idx = -1
+	for _, x := range a.cmp.atts[key] {
+		if !ux25AttViewable(x) {
+			continue
+		}
+		if x == target {
+			idx = len(imgs)
+		}
+		imgs = append(imgs, api.GwImage{
+			ID:        x.id,
+			URL:       x.dataURL,
+			Filename:  x.name,
+			MediaType: x.mediaType,
+			ThreadID:  key,
+		})
+		attIDs = append(attIDs, x.id)
+	}
+	if idx < 0 {
+		return nil, nil, 0
+	}
+	return imgs, attIDs, idx
+}
+
+// ux25AttOpen opens at in the lightbox. When at is a composer draft
+// attachment, the lightbox opens in draft mode with all viewable draft images
+// so the user can page through and annotate them without auto-sending.
 func (a *App) ux25AttOpen(c *ui.Context, key string, at *cmpAtt) {
+	if imgs, attIDs, idx := a.ux25DraftSet(key, at); len(imgs) > 0 {
+		if a.win != nil {
+			a.gwOpenLightboxDraft(key, imgs, attIDs, idx)
+			return
+		}
+		a.msgOpenLightboxImgs(c, imgs, idx)
+		return
+	}
 	a.msgLightbox(c, at.dataURL, at.name, key, false)
 }
 

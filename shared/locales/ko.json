@@ -694,6 +694,8 @@
             "removeRegion": "이 영역 제거",
             "overallNotePlaceholder": "전체 메모(선택): 스타일 / 조명 / 그대로 둘 부분…",
             "apply": "편집 적용",
+            "done": "완료",
+            "annotatedBadge": "주석됨",
             "applyDisabledHint": "먼저 바꿀 곳을 표시하고 설명을 쓰세요",
             "applyShortcut": "⌘↵",
             "canvasHint": "바꿀 곳을 그리세요 — 표시한 곳마다 메모 상자가 나타나요. 바꿀 내용을 쓰세요.",
@@ -701,6 +703,8 @@
                 "directive": "주석이 달린 이 이미지를 직접 편집해 주세요(원본에 이미지 편집을 사용하고, 새 이미지를 생성하지 마세요).",
                 "sourcePathLabel": "원본 이미지의 로컬 경로(편집 입력으로 사용하세요): ",
                 "visibleHeader": "🖌️ 아래 표시에 따라 이 이미지를 편집해 주세요(번호는 이미지의 영역과 같아요):",
+                "draftHeader": "{{name}} 이미지 주석(번호는 첨부 이미지의 표시와 같아요):",
+                "draftHeaderUnnamed": "이미지 주석(번호는 첨부 이미지의 표시와 같아요):",
                 "overallLabel": "전체: "
             }
         },

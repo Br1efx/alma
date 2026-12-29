@@ -694,6 +694,8 @@
             "removeRegion": "Remove this region",
             "overallNotePlaceholder": "Overall note (optional): style / lighting / keep unchanged…",
             "apply": "Apply edit",
+            "done": "Done",
+            "annotatedBadge": "Annotated",
             "applyDisabledHint": "Mark a spot and describe it first",
             "applyShortcut": "⌘↵",
             "canvasHint": "Draw the spots to change — a note box appears at each; write what to change.",
@@ -701,6 +703,8 @@
                 "directive": "Please edit this annotated image directly (use image editing on the original — do NOT generate a new image).",
                 "sourcePathLabel": "Local path of the source image (use it as the edit input): ",
                 "visibleHeader": "🖌️ Please edit this image per the marks below (numbers match the regions on the image):",
+                "draftHeader": "Annotations on {{name}} (numbers match the marks on the attached image):",
+                "draftHeaderUnnamed": "Image annotations (numbers match the marks on the attached image):",
                 "overallLabel": "Overall: "
             }
         },

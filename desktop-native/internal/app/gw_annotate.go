@@ -46,6 +46,7 @@ type gwRegion struct {
 type gwAnno struct {
 	url      string
 	herdr    bool    // marking a herdr chat's image (hdcLbChat)
+	draft    bool    // marking a composer draft image (gwLb.draft)
 	cw, ch   float32 // the canvas: the image, capped at 2200
 	tool     string
 	color    string
@@ -242,6 +243,9 @@ func (an *gwAnno) pointer(ev ui.InputEvent, w, h float32) bool {
 func (a *App) gwAnnotateView(c *ui.Context, p *theme.Palette, lb *gwLb, cur *api.GwImage) {
 	an := lb.anno
 	an.herdr = false         // fb1_annotate.go: the lightbox keeps its own words and ⌘↵
+	_, draftAtt := a.gwLbDraftAtt(lb)
+	isDraft := lb.draft != nil
+	an.draft = isDraft
 	hdLb := a.hdcLbChat(cur) // a herdr chat's image: herdr.annotate.add
 	white := ui.RGB(255, 255, 255)
 	pic := a.gwFull(an.url)
@@ -275,6 +279,9 @@ func (a *App) gwAnnotateView(c *ui.Context, p *theme.Palette, lb *gwLb, cur *api
 	}
 	labeled := an.labeled()
 	canApply := !an.applying && (labeled > 0 || strings.TrimSpace(an.note) != "")
+	if isDraft {
+		canApply = !an.applying && (len(an.regions) > 0 || strings.TrimSpace(an.note) != "" || (draftAtt != nil && draftAtt.anno.hasContent()))
+	}
 	apply := func() {
 		if canApply {
 			a.gwAnnoApply(lb, cur, pic)
@@ -435,12 +442,19 @@ func (a *App) gwAnnotateView(c *ui.Context, p *theme.Palette, lb *gwLb, cur *api
 			b.Children(func() {
 				if an.applying {
 					gwBorderSpinner(c, 13, black)
+				} else if isDraft {
+					ui.Icon(c, gwiCheck).Size(13, 13).TextColor(black)
 				} else {
 					ui.Icon(c, gwiWand2).Size(13, 13).TextColor(black)
 				}
 				lbl := fb1LbApplyLabel(hdLb) // fb1_annotate.go
-				if labeled > 0 {
-					lbl += " (" + strconv.Itoa(labeled) + ")"
+				count := labeled
+				if isDraft {
+					lbl = i18n.T("chat.imageAnnotate.done", "Done")
+					count = len(an.regions)
+				}
+				if count > 0 {
+					lbl += " (" + strconv.Itoa(count) + ")"
 				}
 				ui.Text(c, lbl).FontSize(textSm).LineHeight(lhSm).FontWeight(500).TextColor(black).NoWrap()
 			})
@@ -649,8 +663,12 @@ func gwArc(p *ui.Path, cx, cy, r float32, start, end float64) {
 }
 
 // gwAnnoApply is handleApplyEdit: flatten, upload, send to the thread,
-// close.
+// close. For composer draft images it saves marks back onto cmpAtt without
+// sending.
 func (a *App) gwAnnoApply(lb *gwLb, cur *api.GwImage, pic *gwPic) {
+	if a.gwAnnoApplyDraft(lb) {
+		return
+	}
 	if a.hdcLbAnnotated(lb, cur, pic) { // a herdr chat's image (hdc_annotate.go)
 		return
 	}

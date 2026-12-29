@@ -649,6 +649,8 @@
             "removeRegion": "この領域を削除",
             "overallNotePlaceholder": "全体メモ（任意）：スタイル / 光 / 変更しない箇所…",
             "apply": "編集を適用",
+            "done": "完了",
+            "annotatedBadge": "注釈済み",
             "applyDisabledHint": "まず画像に印を付けて説明を書いてください",
             "applyShortcut": "⌘↵",
             "canvasHint": "変更したい箇所を描くと、その場に説明ボックスが現れます。",
@@ -656,6 +658,8 @@
                 "directive": "この注釈付き画像を直接編集してください（元画像を画像編集で修正し、新しい画像を生成しないでください）。",
                 "sourcePathLabel": "編集元画像のローカルパス（編集入力に使用）：",
                 "visibleHeader": "🖌️ 下記の注釈に従ってこの画像を編集してください（番号は画像上の領域に対応）：",
+                "draftHeader": "「{{name}}」への注釈（番号は添付画像上のマークに対応します）：",
+                "draftHeaderUnnamed": "画像への注釈（番号は添付画像上のマークに対応します）：",
                 "overallLabel": "全体："
             }
         },

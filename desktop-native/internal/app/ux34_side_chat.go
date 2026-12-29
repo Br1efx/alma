@@ -668,6 +668,7 @@ func (a *App) ux34SubmitBlank(parentID, draftKey, text string) bool {
 
 	ux34Busy[draftKey] = true
 	cl := a.client
+	annoCache := a.cmpCaptureAnnoCache(atts)
 	run := s.side.run[draftKey]
 	var wsID string
 	if parentThread != nil && parentThread.WorkspaceID != nil {
@@ -675,13 +676,21 @@ func (a *App) ux34SubmitBlank(parentID, draftKey, text string) bool {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(a.ctxOrBg(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctxOrBg(), 30*time.Second)
 		defer cancel()
-		var tw *api.ThreadWithMessages
+		sentAtts := atts
+		sendText := text
 		var err error
-		if lastMsgID != "" {
+		if cmpHasAnnotatedAtts(atts) {
+			sentAtts, err = a.cmpPrepareAnnotatedAtts(ctx, cl, atts, annoCache)
+			if err == nil {
+				sendText = cmpAppendDraftAnnotations(text, atts)
+			}
+		}
+		var tw *api.ThreadWithMessages
+		if err == nil && lastMsgID != "" {
 			tw, err = cl.BranchSideChat(ctx, parentID, lastMsgID, name, run)
-		} else {
+		} else if err == nil {
 			body := map[string]any{"title": name, "model": model}
 			if ref != nil {
 				body["sideChat"] = ref
@@ -778,7 +787,7 @@ func (a *App) ux34SubmitBlank(parentID, draftKey, text string) bool {
 				a.n3aReplyTake(tw.ID)
 			}
 			a.fetchThreads()
-			a.cmpSend(tw.ID, "generate_response", text, atts, nil)
+			a.cmpSend(tw.ID, "generate_response", sendText, sentAtts, nil)
 			// What was typed, attached or quoted meanwhile is for the next turn.
 			if t := a.draft[draftKey]; strings.TrimSpace(t) != "" {
 				a.draft[tw.ID] = t

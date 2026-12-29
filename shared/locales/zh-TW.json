@@ -690,6 +690,8 @@
             "removeRegion": "刪除該區域",
             "overallNotePlaceholder": "整體說明（選填）：風格 / 光線 / 不要動的地方…",
             "apply": "應用程式編輯",
+            "done": "完成標註",
+            "annotatedBadge": "已標註",
             "applyDisabledHint": "先在圖上畫一處並寫說明",
             "applyShortcut": "⌘↵",
             "canvasHint": "在圖上畫出要改的地方，每處會就地浮現說明框，寫上「這裡要怎麼改」",
@@ -697,6 +699,8 @@
                 "directive": "請直接編輯下面這張已標註的圖片（務必用影像編輯能力在原圖上修改，不要重新生成一張新圖）。",
                 "sourcePathLabel": "要編輯的源圖片本機路徑（請用它作為編輯輸入）：",
                 "visibleHeader": "🖌️ 請按下面的標註修改這張圖片（序號對應圖上的區域）：",
+                "draftHeader": "圖片「{{name}}」上的標註（序號對應附件圖上的編號位置）：",
+                "draftHeaderUnnamed": "圖片上的標註（序號對應附件圖上的編號位置）：",
                 "overallLabel": "整體說明："
             }
         },

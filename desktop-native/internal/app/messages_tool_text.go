@@ -65,7 +65,45 @@ type msgImageEditMeta struct {
 		L string `json:"l"`
 	} `json:"r"`
 	N       string `json:"n"`
+	F       string `json:"f,omitempty"` // composer draft image label/filename
+	D       bool   `json:"d,omitempty"` // composer draft annotation: keep user text and allow multiple cards
 	mermaid bool
+}
+
+func msgImageEditTitle(edit *msgImageEditMeta) string {
+	if edit.mermaid {
+		return i18n.T("chat.mermaidAnnotate.cardTitle", "Diagram edit")
+	}
+	if edit.D {
+		base := i18n.T("herdr.annotate.action", "Annotate")
+		if edit.F != "" {
+			return base + " · " + edit.F
+		}
+		return base
+	}
+	return i18n.T("chat.imageAnnotate.button", "Annotate & Edit")
+}
+
+// msgLegacySingleImageEdit returns the single image-edit metadata when segs
+// carries a legacy direct-send edit (which replaces its duplicated markdown
+// fallback). Composer draft annotations (D: true) and multi-image blocks
+// return nil so user text and every annotation card render in order.
+func msgLegacySingleImageEdit(segs []msgSeg) *msgImageEditMeta {
+	var found *msgImageEditMeta
+	for _, sg := range segs {
+		if !sg.reminder {
+			continue
+		}
+		edit := msgParseImageEdit(sg.text)
+		if edit == nil {
+			continue
+		}
+		if edit.D || found != nil {
+			return nil
+		}
+		found = edit
+	}
+	return found
 }
 
 func msgMarkerJSON(s, prefix string, v any) bool {
@@ -122,21 +160,10 @@ func (a *App) msgUserReminders(c *ui.Context, p *theme.Palette, m *api.Message, 
 		return txt
 	}
 	segs := msgSplitReminders(txt)
-	var edit *msgImageEditMeta
-	for _, sg := range segs {
-		if sg.reminder {
-			if edit = msgParseImageEdit(sg.text); edit != nil {
-				break
-			}
-		}
-	}
+	edit := msgLegacySingleImageEdit(segs)
 	ui.Column(c).Padding(9.75, 13).Radius(24, 4, 24, 24).Background(p.ChatUserBg).MaxWidthPercent(80).Children(func() { // no gap: the blocks' my-* space them (mz_user.go)
 		if edit != nil {
-			title := i18n.T("chat.imageAnnotate.button", "Annotate & Edit")
-			if edit.mermaid {
-				title = i18n.T("chat.mermaidAnnotate.cardTitle", "Diagram edit")
-			}
-			a.msgImageEditCard(c, p, edit, title)
+			a.msgImageEditCard(c, p, edit, msgImageEditTitle(edit))
 			return
 		}
 		for i, sg := range segs {
@@ -153,6 +180,9 @@ func (a *App) msgUserReminders(c *ui.Context, p *theme.Palette, m *api.Message, 
 				if t != "" {
 					ui.Text(cc, t).Selectable().FontSize(textBody).LineHeight(czDenLH()).TextColor(p.ChatUserFg)
 				}
+			case msgParseImageEdit(sg.text) != nil:
+				ed := msgParseImageEdit(sg.text)
+				ui.Column(cc).Children(func() { a.msgImageEditCard(c, p, ed, msgImageEditTitle(ed)) })
 			case msgParsePicked(sg.text) != nil:
 				ui.Column(cc).Children(func() { a.msgPickedCard(c, p, msgParsePicked(sg.text)) })
 			default:

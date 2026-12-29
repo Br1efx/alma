@@ -9,7 +9,6 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/yetone/alma/desktop-native/internal/api"
-	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
@@ -220,14 +219,7 @@ func (a *App) mzUserTextPart(c *ui.Context, p *theme.Palette, m *api.Message, k 
 	if rem {
 		segs = msgSplitReminders(rest)
 	}
-	var edit *msgImageEditMeta
-	for _, sg := range segs {
-		if sg.reminder {
-			if edit = msgParseImageEdit(sg.text); edit != nil {
-				break
-			}
-		}
-	}
+	edit := msgLegacySingleImageEdit(segs)
 	// No gap: origin's segments are plain blocks; the note's my-1.5 and
 	// the picked card's my-2 space them.
 	col := ui.Column(c)
@@ -236,11 +228,7 @@ func (a *App) mzUserTextPart(c *ui.Context, p *theme.Palette, m *api.Message, k 
 			ui.Column(c.Key("q")).FillWidth().Children(func() { a.msgUserQuoteCard(c, p, qkey, q) })
 		}
 		if edit != nil {
-			title := i18n.T("chat.imageAnnotate.button", "Annotate & Edit")
-			if edit.mermaid {
-				title = i18n.T("chat.mermaidAnnotate.cardTitle", "Diagram edit")
-			}
-			a.msgImageEditCard(c, p, edit, title)
+			a.msgImageEditCard(c, p, edit, msgImageEditTitle(edit))
 			return
 		}
 		var mg float32 // r1_reminders.go: the last block's bottom margin, collapsed as CSS does
@@ -252,6 +240,9 @@ func (a *App) mzUserTextPart(c *ui.Context, p *theme.Palette, m *api.Message, k 
 					ui.Column(cc).Children(func() { a.mzUserMarkdown(c, p, m, k, i, t) })
 					mg = 0
 				}
+			case msgParseImageEdit(sg.text) != nil:
+				ed := msgParseImageEdit(sg.text)
+				ui.Column(cc).Margin(r1RemCollapse(&mg, r1RemPickedMargin), 0, 0, 0).Children(func() { a.msgImageEditCard(c, p, ed, msgImageEditTitle(ed)) })
 			case msgParsePicked(sg.text) != nil:
 				ui.Column(cc).Margin(r1RemCollapse(&mg, r1RemPickedMargin), 0, 0, 0).Children(func() { a.msgPickedCard(c, p, msgParsePicked(sg.text)) })
 			default:
