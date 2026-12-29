@@ -183,15 +183,22 @@ func (a *App) msgSubApply(typ string, ev msgSubEvent) {
 	}
 	switch typ {
 	case "subagent_message_added":
+		wasStreaming := r.streaming
 		if ev.Message != nil {
 			r.acc.MergeSnapshot(api.Message{ID: r.key, ThreadID: r.threadID, Message: *ev.Message})
 		}
 		r.streaming, r.ended = true, false
+		if r.taskID != "" && (!known || !wasStreaming) {
+			a.tkInvalidateLive(r.taskID, tkSubRunEpoch(r.key))
+		}
 	case "subagent_message_delta":
 		if !known && a.client != nil {
 			r.acc.AwaitBase()
 		}
 		r.streaming, r.ended = true, false
+		if r.taskID != "" && !known {
+			a.tkInvalidateLive(r.taskID, tkSubRunEpoch(r.key))
+		}
 		r.acc.Apply(ev.Deltas)
 		if r.stuck() {
 			a.msgSubFetchLive(r.threadID, true)
@@ -208,6 +215,9 @@ func (a *App) msgSubApply(typ string, ev msgSubEvent) {
 		}
 		r.acc.Finalize()
 		r.streaming, r.ended = false, true
+		if r.taskID != "" {
+			a.tkInvalidateLiveOnComplete(r.taskID, tkSubRunEpoch(r.key))
+		}
 		if tid != "" {
 			still := false
 			for _, other := range s.subs {
@@ -330,6 +340,11 @@ func (a *App) msgSubTakeLive(threadID string, live []api.MsgLiveSubagent) {
 		}
 		r.acc.Rebase(api.Message{ID: r.key, ThreadID: threadID, Message: l.Message}, l.LastSeq)
 		r.streaming = true
+		if r.taskID != "" && a.tk.live != nil {
+			if cur := a.tk.live[r.taskID]; cur != nil && (cur.stopped || (cur.task != nil && !tkNonTerminal(cur.task.Status))) {
+				a.tkInvalidateLive(r.taskID, tkSubRunEpoch(r.key))
+			}
+		}
 	}
 	if a.msgSubHasRunning(threadID) != wasRunning {
 		a.sb.gtdRev++

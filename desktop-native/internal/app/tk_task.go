@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	tkTaskPoll            = 2500 * time.Millisecond
 	tkStaleRunning        = "Task is still running..."
 	tkInterruptedText     = "Interrupted (app restarted)"
 	tkInterruptedTaskText = "Process terminated on app restart"
@@ -32,7 +31,11 @@ const (
 	// tkAsyncLaunchGrace keeps a freshly started async subagent in Running while
 	// its initial transcript poll / sidechain creation settles (Discord: tangcuyu).
 	tkAsyncLaunchGrace = 2 * time.Minute
+	// tkMinRunEpochMs filters out synthetic test suffixes in subagent-<task>-<ts>.
+	tkMinRunEpochMs int64 = 1_000_000_000_000
 )
+
+var tkTaskPoll = 2500 * time.Millisecond
 
 // NON_TERMINAL_TASK_STATUSES
 func tkNonTerminal(s string) bool {
@@ -269,15 +272,20 @@ func (a *App) tkTaskBlock(c *ui.Context, p *theme.Palette, m *api.Message, pt *a
 	isStreaming, hasContent := false, false
 	latestTask := ""
 	runModel, runEffort := "", ""
-	var startMs int64
+	var startMs, latestRunMs int64
 	callID, taskID := pt.ToolCallID, out.taskID
 	if isOutput {
 		callID, taskID = "", strings.TrimSpace(msgStr(in["task_id"]))
 	}
 	if (!isOutput || outputWaiting && taskID != "") && m != nil {
 		for _, r := range a.msgTaskRuns(callID, taskID) {
-			if t := msgSubKeyTime(r.key); t > 0 && (startMs == 0 || t < startMs) {
-				startMs = t
+			if t := msgSubKeyTime(r.key); t > 0 {
+				if startMs == 0 || t < startMs {
+					startMs = t
+				}
+				if t > latestRunMs {
+					latestRunMs = t
+				}
 			}
 			if r.taskID != "" {
 				latestTask = r.taskID
@@ -336,15 +344,18 @@ func (a *App) tkTaskBlock(c *ui.Context, p *theme.Palette, m *api.Message, pt *a
 	if e, ok := tkOutputError(pt.Output); ok {
 		taskErr = e
 	}
-	hideResult := result == msgTaskBgNote
 	info := tkTaskStatusInfo(pt.Output)
 	nonTerminal := info != nil && tkNonTerminal(info.status)
 	var live *tkLive
 	pollID := ""
-	if nonTerminal && info.taskID != "" {
-		live = a.tkLivePoll(info.taskID)
-		if !live.stopped {
-			pollID = info.taskID
+	if info != nil && info.taskID != "" {
+		if nonTerminal {
+			live = a.tkLivePoll(info.taskID, tkRunEpoch(info, latestRunMs))
+			if !live.stopped {
+				pollID = info.taskID
+			}
+		} else {
+			a.tkObserveTaskStatus(info.taskID, tkParseTime(info.updatedAt))
 		}
 	}
 	liveTerminal := live != nil && live.task != nil && !tkNonTerminal(live.task.Status)
@@ -364,6 +375,7 @@ func (a *App) tkTaskBlock(c *ui.Context, p *theme.Palette, m *api.Message, pt *a
 			displayError = ""
 		}
 	}
+	hideResult := displayResult == msgTaskBgNote
 	emptyLabel := func() string {
 		var status, at string
 		if nonTerminal && live != nil && live.task != nil {
@@ -849,7 +861,7 @@ func (a *App) tkResumeTask(taskID, threadID, messageID, toolCallID string) {
 				delete(a.tk.live, resumed.ID)
 				a.tkApplyResumedPart(threadID, messageID, toolCallID, resumed)
 				if tkNonTerminal(resumed.Status) || resumed.Status == "" {
-					a.tkLivePoll(resumed.ID)
+					a.tkLivePoll(resumed.ID, tkParseTime(resumed.UpdatedAt))
 				}
 			}
 			if threadID != "" {
@@ -859,17 +871,149 @@ func (a *App) tkResumeTask(taskID, threadID, messageID, toolCallID string) {
 	}()
 }
 
+func tkParseTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func tkMaxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func tkSubRunEpoch(key string) time.Time {
+	if ms := msgSubKeyTime(key); ms >= tkMinRunEpochMs {
+		return time.UnixMilli(ms)
+	}
+	return time.Time{}
+}
+
+func tkRunEpoch(info *tkTaskStatus, latestRunMs int64) time.Time {
+	var best time.Time
+	if info != nil {
+		best = tkParseTime(info.updatedAt)
+	}
+	if latestRunMs >= tkMinRunEpochMs {
+		best = tkMaxTime(best, time.UnixMilli(latestRunMs))
+	}
+	return best
+}
+
+// tkLiveTaskTime returns the latest timestamp reported on a polled task
+// record: updatedAt, or result.completedAt when startup cleanup stamped a
+// failure without advancing updatedAt.
+func tkLiveTaskTime(t *api.TkTask) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	best := tkParseTime(t.UpdatedAt)
+	if t.Result != nil {
+		best = tkMaxTime(best, tkParseTime(t.Result.CompletedAt))
+	}
+	return best
+}
+
+// tkLiveNeedsRefresh reports whether a cached live-poll entry predates want
+// (a newer run/snapshot for the same taskID) and must be refreshed. Gating on
+// want.After(l.epoch) guarantees at most one refresh per newer timestamp even
+// if the server returns not_found or an error without an updatedAt.
+func tkLiveNeedsRefresh(l *tkLive, want time.Time) bool {
+	if l == nil || want.IsZero() || !want.After(l.epoch) {
+		return false
+	}
+	if l.stopped || l.polling || l.task == nil {
+		return true
+	}
+	if tkNonTerminal(l.task.Status) {
+		return false
+	}
+	taskAt := tkLiveTaskTime(l.task)
+	return taskAt.IsZero() || want.After(taskAt)
+}
+
+// tkObserveTaskStatus clears a stale cached live-poll entry when a terminal
+// card (e.g. TaskOutput or foreground Task(resume)) reports a newer updatedAt
+// for the same taskID.
+func (a *App) tkObserveTaskStatus(taskID string, at time.Time) {
+	if taskID == "" || at.IsZero() || a.tk.live == nil {
+		return
+	}
+	l := a.tk.live[taskID]
+	if tkLiveNeedsRefresh(l, at) {
+		a.tk.live[taskID] = &tkLive{epoch: at}
+	} else if l != nil && at.After(l.epoch) {
+		l.epoch = at
+	}
+}
+
+// tkInvalidateLive drops any cached live-poll state for taskID when a new run
+// starts (e.g. Task(resume) reusing the same taskID), keeping the run's epoch
+// so an in-flight or stale pre-resume response cannot re-latch the old error.
+func (a *App) tkInvalidateLive(taskID string, runAt time.Time) {
+	if taskID == "" || a.tk.live == nil {
+		return
+	}
+	prev := a.tk.live[taskID]
+	if prev == nil {
+		return
+	}
+	epoch := tkMaxTime(prev.epoch, runAt)
+	if epoch.IsZero() {
+		delete(a.tk.live, taskID)
+		return
+	}
+	a.tk.live[taskID] = &tkLive{epoch: epoch}
+}
+
+// tkInvalidateLiveOnComplete clears a cached live-poll entry when a subagent
+// run finishes so the next frame polls the final server result immediately,
+// without flickering when the cache already holds a terminal state at or after
+// runAt.
+func (a *App) tkInvalidateLiveOnComplete(taskID string, runAt time.Time) {
+	if taskID == "" || a.tk.live == nil {
+		return
+	}
+	l := a.tk.live[taskID]
+	if l == nil {
+		return
+	}
+	if !l.stopped && l.task != nil && !tkNonTerminal(l.task.Status) {
+		taskAt := tkLiveTaskTime(l.task)
+		if !runAt.IsZero() && !taskAt.IsZero() && !runAt.After(taskAt) {
+			return
+		}
+	}
+	a.tkInvalidateLive(taskID, runAt)
+}
+
 // tkLivePoll is the card's useSWR on getAgentTaskDetail: every 2.5s until
 // the task is terminal, a 404 resolving it as not_found and any other
-// error stopping the poll. It runs while the card draws.
-func (a *App) tkLivePoll(taskID string) *tkLive {
+// error stopping the poll. It runs while the card draws. want is the
+// snapshot/run timestamp for the current run: when a parent Task(resume)
+// reuses taskID, a newer want invalidates any older terminal state cached
+// from a previous run.
+func (a *App) tkLivePoll(taskID string, want time.Time) *tkLive {
 	if a.tk.live == nil {
 		a.tk.live = map[string]*tkLive{}
 	}
 	l := a.tk.live[taskID]
+	if tkLiveNeedsRefresh(l, want) {
+		l = nil
+		delete(a.tk.live, taskID)
+	}
 	if l == nil {
-		l = &tkLive{}
+		l = &tkLive{epoch: want}
 		a.tk.live[taskID] = l
+	} else if want.After(l.epoch) {
+		l.epoch = want
 	}
 	l.seen = time.Now()
 	if l.polling || l.stopped || a.client == nil || l.task != nil && !tkNonTerminal(l.task.Status) {
@@ -893,9 +1037,24 @@ func (a *App) tkLivePoll(taskID string) *tkLive {
 				t, err = &api.TkTask{ID: taskID, Status: "not_found"}, nil
 			}
 			a.update(func() {
+				if a.tk.live[taskID] != l {
+					l.polling = false
+					return
+				}
 				if err != nil {
 					l.stopped, l.polling = true, false
 					return
+				}
+				if t != nil && !tkNonTerminal(t.Status) && t.Status != "not_found" && !l.epoch.IsZero() {
+					if taskAt := tkLiveTaskTime(t); !taskAt.IsZero() && taskAt.Before(l.epoch) && l.staleRetries < 2 {
+						l.staleRetries++
+						if time.Since(l.seen) > 5*time.Second {
+							l.polling = false
+							return
+						}
+						tick(false)
+						return
+					}
 				}
 				l.task = t
 				if !tkNonTerminal(t.Status) || time.Since(l.seen) > 5*time.Second {

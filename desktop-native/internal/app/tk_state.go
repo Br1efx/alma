@@ -52,10 +52,12 @@ type tkState struct {
 
 // tkLive is a live task-status poll (useSWR on getAgentTaskDetail).
 type tkLive struct {
-	task    *api.TkTask
-	stopped bool // an error stopped it (onError)
-	polling bool
-	seen    time.Time // the card last drew
+	task         *api.TkTask
+	stopped      bool // an error stopped it (onError)
+	polling      bool
+	seen         time.Time // the card last drew
+	epoch        time.Time // newest run timestamp this poll was started/validated for
+	staleRetries int       // bounded retries when a poll returns a pre-epoch terminal state
 }
 
 // tkSubRun polls a background Claude Code subagent's transcript: its

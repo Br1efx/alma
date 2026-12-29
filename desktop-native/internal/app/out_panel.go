@@ -1110,28 +1110,36 @@ func (a *App) artSubagentState(m *api.Message, pt *api.Part) (running, failed bo
 	if m != nil && m.ThreadID != "" {
 		a.msgSubEnsure(m.ThreadID)
 	}
+	var latestRunMs int64
 	if pt.ToolCallID != "" || out.taskID != "" {
 		for _, r := range a.msgTaskRuns(pt.ToolCallID, out.taskID) {
 			if r.streaming {
 				return true, false
 			}
+			if t := msgSubKeyTime(r.key); t > latestRunMs {
+				latestRunMs = t
+			}
 		}
 	}
 	messageStreaming := m != nil && a.msgIsLive(m)
-	if info := tkTaskStatusInfo(pt.Output); info != nil && tkNonTerminal(info.status) {
-		if info.taskID != "" {
-			live := a.tkLivePoll(info.taskID)
-			if live != nil && live.task != nil {
-				if tkNonTerminal(live.task.Status) {
+	if info := tkTaskStatusInfo(pt.Output); info != nil {
+		if tkNonTerminal(info.status) {
+			if info.taskID != "" {
+				live := a.tkLivePoll(info.taskID, tkRunEpoch(info, latestRunMs))
+				if live != nil && live.task != nil {
+					if tkNonTerminal(live.task.Status) {
+						return true, false
+					}
+					return false, live.task.Status == "failed" || live.task.Status == "error"
+				}
+				if live == nil || !live.stopped {
 					return true, false
 				}
-				return false, live.task.Status == "failed" || live.task.Status == "error"
-			}
-			if live == nil || !live.stopped {
+			} else if messageStreaming {
 				return true, false
 			}
-		} else if messageStreaming {
-			return true, false
+		} else if info.taskID != "" {
+			a.tkObserveTaskStatus(info.taskID, tkParseTime(info.updatedAt))
 		}
 	}
 	if tkPartAsyncLaunched(pt) {

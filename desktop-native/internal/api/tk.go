@@ -14,9 +14,10 @@ import (
 
 // TkTaskResult is an agent task's final result.
 type TkTaskResult struct {
-	Success bool   `json:"success"`
-	Result  string `json:"result"`
-	Error   string `json:"error"`
+	Success     bool   `json:"success"`
+	Result      string `json:"result"`
+	Error       string `json:"error"`
+	CompletedAt string `json:"completedAt"`
 }
 
 // TkTask is the live status of an agent task (getAgentTaskDetail's task).
