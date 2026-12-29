@@ -432,7 +432,7 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 	if r.o.TranscriptPath == nil {
 		r.o.TranscriptPath = r.transcriptPath
 	}
-	r.Calls = &SleepCalls{Router: r.Router, Asleep: r.Sleep, Far: r.farSleep, FarAccount: r.farAccount, Kick: r.Hub.Kick, LastUsed: r.Use.SetLastUsed, Now: r.o.Now, WakeShell: r.wakeShell, Notice: r.sleepNotice, SessionOf: r.heldAgySession, MachinePs: r.machinePs, Woken: r.SetPanePermHint}
+	r.Calls = &SleepCalls{Router: r.Router, Asleep: r.Sleep, Far: r.farSleep, FarAccount: r.farAccount, Kick: r.Hub.Kick, LastUsed: r.Use.SetLastUsed, Now: r.o.Now, WakeShell: r.wakeShell, Notice: r.sleepNotice, SessionOf: r.heldAgySession, MachinePs: r.machinePs, Woken: r.SetPanePermHint, AllowEmpty: r.canSleepEmptyPane}
 	if r.CoreSource != nil {
 		r.CoreSource.Far.Changed = r.Hub.Redecorate
 	}

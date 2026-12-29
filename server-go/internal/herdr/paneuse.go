@@ -29,7 +29,10 @@ type PaneUse struct {
 
 	mu       sync.Mutex
 	lastUsed map[string]float64
-	typedAt  map[string]float64
+	// firstSeen records when each open pane was first seen in a snapshot,
+	// giving unprompted panes with no transcript a baseline idle clock.
+	firstSeen map[string]float64
+	typedAt   map[string]float64
 	// keyedAt is typedAt without the terminal views that closed.
 	keyedAt       map[string]float64
 	terminalViews map[string]int
@@ -50,7 +53,7 @@ func (u *PaneUse) now() float64 {
 
 func (u *PaneUse) init() {
 	if u.lastUsed == nil {
-		u.lastUsed, u.typedAt, u.keyedAt = map[string]float64{}, map[string]float64{}, map[string]float64{}
+		u.lastUsed, u.firstSeen, u.typedAt, u.keyedAt = map[string]float64{}, map[string]float64{}, map[string]float64{}, map[string]float64{}
 		u.terminalViews, u.viewers = map[string]int{}, map[string]int{}
 		u.closing = map[string]bool{}
 		u.agentSeen = map[string]string{}
@@ -78,6 +81,17 @@ func (u *PaneUse) LastUsed(paneID string) float64 {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.lastUsed[paneID]
+}
+
+// EmptyLastActive returns the latest known activity timestamp for an
+// unprompted pane with no transcript file: the newest of lastUsed, firstSeen,
+// typedAt and keyedAt (0 when the pane has never been seen).
+func (u *PaneUse) EmptyLastActive(paneID string) float64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	at := max(u.lastUsed[paneID], u.firstSeen[paneID])
+	at = max(at, u.typedAt[paneID])
+	return max(at, u.keyedAt[paneID])
 }
 
 // ForgetUse is lastUsed.delete.
@@ -215,6 +229,9 @@ func (u *PaneUse) NoteUse(snapshot any) {
 		}
 		id, _ := p.Val("pane_id").(string)
 		ids[id] = true
+		if _, seen := u.firstSeen[id]; !seen {
+			u.firstSeen[id] = now
+		}
 		status := p.Val("agent_status")
 		if status == "working" || status == "blocked" || jsonx.Truthy(p.Val("focused")) || u.viewers[id] > 0 {
 			u.lastUsed[id] = now
@@ -243,6 +260,11 @@ func (u *PaneUse) NoteUse(snapshot any) {
 	for id := range u.lastUsed {
 		if !ids[id] {
 			delete(u.lastUsed, id)
+		}
+	}
+	for id := range u.firstSeen {
+		if !ids[id] {
+			delete(u.firstSeen, id)
 		}
 	}
 	if len(panes) > 0 {

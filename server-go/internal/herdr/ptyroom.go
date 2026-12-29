@@ -147,7 +147,7 @@ func (w *SleepSweep) FreePtys(need int, why string) int {
 	for _, e := range c.Asleep.List() {
 		id, _ := e.Val("pane_id").(string)
 		p := panes[id]
-		if p == nil || !jsonx.Truthy(e.Val("asleep")) {
+		if p == nil || !jsonx.Truthy(e.Val("asleep")) || e.Val("empty") == true {
 			continue
 		}
 		if c.Router.remoteAddress(id) != "" || has(w.Viewed, id) || has(w.Closing, id) || has(w.Restarting, id) ||
@@ -200,7 +200,7 @@ func (w *SleepSweep) limitAsleep() {
 	n := 0
 	for _, e := range w.Calls.Asleep.List() {
 		id, _ := e.Val("pane_id").(string)
-		if jsonx.Truthy(e.Val("asleep")) && open[id] && w.Calls.Router.remoteAddress(id) == "" {
+		if jsonx.Truthy(e.Val("asleep")) && e.Val("empty") != true && open[id] && w.Calls.Router.remoteAddress(id) == "" {
 			n++
 		}
 	}

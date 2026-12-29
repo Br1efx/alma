@@ -36,6 +36,10 @@ func (r *Runtime) newSleepSweep() *SleepSweep {
 		Follow:     r.followState,
 		LastActive: r.sweepLastActive,
 		UsedWithin: r.usedWithin,
+		AllowEmpty: func(p *jsonx.Object) bool {
+			id, _ := p.Val("pane_id").(string)
+			return r.canSleepEmptyPane(id, p)
+		},
 		Viewed:     r.Use.Viewed,
 		Closing:    r.Use.Closing,
 		Restarting: r.Restarting,
@@ -69,6 +73,11 @@ func (r *Runtime) newSleepSweep() *SleepSweep {
 func (r *Runtime) sweepLastActive(p *jsonx.Object) (float64, bool) {
 	at, ok := r.paneLastActive(p)
 	id, _ := p.Val("pane_id").(string)
+	if !ok && !jsonx.Truthy(routeField(p, "agent_session", "value")) {
+		if emptyAt := r.emptyPaneLastActive(id); emptyAt > 0 {
+			return emptyAt, true
+		}
+	}
 	if r.Router.remoteAddress(id) == "" {
 		return at, ok
 	}
@@ -84,7 +93,53 @@ func (r *Runtime) sweepLastActive(p *jsonx.Object) (float64, bool) {
 		return at, true
 	}
 	r.Transcripts.Prepare(id)
-	return r.paneLastActive(p)
+	at, ok = r.paneLastActive(p)
+	if !ok && !jsonx.Truthy(routeField(p, "agent_session", "value")) {
+		if emptyAt := r.emptyPaneLastActive(id); emptyAt > 0 {
+			return emptyAt, true
+		}
+	}
+	return at, ok
+}
+
+// emptyPaneLastActive is when an unprompted pane with no transcript was last
+// seen or touched in this Alma run (0 when unknown).
+func (r *Runtime) emptyPaneLastActive(id string) float64 {
+	if r.Use == nil || id == "" {
+		return 0
+	}
+	return r.Use.EmptyLastActive(id)
+}
+
+// canSleepEmptyPane verifies that a sessionless idle pane is genuinely an
+// unprompted empty tab (zero conversation history, no unsent draft, no dialog)
+// rather than a conversation pane whose session binding was lost.
+func (r *Runtime) canSleepEmptyPane(paneID string, p *jsonx.Object) bool {
+	if paneID == "" || !paneEligibleEmptyIdle(p) {
+		return false
+	}
+	if r.Router.elsewhere(paneID) != "" {
+		return false
+	}
+	if r.Use != nil && r.Use.AtTerminal(paneID, r.o.Now()) {
+		return false
+	}
+	if r.Sweeper != nil && r.Sweeper.Exits != nil && r.Sweeper.Exits.Get(paneID) != nil {
+		return false
+	}
+	agent := resumableAgentOf(p)
+	if agent == "agy" && r.heldAgySession(paneID) != "" {
+		return false
+	}
+	res, err := r.Router.CallDirect("pane.read", obj("pane_id", paneID, "source", "visible", "format", "text"), 3*time.Second)
+	if err != nil {
+		return false
+	}
+	text, ok := paneReadText(res)
+	if !ok || text == "" {
+		return false
+	}
+	return ScreenShowsEmptyIdle(agent, text)
 }
 
 // usedWithin is whether a pane's chat was used, or its transcript written,
@@ -98,6 +153,10 @@ func (r *Runtime) usedWithin(p *jsonx.Object, idle float64) bool {
 		return false
 	}
 	at, _, ok := r.paneWritten(id)
+	if !ok && !jsonx.Truthy(routeField(p, "agent_session", "value")) {
+		at = r.emptyPaneLastActive(id)
+		ok = at > 0
+	}
 	return ok && r.o.Now()-at < idle
 }
 

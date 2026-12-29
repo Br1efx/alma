@@ -24,6 +24,9 @@ type AgentDeps struct {
 	Pause     func(ms int)
 	Kill      func(pid float64, sig string)
 	SessionOf func(paneID string) string
+	// AllowEmpty permits sleeping an agent pane that has no session yet when
+	// the caller has verified it is a zero-conversation idle pane.
+	AllowEmpty bool
 }
 
 func (d AgentDeps) kill(pid float64, sig string) {
@@ -112,10 +115,13 @@ func SleepAgent(d AgentDeps, paneID string, before func(launch PaneLaunch, sessi
 		}
 		return PaneLaunch{}, &RPCError{Code: "unsupported_agent", Message: name + " can't be opened again later"}
 	}
-	if !jsonx.Truthy(session) {
+	if !jsonx.Truthy(session) && !d.AllowEmpty {
 		return PaneLaunch{}, &RPCError{Code: "no_agent_session", Message: "the agent has no session to open again"}
 	}
-	sessionID := jsonx.ToString(session)
+	sessionID := ""
+	if jsonx.Truthy(session) {
+		sessionID = jsonx.ToString(session)
+	}
 	proc, err := d.processInfo(paneID)
 	if err != nil {
 		return PaneLaunch{}, err
@@ -129,13 +135,15 @@ func SleepAgent(d AgentDeps, paneID string, before func(launch PaneLaunch, sessi
 	}
 	if before != nil {
 		as := jsonx.NewObject()
-		if agent == "agy" {
-			as.Set("agent", "agy")
-			as.Set("kind", "id")
-		} else if o := objOf(pane.Val("agent_session")); o != nil {
-			as = o.Clone()
+		if sessionID != "" {
+			if agent == "agy" {
+				as.Set("agent", "agy")
+				as.Set("kind", "id")
+			} else if o := objOf(pane.Val("agent_session")); o != nil {
+				as = o.Clone()
+			}
+			as.Set("value", session)
 		}
-		as.Set("value", session)
 		before(launch, as)
 	}
 	if g, ok := group.(float64); ok && g != 0 && !sameJS(group, routeField(proc, "shell_pid")) {
@@ -257,6 +265,9 @@ func (c *SleepCalls) SleepPane(paneID string) error {
 		return &RPCError{Code: "busy", Message: "the agent still runs " + strings.Join(cmds, "; ")}
 	}
 	d := c.agentDeps()
+	if !jsonx.Truthy(routeField(shown, "agent_session", "value")) && c.AllowEmpty != nil && paneEligibleEmptyIdle(shown) && c.AllowEmpty(paneID, shown) {
+		d.AllowEmpty = true
+	}
 	end := c.BeginSleepOp(paneID)
 	err := c.sleepOp(d, paneID, shown)
 	if err != nil {
@@ -290,6 +301,9 @@ func (c *SleepCalls) sleepOp(d AgentDeps, paneID string, shown *jsonx.Object) er
 		}
 		e.Set("slept_at", c.now())
 		e.Set("asleep", false)
+		if launch.Session == "" {
+			e.Set("empty", true)
+		}
 		c.Asleep.Add(e)
 	})
 	if err != nil {

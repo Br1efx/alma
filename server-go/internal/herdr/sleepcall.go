@@ -72,6 +72,10 @@ type SleepCalls struct {
 	Notice func(paneID string)
 	// Forgotten hears each chat PruneSleep took off the list; nil: nobody.
 	Forgotten func(entry *jsonx.Object)
+	// AllowEmpty reports whether a pane without an agent_session is confirmed
+	// to have zero conversation history and no draft, so SleepPane may put it
+	// to sleep. Nil: panes without a session fail with no_agent_session.
+	AllowEmpty func(paneID string, pane *jsonx.Object) bool
 
 	mu           sync.Mutex
 	waking       map[string]*sleepRun
@@ -242,7 +246,8 @@ func (c *SleepCalls) wake(paneID string) error {
 		return nil
 	}
 	session, _ := routeField(e, "agent_session", "value").(string)
-	if session == "" {
+	empty := e.Val("empty") == true
+	if session == "" && !empty {
 		return nil
 	}
 	got, err := c.Router.CallDirect("pane.get", obj("pane_id", paneID), 10*time.Second)
@@ -255,7 +260,11 @@ func (c *SleepCalls) wake(paneID string) error {
 			// Started from here it would be on that computer's first login.
 			return rpcErr("invalid_state", "this chat runs on one of the other "+agent+" accounts of "+MachineOf(fromCoreID(paneID))+": open it in Alma there first")
 		}
-		c.logf("[herdr] waking %s: %s %s", paneID, agent, session)
+		if session != "" {
+			c.logf("[herdr] waking %s: %s %s", paneID, agent, session)
+		} else {
+			c.logf("[herdr] waking %s: %s (empty)", paneID, agent)
+		}
 		cwd, _ := e.Val("cwd").(string)
 		pm, _ := e.Val("permission_mode").(string)
 		launch := PaneLaunch{Agent: agent, Session: session, Flags: stringsIn(e.Val("args")), Cwd: cwd, PermissionMode: ParsePermissionMode(pm)}
@@ -426,7 +435,11 @@ func StartSession(call func(method string, params any, timeout time.Duration) (a
 		}
 	}
 	name := launch.Agent + "-" + randHex()
-	start := obj("name", name, "kind", launch.Agent, "pane_id", paneID, "args", strs(resumeArgs(launch.Agent, launch.Flags, launch.Session)), "timeout_ms", float64(startTimeoutMS))
+	args := launch.Flags
+	if launch.Session != "" {
+		args = resumeArgs(launch.Agent, launch.Flags, launch.Session)
+	}
+	start := obj("name", name, "kind", launch.Agent, "pane_id", paneID, "args", strs(args), "timeout_ms", float64(startTimeoutMS))
 	if launch.PermissionMode != "" {
 		start.Set("permission_mode", launch.PermissionMode)
 	}

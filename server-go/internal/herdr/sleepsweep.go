@@ -40,6 +40,9 @@ type SleepSweep struct {
 	// UsedWithin is whether a pane is known to have been used less than
 	// idle ms ago without LastActive's look at its files (nil: never).
 	UsedWithin func(p *jsonx.Object, idle float64) bool
+	// AllowEmpty reports whether a resumable pane without an agent_session is
+	// confirmed zero-conversation idle and may sleep (nil: never).
+	AllowEmpty func(p *jsonx.Object) bool
 	// Viewed: someone has the chat open; Closing: its tab is closing;
 	// Restarting: its agent restarts; AtTerminal: the person is at its
 	// terminal, so a quit there is theirs.
@@ -268,6 +271,7 @@ func (w *SleepSweep) Sweep() int {
 			return w.LastActive(p)
 		},
 		UsedWithin: w.UsedWithin,
+		AllowEmpty: w.AllowEmpty,
 		Keep: func(p *jsonx.Object) bool {
 			id, _ := p.Val("pane_id").(string)
 			return FollowKeepsAwake(w.follow(id), now) ||

@@ -449,7 +449,11 @@ func sleepingOverlay(p *jsonx.Object) *jsonx.Object {
 	o := jsonx.NewObject()
 	o.Set("agent", p.Val("agent"))
 	o.Set("agent_status", "idle")
-	o.Set("agent_session", cloneObj(as))
+	if p.Val("empty") == true {
+		o.Set("agent_session", nil)
+	} else {
+		o.Set("agent_session", cloneObj(as))
+	}
 	o.Set("sleeping", true)
 	if t := p.Val("terminal_title"); jsonx.Truthy(t) {
 		o.Set("terminal_title_stripped", t)
@@ -582,7 +586,8 @@ func cleanSleeping(v any) *jsonx.Object {
 	if s == nil {
 		s = jsonx.NewObject()
 	}
-	if jsStr(o.Val("pane_id")) == "" || jsStr(o.Val("agent")) == "" || jsStr(s.Val("value")) == "" {
+	empty := o.Val("empty") == true
+	if jsStr(o.Val("pane_id")) == "" || jsStr(o.Val("agent")) == "" || (!empty && jsStr(s.Val("value")) == "") {
 		return nil
 	}
 	// One that never finished going to sleep: its pane's agent is the truth.
@@ -590,13 +595,15 @@ func cleanSleeping(v any) *jsonx.Object {
 		return nil
 	}
 	as := jsonx.NewObject()
-	if a := jsStr(s.Val("agent")); a != "" {
-		as.Set("agent", a)
+	if !empty {
+		if a := jsStr(s.Val("agent")); a != "" {
+			as.Set("agent", a)
+		}
+		if k := jsStr(s.Val("kind")); k != "" {
+			as.Set("kind", k)
+		}
+		as.Set("value", jsStr(s.Val("value")))
 	}
-	if k := jsStr(s.Val("kind")); k != "" {
-		as.Set("kind", k)
-	}
-	as.Set("value", jsStr(s.Val("value")))
 	p := jsonx.NewObject()
 	p.Set("pane_id", jsStr(o.Val("pane_id")))
 	p.Set("tab_id", jsStr(o.Val("tab_id")))
@@ -612,6 +619,9 @@ func cleanSleeping(v any) *jsonx.Object {
 		p.Set("slept_at", 0.0)
 	}
 	p.Set("asleep", true)
+	if empty {
+		p.Set("empty", true)
+	}
 	if pm := ParseObservedPermissionMode(jsStr(o.Val("permission_mode"))); pm != "" {
 		p.Set("permission_mode", pm)
 	}
@@ -681,6 +691,10 @@ type SleepPolicy struct {
 	// Keep: panes that stay awake (someone has them open, a task follows
 	// them, another computer's).
 	Keep func(p *jsonx.Object) bool
+	// AllowEmpty reports whether a resumable pane without an agent_session
+	// is confirmed to have zero conversation history and no draft, so it may
+	// sleep. Nil: panes without agent_session are skipped.
+	AllowEmpty func(p *jsonx.Object) bool
 }
 
 // Sleepable is a chat to put to sleep and when it was last used.
@@ -714,7 +728,11 @@ func PickSleepable(snapshot any, policy SleepPolicy) []Sleepable {
 		if perTab[mapKey(p, "tab_id")] != 1 || jsonx.Truthy(p.Val("focused")) {
 			continue
 		}
-		if !jsonx.Truthy(p.Val("agent")) || resumableAgentOf(p) == "" || !jsonx.Truthy(routeField(p, "agent_session", "value")) {
+		if !jsonx.Truthy(p.Val("agent")) || resumableAgentOf(p) == "" {
+			continue
+		}
+		hasSession := jsonx.Truthy(routeField(p, "agent_session", "value"))
+		if !hasSession && (policy.AllowEmpty == nil || !paneEligibleEmptyIdle(p)) {
 			continue
 		}
 		if st := p.Val("agent_status"); st == "working" || st == "blocked" {
@@ -736,6 +754,9 @@ func PickSleepable(snapshot any, policy SleepPolicy) []Sleepable {
 		}
 		last, ok := policy.LastActive(p)
 		if !ok || policy.Now-last < idle {
+			continue
+		}
+		if !hasSession && !policy.AllowEmpty(p) {
 			continue
 		}
 		out = append(out, Sleepable{Pane: p, LastActive: last})
