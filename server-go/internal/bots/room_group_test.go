@@ -655,7 +655,7 @@ func TestRoomHeldBudgetConverges(t *testing.T) {
 	}
 	g.host.mu.Unlock()
 
-	g.owner(t, "@developer 你看下这个")
+	g.owner(t, "大家看下这个")
 	g.settle(t)
 	if got, want := postTexts(g.posts()), []string{fmt.Sprintf("draft %d", 1+roomHeldCeiling)}; !slices.Equal(got, want) {
 		t.Fatalf("posts = %q, want %q", got, want)

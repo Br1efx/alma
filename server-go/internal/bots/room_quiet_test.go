@@ -183,7 +183,7 @@ func TestRoomHeldRethinkWaitsAndReadsWhatCameIn(t *testing.T) {
 	}
 	g.host.mu.Unlock()
 
-	g.owner(t, "@developer 你看下这个")
+	g.owner(t, "大家看下这个")
 	g.settle(t)
 	if got := postTexts(g.posts()); !slices.Equal(got, []string{"第三段我看"}) {
 		t.Fatalf("posts = %q", got)

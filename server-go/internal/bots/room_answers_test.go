@@ -52,11 +52,11 @@ func TestRoomSlowBotAnswersBetweenFastTeammates(t *testing.T) {
 	n := g.devTurns(`{"actionable": false}`, func(k int, _ StartBotTurnOpts, _ <-chan struct{}) (string, string) {
 		if k <= commands {
 			g.host.say(fmt.Sprintf("peer_%d", k), "peer", "peer", fmt.Sprintf("update %d", k))
-			g.owner(t, fmt.Sprintf("@developer command %d", k+1))
+			g.owner(t, fmt.Sprintf("command %d", k+1))
 		}
 		return fmt.Sprintf("answer %d", k), ""
 	})
-	g.owner(t, "@developer command 1")
+	g.owner(t, "command 1")
 	g.settle(t)
 	got := postTexts(g.posts())
 	if len(got) < 3 || got[0] != fmt.Sprintf("answer %d", 1+roomOwnerWaits) {

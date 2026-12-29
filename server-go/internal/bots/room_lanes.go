@@ -319,8 +319,11 @@ type roomRunner struct {
 	// owed is when the owner's word this bot has yet to answer came in,
 	// zero when it answers to teammates only. A later word that is not for
 	// this bot neither stops it nor holds its draft. owedNext is a newer
-	// word for it that its turn at work was not stopped for.
-	owed, owedNext time.Time
+	// word for it that its turn at work was not stopped for. owedTo and
+	// owedNextTo record the routed targets (nil for an open room message)
+	// so an unanswered directed reply is not held by unrelated teammates.
+	owed, owedNext     time.Time
+	owedTo, owedNextTo []string
 	// ranAt is when the run at work began; ownerHeld counts its replies
 	// HELD against the owner's own newer words, heldRun those HELD for any
 	// newer words.
@@ -740,8 +743,10 @@ func (o *Orchestrator) runRunner(roomID, botID string) {
 			switch {
 			case !r.owedNext.IsZero():
 				r.owed, r.owedNext = r.owedNext, time.Time{}
+				r.owedTo, r.owedNextTo = r.owedNextTo, nil
 			case r.retry == nil && !r.putOff:
 				r.owed = time.Time{}
+				r.owedTo = nil
 			}
 		}
 		cancel()
@@ -820,6 +825,7 @@ func (o *Orchestrator) cancelRoomLanesExcept(roomID, exceptBotID string, markPau
 		r.pending = false
 		r.yieldSince = time.Time{}
 		r.owed, r.owedNext = time.Time{}, time.Time{}
+		r.owedTo, r.owedNextTo = nil, nil
 		if exceptBotID != "" && id == exceptBotID && r.busy {
 			r.pausedRoom = true
 			continue
@@ -882,8 +888,10 @@ func (o *Orchestrator) ownerSpokeLocked(roomID string, members []BotProfile, onl
 		r.yieldSince = time.Time{}
 		r.pausedRoom = false
 		r.owedNext = time.Time{}
+		r.owedNextTo = nil
 		if stop {
 			r.owed = time.Time{}
+			r.owedTo = nil
 		}
 		if r.cancel != nil {
 			r.cancel()
@@ -901,6 +909,10 @@ func (o *Orchestrator) ownerSpokeLocked(roomID string, members []BotProfile, onl
 		}
 		if r.cancel != nil {
 			r.owedNext = now
+			r.owedNextTo = slices.Clone(only)
+		} else {
+			r.owedTo = slices.Clone(only)
+			r.owedNextTo = nil
 		}
 	}
 	return stopped, kept
@@ -1374,6 +1386,9 @@ func (o *Orchestrator) roomHeldFollow(r *roomRunner, bot *BotProfile, h *roomHol
 		return roomHeldRepeat(*h.peer, later, posted, h.held), roomFiles(roomHeldLines(later))
 	}
 	newer := append(h.newer, later...)
+	if h.directed {
+		return roomHeldFreshDirected(newer, posted, h.held), roomFiles(roomHeldLines(newer))
+	}
 	return roomHeldFresh(newer, posted, h.held), roomFiles(roomHeldLines(newer))
 }
 
@@ -1823,9 +1838,10 @@ func firstLine(s string) string {
 // roomHold is why a draft was HELD: the newer messages it was not written
 // against, or (peer) the teammate post it repeats.
 type roomHold struct {
-	held  int
-	newer []RoomLine
-	peer  *RoomLine
+	held     int
+	newer    []RoomLine
+	peer     *RoomLine
+	directed bool
 }
 
 // commitLane passes a draft through the room's commit gate. It returns nil
@@ -1853,6 +1869,9 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 	roomPaused := st.paused
 	pausedSelf := r.pausedRoom
 	owes, ownerHeld, heldRun := !r.owed.IsZero(), r.ownerHeld, r.heldRun
+	owedTo := slices.Clone(r.owedTo)
+	hasOwedNext := !r.owedNext.IsZero()
+	owedNextTo := slices.Clone(r.owedNextTo)
 	// The owner waits for this member and has not heard from it.
 	unanswered := owes && st.spoke[bot.ID] == 0
 	directed := maps2Clone(st.directed)
@@ -1864,10 +1883,17 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 	}
 	allowPausedPost := roomPaused && pausedSelf
 
+	activeTo := owedTo
+	if hasOwedNext && ownerHeld > 0 {
+		activeTo = owedNextTo
+	}
+
 	// Freshness: anything a teammate or the owner posted that this draft
 	// was not written against. A bot never shown the room (seen 0) passes,
-	// and an answer the owner is waiting for is not held for what the owner
-	// then put to others (stale counts the lines that do hold it).
+	// an answer the owner is waiting for is not held for what the owner
+	// then put to others, and a directly addressed answer is not held by
+	// unrelated teammates who were not addressed (stale counts the lines
+	// that do hold it).
 	var newer []RoomLine
 	stale, fromOwner := 0, 0
 	newest := seen
@@ -1876,6 +1902,9 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 		if seen > 0 && l.Seq > seen && l.Kind != "system" && !(l.Kind == "bot" && l.BotID == bot.ID) {
 			newer = append(newer, l)
 			if owes && directedAway(l, bot.ID, directed) {
+				continue
+			}
+			if unanswered && len(activeTo) > 0 && l.Kind == "bot" && !slices.Contains(activeTo, l.BotID) {
 				continue
 			}
 			stale++
@@ -1914,8 +1943,12 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 			stdlog.Printf("[Room] %s in %s: HELD %d times, draft dropped", bot.Slug, room.ThreadID, held-1)
 			return nil
 		}
+		holdDirected := unanswered && len(activeTo) > 0
+		if hasOwedNext && fromOwner > 0 {
+			holdDirected = len(owedNextTo) > 0
+		}
 		stdlog.Printf("[Room] %s in %s: HELD #%d (fresh: %d newer)", bot.Slug, room.ThreadID, held, len(newer))
-		return &roomHold{held: held, newer: newer}
+		return &roomHold{held: held, newer: newer, directed: holdDirected}
 	}
 	// A verbatim repeat of a teammate can never pass, however often it is
 	// sent; a restatement of a post since the owner's word neither.
@@ -2082,6 +2115,28 @@ func roomHeldFresh(newer []RoomLine, posted []string, held int) string {
 		out += roomHeldEscalation(held, []string{
 			"- if the task still has an item after the LAST one posted, post exactly that one (it passes now — you have been shown the state);",
 			`- otherwise, or if you are unsure, reply "(no output)" and let a teammate take it. Silence is a valid answer; a late "catching up" post is worse than quiet.`,
+		})
+	}
+	return out
+}
+
+// roomHeldFreshDirected is the freshness HELD envelope when the owner
+// directly addressed this member (by mention or quote reply): it shows the
+// newer messages without nudging the member to drop its answer with
+// "(no output)".
+func roomHeldFreshDirected(newer []RoomLine, posted []string, held int) string {
+	shown := roomHeldLines(newer)
+	lines := make([]string, 0, len(shown))
+	for _, l := range shown {
+		lines = append(lines, roomHeldLine(l, 200))
+	}
+	out := fmt.Sprintf("[Room] HELD — your reply was NOT posted. %d newer message(s) in the room you had not been shown:\n%s", len(newer), strings.Join(lines, "\n"))
+	out += roomHeldPosted(posted)
+	out += "\n\nThe owner addressed you directly and is still waiting for your answer. Review the newer message(s) above, update your reply if needed, and send it now — your next reply goes through. Do not stay silent just because a teammate spoke; reply \"(no output)\" only if the owner explicitly told you to stop or cancelled the request."
+	if held >= roomHeldEscalateAt {
+		out += roomHeldEscalation(held, []string{
+			"- post your direct answer to the owner now (it passes now — you have been shown the state);",
+			`- reply "(no output)" only if the owner explicitly told you to stop or cancelled the request.`,
 		})
 	}
 	return out

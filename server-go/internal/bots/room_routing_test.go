@@ -265,3 +265,210 @@ func TestRoomQuietWithAReason(t *testing.T) {
 		t.Fatalf("posts = %q, want %q", got, want)
 	}
 }
+
+// A bot directly @mentioned by the owner is not HELD when an unrelated
+// teammate posts while it is working.
+func TestRoomDirectedMentionNotHeldByTeammate(t *testing.T) {
+	g := newGroupFixture(t)
+	g.set(func(h *fakeHost) {
+		h.smallFn = gateFn(`{"responseMode":"me"}`, `{"actionable": false}`)
+		h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+			if opts.BotID != g.dev.ID {
+				return "(no output)", ""
+			}
+			if strings.Contains(opts.UserText, "HELD") {
+				return "(no output)", ""
+			}
+			g.host.say("des_1", g.des.ID, g.des.Slug, "我这边先同步一下设计稿进度")
+			return "报错原因是配置文件里缺少 timeout 字段", ""
+		}
+	})
+
+	g.owner(t, "@developer 查一下这个报错原因")
+	g.settle(t)
+	if got, want := postTexts(g.posts()), []string{"报错原因是配置文件里缺少 timeout 字段"}; !slices.Equal(got, want) {
+		t.Fatalf("posts = %q, want %q", got, want)
+	}
+	if n := len(g.turnsOf(g.dev.ID)); n != 1 {
+		t.Fatalf("developer thought %d times, want 1 (no HELD)", n)
+	}
+}
+
+// A bot directly replied to (quoted) by the owner is not HELD when an
+// unrelated teammate posts while it is preparing its answer.
+func TestRoomDirectedQuoteReplyNotHeldByTeammate(t *testing.T) {
+	g := newGroupFixture(t)
+	g.set(func(h *fakeHost) {
+		h.smallFn = gateFn(`{"responseMode":"me"}`, `{"actionable": false}`)
+		h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+			if opts.BotID != g.des.ID {
+				return "(no output)", ""
+			}
+			if strings.Contains(opts.UserText, "HELD") {
+				return "(no output)", ""
+			}
+			g.host.say("dev_1", g.dev.ID, g.dev.Slug, "我把单测跑完了")
+			return "设成 5 分钟是为了避开下游限流", ""
+		}
+	})
+
+	g.ownerReply(t, "这个参数为什么是 5 分钟？", quoteOfBot(g.des, "建议缓存设成 5 分钟"))
+	g.settle(t)
+	if got, want := postTexts(g.posts()), []string{"设成 5 分钟是为了避开下游限流"}; !slices.Equal(got, want) {
+		t.Fatalf("posts = %q, want %q", got, want)
+	}
+	if n := len(g.turnsOf(g.des.ID)); n != 1 {
+		t.Fatalf("designer thought %d times, want 1 (no HELD)", n)
+	}
+}
+
+// "@developer AAA" then "@designer BBB": when Designer posts first,
+// Developer's direct answer to AAA is still not HELD by Designer's post.
+func TestRoomDirectedSequentialMentionsNeitherHeldByOther(t *testing.T) {
+	g := newGroupFixture(t)
+	s := g.slow("AAA", "BBB")
+	g.owner(t, "@developer AAA")
+	g.waitTurns(t, 1)
+	g.owner(t, "@designer BBB")
+	g.waitTurns(t, 2)
+
+	// Designer answers BBB first; Developer finishes AAA afterwards.
+	s.only[g.des.Slug] <- struct{}{}
+	waitForCondition(t, 2*time.Second, func() bool { return len(g.posts()) == 1 })
+	s.only[g.dev.Slug] <- struct{}{}
+	g.settle(t)
+
+	if got, want := postTexts(g.posts()), []string{"designer answers BBB", "developer answers AAA"}; !slices.Equal(got, want) {
+		t.Fatalf("posts = %q, want %q", got, want)
+	}
+	if n := len(g.turnsOf(g.dev.ID)); n != 1 {
+		t.Fatalf("developer thought %d times, want 1", n)
+	}
+	if n := len(g.turnsOf(g.des.ID)); n != 1 {
+		t.Fatalf("designer thought %d times, want 1", n)
+	}
+}
+
+// When the owner addresses two members directly, an unaddressed third
+// member posting does not hold them, and a HELD caused by the co-addressed
+// teammate uses the directed envelope instead of nudging toward silence.
+func TestRoomDirectedMultiTargetHeldUsesDirectedEnvelope(t *testing.T) {
+	// First: when only an unaddressed third member (Alma) posts, Developer is not HELD.
+	t.Run("unaddressed peer does not hold", func(t *testing.T) {
+		g := newGroupFixture(t)
+		g.set(func(h *fakeHost) {
+			h.smallFn = gateFn(`{"responseMode":"me"}`, `{"actionable": false}`)
+			h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+				if opts.BotID != g.dev.ID {
+					return "(no output)", ""
+				}
+				g.host.say("alma_1", DefaultBotID, "alma", "路过补充一句")
+				return "后端接口确认没问题", ""
+			}
+		})
+		g.owner(t, "@designer @developer 你们俩对一下接口")
+		g.settle(t)
+		if got, want := postTexts(g.posts()), []string{"后端接口确认没问题"}; !slices.Equal(got, want) {
+			t.Fatalf("posts = %q, want %q", got, want)
+		}
+		if n := len(g.turnsOf(g.dev.ID)); n != 1 {
+			t.Fatalf("developer thought %d times, want 1 (unaddressed peer should not hold)", n)
+		}
+	})
+
+	g := newGroupFixture(t)
+	var devCalls atomic.Int32
+	g.set(func(h *fakeHost) {
+		h.smallFn = gateFn(`{"responseMode":"me"}`, `{"actionable": false}`)
+		h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+			if opts.BotID != g.dev.ID {
+				return "(no output)", ""
+			}
+			switch devCalls.Add(1) {
+			case 1:
+				// Alma is not addressed, Designer is co-addressed.
+				g.host.say("alma_1", DefaultBotID, "alma", "路过补充一句")
+				g.host.say("des_1", g.des.ID, g.des.Slug, "前端接口我确认过了")
+				return "后端接口草案", ""
+			default:
+				return "后端接口也已对齐", ""
+			}
+		}
+	})
+
+	g.owner(t, "@designer @developer 你们俩对一下接口")
+	g.settle(t)
+	if got, want := postTexts(g.posts()), []string{"后端接口也已对齐"}; !slices.Equal(got, want) {
+		t.Fatalf("posts = %q, want %q", got, want)
+	}
+	devTurns := g.turnsOf(g.dev.ID)
+	if len(devTurns) != 2 {
+		t.Fatalf("developer thought %d times, want 2", len(devTurns))
+	}
+	follow := devTurns[1]
+	for _, want := range []string{
+		"[Room] HELD — your reply was NOT posted.",
+		"The owner addressed you directly and is still waiting for your answer.",
+		"Do not stay silent just because a teammate spoke",
+	} {
+		if !strings.Contains(follow, want) {
+			t.Fatalf("directed HELD lacks %q:\n%s", want, follow)
+		}
+	}
+	for _, bad := range []string{"Usually your draft is now wrong", "let a teammate take it", "Silence is a valid answer"} {
+		if strings.Contains(follow, bad) {
+			t.Fatalf("directed HELD should not say %q:\n%s", bad, follow)
+		}
+	}
+
+	esc := roomHeldFreshDirected([]RoomLine{{Kind: "bot", Slug: "designer", Name: "Designer", Text: "update"}}, []string{"1. Designer (@designer): update"}, roomHeldEscalateAt)
+	if !strings.Contains(esc, "post your direct answer to the owner now") || strings.Contains(esc, "let a teammate take it") {
+		t.Fatalf("directed HELD escalation:\n%s", esc)
+	}
+}
+
+// Open group messages (and quote replies turned to the whole room) still
+// trigger normal HELD when a teammate posts mid-turn.
+func TestRoomOpenGroupTaskStillHeldOnTeammatePost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		send func(g *groupFixture)
+	}{
+		{"open message", func(g *groupFixture) { g.owner(t, "大家帮忙看下这个问题") }},
+		{"quote to room", func(g *groupFixture) {
+			g.ownerReply(t, "你们都看看这个怎么改", quoteOfBot(g.des, "原方案"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGroupFixture(t)
+			var devCalls atomic.Int32
+			g.set(func(h *fakeHost) {
+				h.smallFn = gateFn(`{"responseMode":"each"}`, `{"actionable": false}`)
+				h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+					if opts.BotID != g.dev.ID {
+						return "(no output)", ""
+					}
+					if devCalls.Add(1) == 1 {
+						g.host.say("des_1", g.des.ID, g.des.Slug, "我先查第一部分")
+						return "我来查第一部分", ""
+					}
+					return "那我查第二部分", ""
+				}
+			})
+
+			tc.send(g)
+			g.settle(t)
+			if got, want := postTexts(g.posts()), []string{"那我查第二部分"}; !slices.Equal(got, want) {
+				t.Fatalf("posts = %q, want %q", got, want)
+			}
+			devTurns := g.turnsOf(g.dev.ID)
+			if len(devTurns) != 2 {
+				t.Fatalf("developer thought %d times, want 2 (HELD once)", len(devTurns))
+			}
+			if !strings.HasPrefix(devTurns[1], "[Room] HELD — your reply was NOT posted.") ||
+				!strings.Contains(devTurns[1], "Usually your draft is now wrong.") {
+				t.Fatalf("open group HELD envelope:\n%s", devTurns[1])
+			}
+		})
+	}
+}
