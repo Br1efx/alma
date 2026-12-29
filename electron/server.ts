@@ -27773,6 +27773,7 @@ Be precise - only select memories that truly match what the user wants to delete
                         messageId: assistantMessageId,
                         userId: memoryUserId,
                         userIds: memoryLinkedIds,
+                        embeddingProvider,
                         metadata: {
                             source: 'auto',
                             tags: ['conversation-summary'],

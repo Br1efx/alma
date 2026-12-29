@@ -135,9 +135,11 @@ export interface AddMemoryOptions {
 }
 
 export interface AddMemoryWithDedupOptions extends AddMemoryOptions {
-    candidateLimit?: number; // top-K vector search (default 5)
+    candidateLimit?: number; // top-K vector search (default 10)
     candidateThreshold?: number; // minimum cosine score to consider (default 0.3)
     userIds?: string[]; // namespace scope for the candidate search
+    embeddingProvider?: EmbeddingProvider; // used to re-embed if LLM dedup rewrites content
+    reembed?: (text: string) => Promise<number[]>; // custom re-embed callback (overrides embeddingProvider)
 }
 
 export interface AddMemoryWithDedupResult {
@@ -710,8 +712,10 @@ export class MemoryService {
 
     // Two-stage dedup-aware insert. Stage 1 vector-searches for similar memories;
     // Stage 2 asks an LLM whether the new content is genuinely redundant. Falls
-    // through to a normal insert if no candidates exist or the LLM call fails.
-    // Returns { skipped: true } when the new memory is dropped as a duplicate.
+    // through to a normal insert if no candidates exist, or if the LLM call fails
+    // with no [manual] candidate present (defers when a [manual] candidate exists).
+    // Re-embeds when dedup rewrites the content and skips if re-embedding fails.
+    // Returns { skipped: true } when the new memory is dropped or deferred.
     async addMemoryWithLLMDedup(
         content: string,
         embedding: number[],
@@ -752,6 +756,8 @@ export class MemoryService {
                 console.log(`[Memory]   ${i + 1}. score=${m.score.toFixed(3)}: "${m.content.substring(0, 60)}..."`);
             });
 
+            const hasManualCandidate = candidates.some(m => (m.metadata as MemoryMetadata | null | undefined)?.source === 'manual');
+
             const candidateList = candidates
                 .map((m, i) => {
                     const meta = m.metadata as MemoryMetadata;
@@ -782,6 +788,7 @@ Respond with ONLY a JSON object:
 
 Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`;
 
+            let dedupFailureReason: string | null = null;
             try {
                 const dedupResult = await generateText({
                     model: llmModel,
@@ -790,13 +797,24 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                 console.log(`[Memory] Dedup LLM response: ${dedupResult.text}`);
 
                 const jsonMatch = dedupResult.text.match(/\{[\s\S]*\}/);
-                if (jsonMatch) {
+                if (!jsonMatch) {
+                    dedupFailureReason = 'dedup response did not contain JSON';
+                } else {
                     try {
-                        const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number; content?: string };
-                        if (parsed.isDuplicate === true) {
+                        const parsed = JSON.parse(jsonMatch[0]) as {
+                            isDuplicate?: unknown;
+                            reason?: unknown;
+                            duplicateOf?: unknown;
+                            content?: unknown;
+                        };
+                        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.isDuplicate !== 'boolean') {
+                            dedupFailureReason = 'dedup response missing valid boolean isDuplicate';
+                        } else if (parsed.isDuplicate) {
                             const idx = typeof parsed.duplicateOf === 'number' ? parsed.duplicateOf - 1 : -1;
                             const dup = idx >= 0 ? candidates[idx] : undefined;
-                            const reason = parsed.reason || (dup ? `duplicate of #${idx + 1}` : 'LLM marked as duplicate');
+                            const reason =
+                                (typeof parsed.reason === 'string' && parsed.reason) ||
+                                (dup ? `duplicate of #${idx + 1}` : 'LLM marked as duplicate');
                             console.log(`[Memory] Skipping duplicate — ${reason}`);
                             return {
                                 memory: null,
@@ -804,20 +822,58 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                                 reason,
                                 duplicateOf: dup ? { id: dup.id, content: dup.content, score: dup.score } : undefined,
                             };
-                        }
-                        if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
+                        } else if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
                             contentToInsert = parsed.content.trim();
                         }
                     } catch {
-                        console.log('[Memory] Failed to parse dedup response, proceeding with add');
+                        dedupFailureReason = 'failed to parse dedup response';
                     }
                 }
             } catch (err) {
-                console.error('[Memory] Dedup LLM call failed, proceeding with add:', err);
+                dedupFailureReason = 'dedup LLM call failed';
+                console.error('[Memory] Dedup LLM call failed:', err);
+            }
+
+            if (dedupFailureReason) {
+                if (hasManualCandidate) {
+                    const reason = `${dedupFailureReason} with [manual] candidate present`;
+                    console.warn(`[Memory] Deferring auto memory write — ${reason}`);
+                    return { memory: null, skipped: true, reason };
+                }
+                console.log(`[Memory] ${dedupFailureReason}, proceeding with add`);
             }
         }
 
-        const memory = await this.addMemory(contentToInsert, embedding, options);
+        let embeddingToInsert = embedding;
+        if (contentToInsert !== trimmed) {
+            const reembedFn =
+                options?.reembed ??
+                (options?.embeddingProvider ? (text: string) => this.generateEmbedding(text, options.embeddingProvider!) : null);
+            if (!reembedFn) {
+                const reason = 'cannot re-embed rewritten memory content without an embedder';
+                console.warn(`[Memory] Skipping rewritten memory — ${reason}`);
+                return { memory: null, skipped: true, reason };
+            }
+            try {
+                const updatedEmbedding = await reembedFn(contentToInsert);
+                if (
+                    !Array.isArray(updatedEmbedding) ||
+                    updatedEmbedding.length === 0 ||
+                    updatedEmbedding.some(v => typeof v !== 'number' || !Number.isFinite(v))
+                ) {
+                    const reason = 're-embedding rewritten memory content returned empty vector';
+                    console.warn(`[Memory] Skipping rewritten memory — ${reason}`);
+                    return { memory: null, skipped: true, reason };
+                }
+                embeddingToInsert = updatedEmbedding;
+            } catch (err) {
+                const reason = 'failed to re-embed rewritten memory content';
+                console.error(`[Memory] Skipping rewritten memory — ${reason}:`, err);
+                return { memory: null, skipped: true, reason };
+            }
+        }
+
+        const memory = await this.addMemory(contentToInsert, embeddingToInsert, options);
         return { memory, skipped: false };
     }
 

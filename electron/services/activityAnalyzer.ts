@@ -511,11 +511,13 @@ export async function pushActivityMemory(
         // pollute the memory body or its embedding.
         const content = cand.content.trim();
         if (!content) continue;
+        const embedText = (text: string) =>
+            embeddingProvider
+                ? memoryService.generateEmbedding(text, embeddingProvider)
+                : localEmbeddingService.generateEmbedding(text);
         let embedding: number[] = [];
         try {
-            embedding = embeddingProvider
-                ? await memoryService.generateEmbedding(content, embeddingProvider)
-                : await localEmbeddingService.generateEmbedding(content);
+            embedding = await embedText(content);
         } catch (err) {
             console.error('[ActivityAnalyzer] embedding unavailable, skipping memory push:', err);
             return;
@@ -523,6 +525,7 @@ export async function pushActivityMemory(
         try {
             const tags = projectTag ? [cand.type, `project:${projectTag}`] : [cand.type];
             const { skipped, reason } = await memoryService.addMemoryWithLLMDedup(content, embedding, llmModel, {
+                reembed: embedText,
                 metadata: {
                     source: 'auto',
                     tags,

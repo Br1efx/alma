@@ -504,6 +504,8 @@ func (r *memoryRun) embedVec(ctx context.Context, text string) (*nodebridge.Memo
 	switch {
 	case err != nil:
 		return nil, nil, err
+	case emb == nil:
+		return nil, nil, errors.New("empty embedding")
 	case emb.NoProvider:
 		return nil, nil, errors.New("no embedding provider")
 	case emb.Failed:
@@ -808,6 +810,7 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 			}
 		}
 		lines := make([]string, len(candidates))
+		hasManualCandidate := false
 		for i, m := range candidates {
 			tag, err := durabilityTag(m)
 			if err != nil {
@@ -815,6 +818,7 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 			}
 			sourceTag := ""
 			if o, ok := jsonx.AsObject(m.metadata); ok && o.Val("source") == "manual" {
+				hasManualCandidate = true
 				sourceTag = "[manual] "
 			}
 			lines[i] = strconv.Itoa(i+1) + ". " + sourceTag + tag + " " + m.content + " " + memoryTemporalContext(m)
@@ -822,22 +826,38 @@ func (r *memoryRun) addOp(ctx context.Context, op memoryOp, anchors []any) error
 		self := &sleepMemory{createdAt: dbrow.Now(), metadata: meta}
 		prompt := memoryTimeRules + "\n\nNew memory to add: \"" + trimmed + "\" " + memoryTemporalContext(self) + "\n\nExisting memories in the database:\n" + strings.Join(lines, "\n") + dedupTail
 		text, err := r.prompt(ctx, prompt)
+		dedupFailureReason := ""
 		if err != nil {
-			log.Printf("[Memory] Dedup LLM call failed, proceeding with add: %v", err)
-		} else if span := objectSpan.FindString(text); span != "" {
-			v, err := jsonx.Parse([]byte(span))
-			if err != nil {
-				log.Print("[Memory] Failed to parse dedup response, proceeding with add")
-			} else if o, ok := jsonx.AsObject(v); ok {
-				if o.Val("isDuplicate") == true {
-					log.Print("[Memory] Skipping duplicate")
-					return nil
-				}
-				if c, ok := o.Val("content").(string); ok && jsonx.TrimJS(c) != "" {
-					contentToInsert = jsonx.TrimJS(c)
-				}
-			}
+			dedupFailureReason = fmt.Sprintf("dedup LLM call failed: %v", err)
+		} else if span := objectSpan.FindString(text); span == "" {
+			dedupFailureReason = "dedup response did not contain JSON"
+		} else if v, err := jsonx.Parse([]byte(span)); err != nil {
+			dedupFailureReason = "failed to parse dedup response"
+		} else if o, ok := jsonx.AsObject(v); !ok {
+			dedupFailureReason = "dedup response was not a JSON object"
+		} else if isDup, ok := o.Val("isDuplicate").(bool); !ok {
+			dedupFailureReason = "dedup response missing valid boolean isDuplicate"
+		} else if isDup {
+			log.Print("[Memory] Skipping duplicate")
+			return nil
+		} else if c, ok := o.Val("content").(string); ok && jsonx.TrimJS(c) != "" {
+			contentToInsert = jsonx.TrimJS(c)
 		}
+		if dedupFailureReason != "" {
+			if hasManualCandidate {
+				log.Printf("[Memory] Deferring auto memory write — %s with [manual] candidate present", dedupFailureReason)
+				return nil
+			}
+			log.Printf("[Memory] %s, proceeding with add", dedupFailureReason)
+		}
+	}
+	if contentToInsert != trimmed && emb != nil {
+		reemb, vec, err := r.embedVec(ctx, contentToInsert)
+		if err != nil || reemb == nil || len(vec) == 0 {
+			log.Printf("[Memory] Skipping rewritten memory — failed to re-embed rewritten content: %v", err)
+			return nil
+		}
+		emb = reemb
 	}
 	var row *jsonx.Object
 	err = writeTx(ctx, r.db, func(tx *sql.Tx) (err error) {

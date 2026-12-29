@@ -1,5 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import { dedupeRetrievedMemories, MEMORY_SUMMARIZATION_PROMPT } from './memory-service';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { LanguageModel } from 'ai';
+import type { Memory, MemoryWithScore } from './database-schema';
+
+const generateTextMock = vi.fn();
+
+vi.mock('ai', async () => {
+    const actual = await vi.importActual<typeof import('ai')>('ai');
+    return {
+        ...actual,
+        generateText: (...args: unknown[]) => generateTextMock(...args),
+    };
+});
+
+import { dedupeRetrievedMemories, MEMORY_SUMMARIZATION_PROMPT, MemoryService } from './memory-service';
 
 describe('dedupeRetrievedMemories', () => {
     it('collapses normalized exact duplicates and prefers manual over auto', () => {
@@ -58,5 +71,223 @@ describe('MEMORY_SUMMARIZATION_PROMPT', () => {
     it('warns not to re-add manually saved memories and to preserve exact identifiers', () => {
         expect(MEMORY_SUMMARIZATION_PROMPT).toContain('alma memory add');
         expect(MEMORY_SUMMARIZATION_PROMPT).toContain('Copy exact identifiers');
+    });
+});
+
+describe('MemoryService.addMemoryWithLLMDedup', () => {
+    const fakeModel = {} as LanguageModel;
+    const originalContent = 'User switches theme manually and also prefers compact density';
+    const rewrittenContent = 'User prefers compact UI density';
+
+    const vectorForText = (text: string): number[] => {
+        if (text === originalContent) return [1, 0, 0, 0];
+        if (text === rewrittenContent) return [0, 1, 0, 0];
+        return [0, 0, 1, 0];
+    };
+
+    const makeCandidate = (source: 'manual' | 'auto'): MemoryWithScore => ({
+        id: `${source}-1`,
+        content: 'User switches theme manually with no fixed default',
+        score: 0.82,
+        metadata: { source, durability: 'permanent', tags: [], importance: 0.8, accessCount: 0 },
+        threadId: null,
+        messageId: null,
+        userId: null,
+        createdAt: '2026-05-01T00:00:00.000Z',
+        updatedAt: '2026-05-01T00:00:00.000Z',
+    });
+
+    const createHarness = (candidates: MemoryWithScore[]) => {
+        const service = new MemoryService();
+        (service as unknown as { db: unknown; sqlite: unknown }).db = {};
+        (service as unknown as { sqlite: unknown }).sqlite = {};
+
+        const inserted: Array<{ content: string; embedding: number[] }> = [];
+        vi.spyOn(service, 'searchMemories').mockResolvedValue(candidates);
+        vi.spyOn(service, 'addMemory').mockImplementation(async (content, embedding, options) => {
+            inserted.push({ content, embedding: [...embedding] });
+            return {
+                id: `mem-${inserted.length}`,
+                content,
+                metadata: {
+                    source: options?.metadata?.source ?? 'auto',
+                    tags: options?.metadata?.tags ?? [],
+                    importance: options?.metadata?.importance ?? 0.5,
+                    accessCount: 0,
+                    ...options?.metadata,
+                },
+                threadId: options?.threadId ?? null,
+                messageId: options?.messageId ?? null,
+                userId: options?.userId ?? null,
+                createdAt: '2026-05-02T00:00:00.000Z',
+                updatedAt: '2026-05-02T00:00:00.000Z',
+            } as Memory;
+        });
+
+        const reembed = vi.fn(async (text: string) => vectorForText(text));
+        return { service, inserted, reembed };
+    };
+
+    beforeEach(() => {
+        generateTextMock.mockReset();
+    });
+
+    it('inserts with original vector and does not re-embed on explicit isDuplicate: false without rewrite', async () => {
+        const { service, inserted, reembed } = createHarness([makeCandidate('manual')]);
+        generateTextMock.mockResolvedValueOnce({ text: '{"isDuplicate": false}' });
+
+        const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+            reembed,
+            metadata: { source: 'auto' },
+        });
+
+        expect(res.skipped).toBe(false);
+        expect(res.memory?.content).toBe(originalContent);
+        expect(reembed).not.toHaveBeenCalled();
+        expect(inserted).toEqual([{ content: originalContent, embedding: vectorForText(originalContent) }]);
+    });
+
+    it('does not re-embed when LLM echoes identical content modulo whitespace', async () => {
+        const { service, inserted, reembed } = createHarness([makeCandidate('manual')]);
+        generateTextMock.mockResolvedValueOnce({ text: JSON.stringify({ isDuplicate: false, content: `  ${originalContent}  ` }) });
+
+        const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+            reembed,
+            metadata: { source: 'auto' },
+        });
+
+        expect(res.skipped).toBe(false);
+        expect(reembed).not.toHaveBeenCalled();
+        expect(inserted).toEqual([{ content: originalContent, embedding: vectorForText(originalContent) }]);
+    });
+
+    it('defers auto write on LLM timeout or malformed/incomplete JSON when a [manual] candidate is present', async () => {
+        const failureCases: Array<{ name: string; setup: () => void }> = [
+            { name: 'timeout error', setup: () => generateTextMock.mockRejectedValueOnce(new Error('Request timed out')) },
+            { name: 'plain non-JSON text', setup: () => generateTextMock.mockResolvedValueOnce({ text: 'Unable to decide right now.' }) },
+            { name: 'unclosed JSON', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"isDuplicate": false' }) },
+            { name: 'malformed JSON in braces', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{isDuplicate: false}' }) },
+            { name: 'empty JSON object', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{}' }) },
+            { name: 'missing isDuplicate with content', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"content": "hijacked rewrite"}' }) },
+            {
+                name: 'non-boolean isDuplicate with content',
+                setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"isDuplicate": "false", "content": "hijacked rewrite"}' }),
+            },
+        ];
+
+        for (const tc of failureCases) {
+            const { service, inserted, reembed } = createHarness([makeCandidate('manual')]);
+            tc.setup();
+
+            const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+                reembed,
+                metadata: { source: 'auto' },
+            });
+
+            expect(res.skipped, tc.name).toBe(true);
+            expect(res.memory, tc.name).toBeNull();
+            expect(inserted, tc.name).toHaveLength(0);
+            expect(reembed, tc.name).not.toHaveBeenCalled();
+        }
+    });
+
+    it('falls back to inserting original content (never unvalidated rewrite) when no [manual] candidate is present', async () => {
+        const failureCases: Array<{ name: string; setup: () => void }> = [
+            { name: 'timeout error', setup: () => generateTextMock.mockRejectedValueOnce(new Error('Request timed out')) },
+            { name: 'plain non-JSON text', setup: () => generateTextMock.mockResolvedValueOnce({ text: 'Unable to decide right now.' }) },
+            { name: 'unclosed JSON', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"isDuplicate": false' }) },
+            { name: 'malformed JSON in braces', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{isDuplicate: false}' }) },
+            { name: 'empty JSON object', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{}' }) },
+            { name: 'missing isDuplicate with content', setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"content": "hijacked rewrite"}' }) },
+            {
+                name: 'non-boolean isDuplicate with content',
+                setup: () => generateTextMock.mockResolvedValueOnce({ text: '{"isDuplicate": "false", "content": "hijacked rewrite"}' }),
+            },
+        ];
+
+        for (const tc of failureCases) {
+            const { service, inserted, reembed } = createHarness([makeCandidate('auto')]);
+            tc.setup();
+
+            const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+                reembed,
+                metadata: { source: 'auto' },
+            });
+
+            expect(res.skipped, tc.name).toBe(false);
+            expect(res.memory?.content, tc.name).toBe(originalContent);
+            expect(reembed, tc.name).not.toHaveBeenCalled();
+            expect(inserted, tc.name).toEqual([{ content: originalContent, embedding: vectorForText(originalContent) }]);
+        }
+    });
+
+    it('re-embeds rewritten content so persisted text and vector match', async () => {
+        const { service, inserted, reembed } = createHarness([makeCandidate('manual')]);
+        generateTextMock.mockResolvedValueOnce({ text: JSON.stringify({ isDuplicate: false, content: rewrittenContent }) });
+
+        const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+            reembed,
+            metadata: { source: 'auto' },
+        });
+
+        expect(res.skipped).toBe(false);
+        expect(res.memory?.content).toBe(rewrittenContent);
+        expect(reembed).toHaveBeenCalledTimes(1);
+        expect(reembed).toHaveBeenCalledWith(rewrittenContent);
+        expect(inserted).toEqual([{ content: rewrittenContent, embedding: vectorForText(rewrittenContent) }]);
+    });
+
+    it('uses embeddingProvider via generateEmbedding when re-embedding rewritten content', async () => {
+        const { service, inserted } = createHarness([makeCandidate('auto')]);
+        const genSpy = vi.spyOn(service, 'generateEmbedding').mockImplementation(async text => vectorForText(text));
+        generateTextMock.mockResolvedValueOnce({ text: JSON.stringify({ isDuplicate: false, content: rewrittenContent }) });
+
+        const provider = { type: 'openai' as const, apiKey: 'test-key', model: 'text-embedding-3-small' };
+        const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+            embeddingProvider: provider,
+            metadata: { source: 'auto' },
+        });
+
+        expect(res.skipped).toBe(false);
+        expect(genSpy).toHaveBeenCalledTimes(1);
+        expect(genSpy).toHaveBeenCalledWith(rewrittenContent, provider);
+        expect(inserted).toEqual([{ content: rewrittenContent, embedding: vectorForText(rewrittenContent) }]);
+    });
+
+    it('aborts write and never persists stale vector when re-embedding fails, returns empty, or no embedder is available', async () => {
+        const cases: Array<{ name: string; reembed?: (text: string) => Promise<number[]> }> = [
+            {
+                name: 're-embed throws',
+                reembed: vi.fn(async () => {
+                    throw new Error('embedding endpoint unavailable');
+                }),
+            },
+            {
+                name: 're-embed returns empty vector',
+                reembed: vi.fn(async () => []),
+            },
+            {
+                name: 're-embed returns non-finite vector',
+                reembed: vi.fn(async () => [Number.NaN, 0.5]),
+            },
+            {
+                name: 'no embedder configured',
+                reembed: undefined,
+            },
+        ];
+
+        for (const tc of cases) {
+            const { service, inserted } = createHarness([makeCandidate('auto')]);
+            generateTextMock.mockResolvedValueOnce({ text: JSON.stringify({ isDuplicate: false, content: rewrittenContent }) });
+
+            const res = await service.addMemoryWithLLMDedup(originalContent, vectorForText(originalContent), fakeModel, {
+                reembed: tc.reembed,
+                metadata: { source: 'auto' },
+            });
+
+            expect(res.skipped, tc.name).toBe(true);
+            expect(res.memory, tc.name).toBeNull();
+            expect(inserted, tc.name).toHaveLength(0);
+        }
     });
 });
