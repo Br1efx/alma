@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -1424,6 +1425,52 @@ func (a *App) cmpQueueRemove(key, id string) {
 		delete(a.cmp.queue, key)
 		delete(a.cmp.sendAll, key)
 	}
+}
+
+// cmpQueuePullBack removes a queued row and restores its text, attachments,
+// and reply/quotes into the main composer (safely merging with any existing
+// draft) so the user can keep editing it without auto-sending.
+func (a *App) cmpQueuePullBack(key, id string) bool {
+	var row *cmpQueued
+	for _, m := range a.cmp.queue[key] {
+		if m.id == id {
+			row = m
+			break
+		}
+	}
+	if row == nil {
+		return false
+	}
+	a.cmpQueueRemove(key, id)
+	if a.cmp.editID == id {
+		a.cmp.editID, a.cmp.editText = "", ""
+	}
+	if a.draft == nil {
+		a.draft = map[string]string{}
+	}
+	cur := a.draft[key]
+	next := cur
+	if strings.TrimSpace(row.content) != "" {
+		if strings.TrimSpace(cur) == "" {
+			next = row.content
+		} else {
+			next = strings.TrimRight(cur, " \t\r\n") + "\n\n" + row.content
+		}
+	}
+	a.draft[key] = next
+	if strings.Contains(next, "@") {
+		a.cmpRefS()
+	}
+	if len(row.atts) > 0 {
+		if a.cmp.atts == nil {
+			a.cmp.atts = map[string][]*cmpAtt{}
+		}
+		a.cmp.atts[key] = append(a.cmp.atts[key], row.atts...)
+	}
+	a.n3aReplyRestore(key, id)
+	a.cmp.caret, a.cmp.caretKey, a.cmp.caretEnd = utf8.RuneCountInString(next), key, 0
+	a.n3aS().focus[key] = true
+	return true
 }
 
 // cmpQueueMove is moveQueuedMessage.

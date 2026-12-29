@@ -465,6 +465,7 @@
             "sendNow": "큐에 있는 메시지 지금 보내기",
             "files": "개 파일",
             "clickToEdit": "클릭하여 편집",
+            "moveToComposer": "Composer로 되돌리기",
             "steerHint": "Steer — 진행 중인 답변에 이 메시지를 바로 넣어요",
             "steerError": "진행 중인 답변을 steer하지 못했어요"
         },

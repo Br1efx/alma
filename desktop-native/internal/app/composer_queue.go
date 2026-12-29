@@ -17,8 +17,8 @@ type cmpGripKey struct{}
 
 // cmpQueuePanel is Chat.tsx's queued-messages indicator over the
 // composer: the count with send-now, then the rows (drag to reorder,
-// click to edit, Steer while generating, delete).
-func (a *App) cmpQueuePanel(c *ui.Context, p *theme.Palette, key string) {
+// click to edit, Steer while generating, move back to composer, delete).
+func (a *App) cmpQueuePanel(c *ui.Context, p *theme.Palette, key string, text *string) {
 	q := a.cmp.queue[key]
 	if len(q) == 0 {
 		return
@@ -45,7 +45,7 @@ func (a *App) cmpQueuePanel(c *ui.Context, p *theme.Palette, key string) {
 		})
 		ui.Scroll(c).MaxHeight(130).Children(func() {
 			for i, m := range q {
-				a.cmpQueueRow(c.Key(m.id), p, key, m, i == len(q)-1, generating)
+				a.cmpQueueRow(c.Key(m.id), p, key, text, m, i == len(q)-1, generating)
 			}
 		})
 	})
@@ -55,7 +55,7 @@ func (a *App) cmpQueuePanel(c *ui.Context, p *theme.Palette, key string) {
 // line, whatever its own height (Steer grows with ui.density), and its
 // columns are the header's: the grip is as wide as the clock, the delete
 // as wide as send-now.
-func (a *App) cmpQueueRow(c *ui.Context, p *theme.Palette, key string, m *cmpQueued, last, generating bool) {
+func (a *App) cmpQueueRow(c *ui.Context, p *theme.Palette, key string, text *string, m *cmpQueued, last, generating bool) {
 	editing := a.cmp.editID == m.id
 	row := ui.Row(c).Padding(4.875, 9.75).Gap(6.5).AlignItems(ui.Center)
 	if !last {
@@ -137,6 +137,11 @@ func (a *App) cmpQueueRow(c *ui.Context, p *theme.Palette, key string, m *cmpQue
 			if sb.Clicked() {
 				a.cmpSteer(key, m.id)
 			}
+		}
+		pb := ghostIcon{w: iconBtn, radius: iconBtn / 2, icon: 13, fg: p.MutedForeground, hoverFg: p.Foreground, hoverBg: p.Muted.Alpha(0.5)}.
+			build(c.Key("pull-back"), p, luUndo2, i18n.T("chat.queuedMessages.moveToComposer", "Move back to composer"))
+		if pb.Clicked() && a.cmpQueuePullBack(key, m.id) && text != nil {
+			*text = a.draft[key]
 		}
 		// No tooltip: it would cover send-now, right above.
 		tb := ghostIcon{w: iconBtn, radius: iconBtn / 2, icon: 13, fg: p.MutedForeground, hoverFg: p.Destructive, hoverBg: p.Destructive.Alpha(0.1), noTip: true}.

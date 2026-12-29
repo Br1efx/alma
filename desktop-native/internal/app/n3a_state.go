@@ -341,6 +341,45 @@ func (a *App) n3aReplyFromQueue(key string, rows []*cmpQueued) {
 	}
 }
 
+// n3aReplyRestore moves a queued row's reply or quotes back onto the
+// composer's pending reply, merging stacked quotes when both carry cites and
+// keeping an existing pending reply intact otherwise.
+func (a *App) n3aReplyRestore(key, id string) {
+	s := a.n3aS()
+	rt := s.queued[id]
+	delete(s.queued, id)
+	if rt == nil {
+		return
+	}
+	cur := s.pending[key]
+	if cur == nil {
+		s.pending[key] = rt
+		return
+	}
+	curCites := cur.allCites()
+	addCites := rt.allCites()
+	if len(curCites) == 0 || len(addCites) == 0 {
+		return
+	}
+	if len(cur.cites) == 0 && cur.cite != nil {
+		cur.cites = []*msgCite{cur.cite}
+	}
+	for _, ct := range addCites {
+		dup := false
+		for _, existing := range cur.cites {
+			if existing.MessageID == ct.MessageID && existing.Text == ct.Text &&
+				existing.Prefix == ct.Prefix && existing.Suffix == ct.Suffix {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cur.cites = append(cur.cites, ct)
+		}
+	}
+	cur.syncPrimaryCite()
+}
+
 // n3aReplyAttach puts the staged reply on the turn: the optimistic
 // bubble's metadata and userMessageMetadata.replyTo.
 func (a *App) n3aReplyAttach(key string, meta map[string]any, opt *api.Message) {

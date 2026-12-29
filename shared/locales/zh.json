@@ -463,6 +463,7 @@
             "sendNow": "立即发送待发送消息",
             "files": "个文件",
             "clickToEdit": "点击编辑",
+            "moveToComposer": "退回输入框",
             "steerHint": "插话 — 立即把这条消息注入正在生成的回答",
             "steerError": "插话失败，无法引导当前回答",
             "count_one": "{{count}} 条待发送消息"

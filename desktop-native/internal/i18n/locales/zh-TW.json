@@ -462,6 +462,7 @@
             "sendNow": "立即傳送待傳送訊息",
             "files": "個檔案",
             "clickToEdit": "點選編輯",
+            "moveToComposer": "退回輸入框",
             "steerHint": "插話 — 立即把這則訊息注入正在生成的回答",
             "steerError": "插話失敗，無法引導目前回答"
         },

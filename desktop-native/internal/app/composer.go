@@ -48,7 +48,7 @@ func (a *App) composer(c *ui.Context, p *theme.Palette, home bool) {
 	noModel := cur == "" || (a.qwQuickChat() && len(a.models) == 0) // QuickChat.tsx: disabled={!selectedModel || models.length === 0}
 
 	if !home && !ux34IsDraftKey(key) {
-		a.cmpQueuePanel(c, p, key)
+		a.cmpQueuePanel(c, p, key, &text)
 	}
 	if !a.qwQuickChat() {
 		a.cmpStashBar(c, p, key, &text) // composer_stash.go: Cmd+S puts a message aside

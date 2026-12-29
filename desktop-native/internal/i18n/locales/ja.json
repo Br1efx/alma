@@ -463,6 +463,7 @@
             "sendNow": "待機中のメッセージを今すぐ送信",
             "files": "ファイル",
             "clickToEdit": "クリックして編集",
+            "moveToComposer": "入力欄に戻す",
             "steerHint": "介入 — このメッセージを生成中の応答に今すぐ差し込みます",
             "steerError": "現在の応答への介入に失敗しました",
             "count_one": "{{count}} 件の待機中メッセージ"

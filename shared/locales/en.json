@@ -465,6 +465,7 @@
             "sendNow": "Send queued messages now",
             "files": "file(s)",
             "clickToEdit": "Click to edit",
+            "moveToComposer": "Move back to composer",
             "steerHint": "Steer — inject this message into the running response now",
             "steerError": "Failed to steer the current response"
         },
