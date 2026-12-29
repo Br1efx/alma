@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/yetone/alma/desktop-native/internal/api"
@@ -646,6 +647,7 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 		}
 	}
 	bubble.Children(func() {
+		var chipCopy map[uint64][]string
 		a.botIMQuote(c, p, ts, r) // bots_im_actions.go: what a reply answers
 		// A voice note, or a bot's reply the server read aloud: its capsule
 		// at the top of the bubble, as Alma's chat puts it above the text
@@ -666,17 +668,23 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 					a.cvChristmasControl(c, r.msg.ID+"-"+strconv.Itoa(partIdx)+"-"+strconv.Itoa(j-1))
 				}
 				txt := strings.TrimSpace(piece)
+				partKey := r.msg.ID + "." + strconv.Itoa(partIdx) + "." + strconv.Itoa(j)
 				switch {
 				case txt == "":
-				case !r.s.self && botIMMarkdownRe.MatchString(txt):
+				case !r.s.self && botIMMarkdownRe.MatchString(srcStripInline(txt)):
 					top := float32(0)
 					if drawn {
 						top = chatHeadPad(txt)
 					}
-					a.botIMMarkdownText(c, p, "im-md-"+strconv.Itoa(partIdx)+"-"+strconv.Itoa(j), txt, top)
+					a.botIMMarkdownText(c, p, "im-md-"+strconv.Itoa(partIdx)+"-"+strconv.Itoa(j), partKey, txt, top)
 					drawn = true
 				default:
-					a.botIMText(c, p, txt, fg, r.s.self)
+					if id, labels := a.botIMText(c, p, partKey, txt, fg, r.s.self); len(labels) > 0 {
+						if chipCopy == nil {
+							chipCopy = map[uint64][]string{}
+						}
+						chipCopy[id] = labels
+					}
 					drawn = true
 				}
 			}
@@ -713,6 +721,11 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 					renderWords(i, res)
 				}
 			}
+		}
+		if len(chipCopy) > 0 {
+			bubble.CopyData(func(parts []ui.SelectedText) transfer.Data {
+				return transfer.New(transfer.NewItem(transfer.Bytes(transfer.Text, []byte(botIMCopySelected(parts, chipCopy)))))
+			})
 		}
 	})
 }
@@ -787,11 +800,14 @@ type botIMMd struct {
 var botIMMds = map[*App]*botIMMd{}
 
 // botIMMarkdownText is a bot's Markdown text in its bubble: Alma's prose,
-// at the bubble's 14px and 1.5, tables scrolling inside the bubble. key is
-// its own within the bubble, as a reply can hold several texts; top is the
-// space it adds above itself.
-func (a *App) botIMMarkdownText(c *ui.Context, p *theme.Palette, key, text string, top float32) {
+// at the bubble's 14px and 1.5, tables scrolling inside the bubble, with
+// alma:// links and @[label](alma://…) tokens rendered as native reference
+// chips and hover cards. key is its own within the bubble, as a reply can
+// hold several texts; top is the space it adds above itself.
+func (a *App) botIMMarkdownText(c *ui.Context, p *theme.Palette, key, partKey, text string, top float32) {
 	s := a.msgMarkdown(p)
+	st := a.srcS()
+	st.ctx, st.pal = c, p
 	m := botIMMds[a]
 	if m == nil {
 		m = &botIMMd{}
@@ -802,6 +818,7 @@ func (a *App) botIMMarkdownText(c *ui.Context, p *theme.Palette, key, text strin
 		m.o = markdown.Options{}
 		msgCopyOptions(&m.o, &s.prose)
 		m.o.LinkIcon, m.o.LinkLabel, m.o.InlineEmoji = s.prose.LinkIcon, s.prose.LinkLabel, msgInlineEmoji
+		m.o.LinkObject, m.o.LinkElement = s.prose.LinkObject, s.prose.LinkElement
 		m.o.Reveal = nil // a bubble lands whole
 		th := *s.prose.Theme
 		k := th.FontSize / botIMTextSize
@@ -814,19 +831,211 @@ func (a *App) botIMMarkdownText(c *ui.Context, p *theme.Palette, key, text strin
 		th.Text, th.Marker, th.QuoteText = p.Foreground, p.Foreground, p.Foreground
 		m.o.Theme = &th
 	}
+	out := strings.TrimSpace(text)
+	if strings.Contains(out, "alma://") {
+		out = a.mzTagAlma(a.srcRewriteAlma(botIMUnwrapInlineRefs(out)), "im."+partKey)
+	}
 	ui.Column(c.Key(key)).Margin(top, 0, 0, 0).MinWidth(0).Shrink(1).Children(func() {
-		markdown.View(c, strings.TrimSpace(text), &m.o)
+		markdown.View(c, out, &m.o)
 	})
 }
 
-// botIMText is a bubble's text, 14px at 1.5, with @mentions in the accent.
-func (a *App) botIMText(c *ui.Context, p *theme.Palette, text string, fg ui.Color, self bool) {
+// botIMUnwrapInlineRefs turns @[label](alma://…) tokens outside code fences
+// and inline code into [label](alma://…), so Markdown renders them as bare
+// reference chips without a stray leading "@".
+func botIMUnwrapInlineRefs(text string) string {
+	if !strings.Contains(text, "@[") {
+		return text
+	}
+	orig := text
+	var b strings.Builder
+	fence := ""
+	changed := false
+	for len(text) > 0 {
+		nl := strings.IndexByte(text, '\n')
+		line := text
+		if nl >= 0 {
+			line = text[:nl+1]
+		}
+		text = text[len(line):]
+		t := strings.TrimLeft(line, " ")
+		switch {
+		case fence != "":
+			if mdFenceCloses(t, fence) {
+				fence = ""
+			}
+			b.WriteString(line)
+			continue
+		case mdFenceOpen(t) != "":
+			fence = mdFenceOpen(t)
+			b.WriteString(line)
+			continue
+		}
+		for i := 0; i < len(line); {
+			if line[i] == '`' {
+				n := 0
+				for i+n < len(line) && line[i+n] == '`' {
+					n++
+				}
+				run := line[i : i+n]
+				if j := strings.Index(line[i+n:], run); j >= 0 {
+					b.WriteString(line[i : i+n+j+n])
+					i += n + j + n
+				} else {
+					b.WriteString(run)
+					i += n
+				}
+				continue
+			}
+			if line[i] == '@' && i+1 < len(line) && line[i+1] == '[' {
+				if m := cmpRefInline.FindStringSubmatchIndex(line[i:]); m != nil {
+					if _, ok := srcParseRef(line[i+m[4] : i+m[5]]); ok {
+						b.WriteString(line[i+1 : i+m[1]])
+						i += m[1]
+						changed = true
+						continue
+					}
+				}
+			}
+			b.WriteByte(line[i])
+			i++
+		}
+	}
+	if !changed {
+		return orig
+	}
+	return b.String()
+}
+
+// botIMText is a bubble's text, 14px at 1.5, with @mentions in the accent
+// and @[label](alma://…) tokens as native reference chips. When chips are
+// present it returns the RichText element's ID and each chip's copy label.
+func (a *App) botIMText(c *ui.Context, p *theme.Palette, partKey, text string, fg ui.Color, self bool) (uint64, []string) {
+	if strings.Contains(text, "@[") {
+		segs := srcUserSegments(text)
+		if len(segs) > 1 || len(segs) == 1 && segs[0].uri != "" {
+			return a.botIMRichRefText(c, p, partKey, segs, fg, self)
+		}
+	}
 	spans := botIMSpans(text, p, self)
 	if len(spans) == 1 && spans[0].Color == (ui.Color{}) {
 		ui.Text(c, text).FontSize(botIMTextSize).LineHeight(botIMTextLH).TextColor(fg).Wrap()
-		return
+		return 0, nil
 	}
 	ui.RichText(c, spans...).FontSize(botIMTextSize).LineHeight(botIMTextLH).TextColor(fg).Wrap()
+	return 0, nil
+}
+
+// botIMRichRefText renders a bubble's text with inline @[label](alma://…)
+// tokens as native reference chips while keeping @mention highlighting on
+// the surrounding text.
+func (a *App) botIMRichRefText(c *ui.Context, p *theme.Palette, partKey string, segs []srcSeg, fg ui.Color, self bool) (uint64, []string) {
+	s := a.srcS()
+	s.ctx, s.pal = c, p
+	cur := ui.Color{}
+	if self {
+		cur = fg
+	}
+	type obj struct {
+		at         int
+		ch         srcChip
+		g          srcChipGeom
+		lGap, rGap float32
+		key        string
+	}
+	objs := make([]obj, 0, 4)
+	labels := make([]string, 0, 4)
+	el := ui.RichText(c).FontSize(botIMTextSize).LineHeight(botIMTextLH).TextColor(fg).Wrap()
+	el.Children(func() {
+		at, n := 0, 0
+		for i, sg := range segs {
+			if sg.uri == "" {
+				ui.RichText(c, botIMSpans(sg.text, p, self)...)
+				at += utf8.RuneCountInString(sg.text)
+				continue
+			}
+			n++
+			ch := a.srcChipOf(sg.uri, sg.label)
+			g := a.srcChipGeom(&ch, botIMTextSize)
+			before, after := "", ""
+			if i > 0 && segs[i-1].uri == "" {
+				before = segs[i-1].text
+			}
+			if i+1 < len(segs) {
+				if segs[i+1].uri == "" {
+					after = segs[i+1].text
+				} else {
+					after = "@"
+				}
+			}
+			touch := srcChipTouch(before+after, len(before), len(before))
+			var lGap, rGap float32
+			if strings.Contains(touch, srcTouchLeft) {
+				lGap = srcChipGap
+			}
+			if strings.Contains(touch, srcTouchRight) {
+				rGap = srcChipGap
+			}
+			key := "im:" + partKey + ":" + sg.uri + ":" + strconv.Itoa(n)
+			objs = append(objs, obj{at: at, ch: ch, g: g, lGap: lGap, rGap: rGap, key: key})
+			labels = append(labels, "@"+ch.label)
+			l := ui.Link(c, "", "")
+			l.Children(func() {
+				ui.RichText(c, ui.Span{Text: "￼", ObjectWidth: g.w + lGap + rGap, ObjectHeight: g.ascent, ObjectDescent: g.h - g.ascent})
+			})
+			a.srcChipElement(key, sg.uri, ch.label, l)
+			l.Cursor(ui.CursorPointer)
+			at++
+		}
+	})
+	el.DrawObjects(func(pa *ui.Painter, at int, r ui.Rect) {
+		for i := range objs {
+			if objs[i].at == at {
+				o := &objs[i]
+				if o.lGap+o.rGap > 0 {
+					r.X += o.lGap
+					r.W -= o.lGap + o.rGap
+				}
+				srcPaintChip(pa, p, r, &o.ch, &o.g, cur, s.hov[o.key])
+				return
+			}
+		}
+	})
+	return el.ID(), labels
+}
+
+// botIMCopySelected joins selected bubble paragraphs, replacing inline
+// reference object placeholders with their @label text.
+func botIMCopySelected(parts []ui.SelectedText, chipCopy map[uint64][]string) string {
+	var b strings.Builder
+	for i, pt := range parts {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		runes := []rune(pt.Text)
+		start := min(pt.Start, len(runes))
+		end := min(pt.End, len(runes))
+		labels := chipCopy[pt.ID]
+		if len(labels) == 0 {
+			b.WriteString(string(runes[start:end]))
+			continue
+		}
+		idx := 0
+		for k := 0; k < start; k++ {
+			if runes[k] == '\uFFFC' {
+				idx++
+			}
+		}
+		for k := start; k < end; k++ {
+			if runes[k] == '\uFFFC' && idx < len(labels) {
+				b.WriteString(labels[idx])
+				idx++
+			} else {
+				b.WriteRune(runes[k])
+			}
+		}
+	}
+	return b.String()
 }
 
 // botIMSpans splits text on @mentions: each one takes the accent color, a

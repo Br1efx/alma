@@ -54,20 +54,61 @@ func mzOccStrip(text string) string {
 	return text
 }
 
-// mzTagAlma tags each [label](alma://…) and <alma://…> in text with its
-// occurrence under base.
+// mzTagAlma tags each [label](alma://…) and <alma://…> in text outside code
+// fences and inline code with its occurrence under base.
 func (a *App) mzTagAlma(text, base string) string {
 	if !strings.Contains(text, "alma://") {
 		return text
 	}
 	var b strings.Builder
 	last, n, prev := 0, 0, -1 // prev: where the chip before ends
+	fence := ""
+	lineStart := true
 	for i := 0; i < len(text); {
-		j := strings.Index(text[i:], "alma://")
-		if j < 0 {
-			break
+		if lineStart {
+			lineEnd := i
+			for lineEnd < len(text) && text[lineEnd] != '\n' {
+				lineEnd++
+			}
+			line := text[i:lineEnd]
+			t := strings.TrimLeft(line, " ")
+			if fence != "" {
+				if mdFenceCloses(t, fence) {
+					fence = ""
+				}
+				i = min(lineEnd+1, len(text))
+				continue
+			}
+			if f := mdFenceOpen(t); f != "" {
+				fence = f
+				i = min(lineEnd+1, len(text))
+				continue
+			}
+			lineStart = false
 		}
-		at := i + j
+		if text[i] == '\n' {
+			lineStart = true
+			i++
+			continue
+		}
+		if text[i] == '`' {
+			k := 0
+			for i+k < len(text) && text[i+k] == '`' {
+				k++
+			}
+			run := text[i : i+k]
+			if j := strings.Index(text[i+k:], run); j >= 0 && !strings.ContainsRune(text[i+k:i+k+j], '\n') {
+				i += k + j + k
+			} else {
+				i += k
+			}
+			continue
+		}
+		if !strings.HasPrefix(text[i:], "alma://") {
+			i++
+			continue
+		}
+		at := i
 		i = at + 7
 		if at == 0 || (text[at-1] != '(' && text[at-1] != '<') {
 			continue
