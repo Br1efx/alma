@@ -7885,7 +7885,8 @@
             "pausedByUser": "已被使用者暫停",
             "pausedReason": "已暫停：{{reason}}",
             "hideGoal": "隱藏目標",
-            "showGoal": "顯示目標"
+            "showGoal": "顯示目標",
+            "mention": "提及 @{{slug}}"
         },
         "goal": {
             "title": "目標：{{title}}",

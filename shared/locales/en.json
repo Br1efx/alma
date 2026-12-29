@@ -7995,7 +7995,8 @@
             "pausedByUser": "Paused by user",
             "pausedReason": "Paused: {{reason}}",
             "hideGoal": "Hide Goal",
-            "showGoal": "Show Goal"
+            "showGoal": "Show Goal",
+            "mention": "Mention @{{slug}}"
         },
         "goal": {
             "title": "Goal: {{title}}",

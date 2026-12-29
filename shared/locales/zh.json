@@ -7971,7 +7971,8 @@
             "pausedByUser": "已被用户暂停",
             "pausedReason": "已暂停：{{reason}}",
             "hideGoal": "隐藏目标",
-            "showGoal": "显示目标"
+            "showGoal": "显示目标",
+            "mention": "提及 @{{slug}}"
         },
         "goal": {
             "title": "目标：{{title}}",

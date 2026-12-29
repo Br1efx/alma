@@ -8076,7 +8076,8 @@
             "pausedByUser": "Приостановлено пользователем",
             "pausedReason": "На паузе: {{reason}}",
             "hideGoal": "Скрыть цель",
-            "showGoal": "Показать цель"
+            "showGoal": "Показать цель",
+            "mention": "Упомянуть @{{slug}}"
         },
         "goal": {
             "title": "Цель: {{title}}",

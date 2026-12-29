@@ -7945,7 +7945,8 @@
             "pausedByUser": "ユーザーにより一時停止",
             "pausedReason": "一時停止：{{reason}}",
             "hideGoal": "目標を隠す",
-            "showGoal": "目標を表示"
+            "showGoal": "目標を表示",
+            "mention": "@{{slug}} をメンション"
         },
         "goal": {
             "title": "目標：{{title}}",

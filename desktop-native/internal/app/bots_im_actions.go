@@ -126,6 +126,89 @@ func (a *App) botIMMenu(c *ui.Context, bubble ui.Element, ts *threadState, m *ap
 	})
 }
 
+// botIMAvatarTarget is the real bot a room message's avatar points at.
+type botIMAvatarTarget struct {
+	botID      string
+	slug       string
+	canMention bool
+}
+
+// botIMAvatarTargetFor resolves the real bot behind a room stream avatar. It
+// only matches inside a bot room (never DMs or ordinary threads), never for
+// the user's own rows, and only when the sender identifies a real room member
+// or existing bot profile.
+func (a *App) botIMAvatarTargetFor(threadID string, s botIMSender) (botIMAvatarTarget, bool) {
+	if s.self {
+		return botIMAvatarTarget{}, false
+	}
+	room := a.botRoomFor(threadID)
+	if room == nil || (s.botID == "" && s.slug == "") {
+		return botIMAvatarTarget{}, false
+	}
+	for i := range room.Members {
+		m := &room.Members[i]
+		matched := s.botID != "" && m.BotID == s.botID ||
+			s.botID == "" && s.slug != "" && strings.EqualFold(m.Slug, s.slug)
+		if !matched || m.BotID == "" {
+			continue
+		}
+		slug := m.Slug
+		if slug == "" {
+			slug = s.slug
+		}
+		if slug == "" {
+			if b := a.botByID(m.BotID); b != nil {
+				slug = b.Slug
+			}
+		}
+		return botIMAvatarTarget{
+			botID:      m.BotID,
+			slug:       slug,
+			canMention: m.Enabled && slug != "",
+		}, true
+	}
+	for i := range a.bots.bots {
+		b := &a.bots.bots[i]
+		matched := s.botID != "" && b.ID == s.botID ||
+			s.botID == "" && s.slug != "" && strings.EqualFold(b.Slug, s.slug)
+		if !matched || b.ID == "" {
+			continue
+		}
+		slug := b.Slug
+		if slug == "" {
+			slug = s.slug
+		}
+		return botIMAvatarTarget{
+			botID: b.ID,
+			slug:  slug,
+		}, true
+	}
+	return botIMAvatarTarget{}, false
+}
+
+// botIMAvatarMenu binds the native right-click menu on a real bot member's
+// avatar in a bot room stream: @mention in the room composer, open its 1:1 DM,
+// and open its bot settings editor.
+func (a *App) botIMAvatarMenu(el ui.Element, ts *threadState, s botIMSender) {
+	target, ok := a.botIMAvatarTargetFor(ts.id, s)
+	if !ok {
+		return
+	}
+	tid := ts.id
+	el.ContextMenu(func(mn *ui.Menu) {
+		T := i18n.T
+		if target.canMention && mn.Item(T("bots.room.mention", "Mention @{{slug}}", "slug", target.slug)).Chosen() {
+			a.cmpRefInsertBotExternal(tid, target.slug, true)
+		}
+		if mn.Item(T("settings.bots.openDM", "Open 1:1 DM")).Chosen() {
+			a.openBotDM(target.botID)
+		}
+		if mn.Item(T("settings.bots.editBotMenu", "Edit bot…")).Chosen() {
+			a.botsOpenEditor(target.botID)
+		}
+	})
+}
+
 // botIMSelected reports whether the window holds a text selection with
 // words in it.
 func botIMSelected(c *ui.Context) bool {

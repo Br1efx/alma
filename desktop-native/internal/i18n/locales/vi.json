@@ -7923,7 +7923,8 @@
             "pausedByUser": "Tạm dừng bởi người dùng",
             "pausedReason": "Tạm dừng: {{reason}}",
             "hideGoal": "Ẩn mục tiêu",
-            "showGoal": "Hiện mục tiêu"
+            "showGoal": "Hiện mục tiêu",
+            "mention": "Nhắc đến @{{slug}}"
         },
         "goal": {
             "title": "Mục tiêu: {{title}}",

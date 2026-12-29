@@ -827,11 +827,46 @@ func (a *App) cmpRefRoomBots(s *cmpRefState, key string) {
 // cmpRefInsertBot replaces the "@query" run before the caret with
 // "@slug ".
 func (a *App) cmpRefInsertBot(slug, text string, caret int) (string, int, bool) {
+	return a.cmpRefInsertBotOpt(slug, text, caret, true)
+}
+
+// cmpRefInsertBotExternal inserts "@slug " into key's composer at the caret
+// when it has focus, else at the end, without swallowing an existing @run,
+// and focuses the composer there.
+func (a *App) cmpRefInsertBotExternal(key, slug string, focus bool) {
+	if slug == "" {
+		return
+	}
+	if a.draft == nil {
+		a.draft = map[string]string{}
+	}
+	text := a.draft[key]
+	caret := utf8.RuneCountInString(text)
+	if s := a.cmpRefS(); s.key == key && s.focused && s.caret <= caret {
+		caret = s.caret
+	}
+	next, at, ok := a.cmpRefInsertBotOpt(slug, text, caret, false)
+	if !ok {
+		return
+	}
+	a.draft[key] = next
+	if focus {
+		k := key
+		a.cmp.caret, a.cmp.caretEnd, a.cmp.caretKey, a.cmp.refFocus = at, 0, key, &k
+	}
+}
+
+func (a *App) cmpRefInsertBotOpt(slug, text string, caret int, replaceTrigger bool) (string, int, bool) {
+	if slug == "" {
+		return "", 0, false
+	}
 	s := a.cmpRefS()
 	b := cmpRuneByte(text, caret)
 	start := b
-	if run, _, ok := cmpRefRun(text[:b], true); ok {
-		start = run
+	if replaceTrigger {
+		if run, _, ok := cmpRefRun(text[:b], true); ok {
+			start = run
+		}
 	}
 	prefix := text[:start]
 	ins := "@" + slug + " "

@@ -7995,7 +7995,8 @@
             "pausedByUser": "사용자가 일시 중지함",
             "pausedReason": "일시 중지됨: {{reason}}",
             "hideGoal": "Goal 숨기기",
-            "showGoal": "Goal 표시"
+            "showGoal": "Goal 표시",
+            "mention": "@{{slug}} 멘션"
         },
         "goal": {
             "title": "Goal: {{title}}",

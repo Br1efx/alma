@@ -97,6 +97,7 @@ func botTitleFace(c *ui.Context, p *theme.Palette, bot *api.BotProfile, size flo
 // botIMSender is who a row of the stream belongs to.
 type botIMSender struct {
 	key    string // identity: rows of one sender in one group
+	botID  string
 	slug   string
 	name   string
 	avatar *string
@@ -163,7 +164,7 @@ func botIMSenderOfMeta(ba api.BotAuthorMeta) botIMSender {
 	if key == "" {
 		key = ba.Name
 	}
-	return botIMSender{key: "bot:" + key, slug: ba.Slug, name: ba.Name, avatar: ba.Avatar, color: color, ran: botRanLabel(ba.Name, ba.Harness, ba.ModelName)}
+	return botIMSender{key: "bot:" + key, botID: ba.BotID, slug: ba.Slug, name: ba.Name, avatar: ba.Avatar, color: color, ran: botRanLabel(ba.Name, ba.Harness, ba.ModelName)}
 }
 
 // botAuthorMetaOf is a BotProfile as metadata.botAuthor.
@@ -508,6 +509,8 @@ func (a *App) botIMRowView(c *ui.Context, p *theme.Palette, ts *threadState, r *
 				slot := ui.Box(c.Key("im-av")).Width(botIMAvatar).Shrink(0)
 				if r.head {
 					a.botPicNeed(r.s.avatar)
+					slot.Height(botIMAvatar)
+					a.botIMAvatarMenu(slot, ts, r.s)
 					slot.Children(func() {
 						botAvatar(c.Key("av"), p, r.s.avatar, r.s.color, botIMSeed(r.s), botIMAvatar, false)
 					})
