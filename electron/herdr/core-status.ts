@@ -523,18 +523,34 @@ export function grokComposer(screen: string): string | null {
 
 /**
  * What waits in Codex's composer: the `›` row nearest the bottom of its
- * screen with the rows wrapped under it, down to the blank row over its
- * footer; null when the screen shows none. A `›` in the talk above, a sent
- * message, has Codex's answer (`•`) under it, which the footer never has.
+ * screen with the rows wrapped under it, down to its bottom horizontal rule
+ * (Codex 0.180+) or the blank row over its footer; null when the screen shows
+ * none. A `›` in the talk above, a sent message, has Codex's answer (`•`)
+ * under it, which the footer never has.
  */
 export function codexComposer(screen: string): string | null {
     const rows = screen.split(/\r?\n/).map(l => l.replace(/\s+$/, ''));
     for (let i = rows.length - 1; i >= 0; i--) {
         const first = rows[i].match(/^›\s?(.*)$/);
         if (!first) continue;
-        let end = i + 1;
-        while (end < rows.length && rows[end] !== '') end++;
-        if (rows.slice(end).some(l => l !== '' && !/^\s/.test(l))) return null;
+        // Codex 0.180+ frames the composer with horizontal rules (────) right
+        // above the indented footer, so blank lines inside a multi-line draft
+        // sit above that closing rule rather than ending the composer.
+        let ruleEnd = -1;
+        for (let j = rows.length - 1; j > i; j--) {
+            if (RULE.test(rows[j])) {
+                ruleEnd = j;
+                break;
+            }
+        }
+        let end = ruleEnd;
+        let footerStart = ruleEnd + 1;
+        if (end < 0) {
+            end = i + 1;
+            while (end < rows.length && rows[end] !== '') end++;
+            footerStart = end;
+        }
+        if (rows.slice(footerStart).some(l => l !== '' && !/^\s/.test(l))) return null;
         return [first[1], ...rows.slice(i + 1, end).map(l => l.trim())].join('\n').trim();
     }
     return null;

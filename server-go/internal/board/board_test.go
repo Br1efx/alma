@@ -1262,6 +1262,51 @@ type rpcHost struct {
 
 func (h rpcHost) Start(*jsonx.Object, string) (Started, error) { return Started{}, h.err }
 
+// TestAutoRunStartNotSubmittedSurfacesError: when herdr reports the first
+// prompt was not submitted (GitHub: yetone/alma#1317), auto-run must keep the
+// card in todo with an explicit error instead of marking it started, and an
+// explicit RunCard retries cleanly.
+func TestAutoRunStartNotSubmittedSurfacesError(t *testing.T) {
+	r := newRig(t, Options{})
+	b := r.board("parallel", 5, "agent", "codex")
+	r.herdr.fail = "Codex did not receive the first message. Send it again."
+	card, _ := r.add(b, "title", "大哥", "body", "要叫我大哥")
+	id := str(card, "id")
+	r.svc.Wait()
+
+	got := r.card(id)
+	eq(t, str(got, "column"), "todo")
+	if !strings.Contains(str(got, "error"), "Codex did not receive the first message") {
+		t.Fatalf("expected error on card, got %s", jsonx.Marshal(got))
+	}
+	if got.Val("chat") != nil {
+		t.Fatalf("failed start must not bind chat: %s", jsonx.Marshal(got))
+	}
+	for _, raw := range got.Val("history").([]any) {
+		ev, _ := jsonx.AsObject(raw)
+		if str(ev, "event") == "started" {
+			t.Fatalf("failed start must not record started event: %s", jsonx.Marshal(got))
+		}
+	}
+
+	// Retry once the underlying start succeeds: full title, body, and board context go through.
+	r.herdr.fail = ""
+	res, err := r.svc.RunCard(id, in(), From{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Has("error") {
+		t.Fatalf("unexpected retry error: %s", jsonx.Marshal(res))
+	}
+	got = r.card(id)
+	eq(t, str(got, "column"), "doing")
+	last := r.herdr.last()
+	prompt := str(last, "text")
+	if !strings.Contains(prompt, "大哥\n\n要叫我大哥") || !strings.Contains(prompt, ContextMarker) {
+		t.Fatalf("retry prompt missing task or board context: %q", prompt)
+	}
+}
+
 // numOf is a view's number, an int or a float64.
 func numOf(o *jsonx.Object, k string) float64 {
 	switch n := o.Val(k).(type) {

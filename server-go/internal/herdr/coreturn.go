@@ -819,9 +819,10 @@ func GrokComposer(screen string) (string, bool) {
 
 // CodexComposer is core-status.ts codexComposer: what waits in Codex's
 // composer, the › row nearest the bottom of its screen with the rows
-// wrapped under it, down to the blank row over its footer; ok false when
-// the screen shows none. A › in the talk above, a sent message, has
-// Codex's answer (•) under it, which the footer never has.
+// wrapped under it, down to its bottom horizontal rule (Codex 0.180+) or
+// the blank row over its footer; ok false when the screen shows none. A ›
+// in the talk above, a sent message, has Codex's answer (•) under it, which
+// the footer never has.
 func CodexComposer(screen string) (string, bool) {
 	split := crlf.Split(screen, -1)
 	rows := make([]string, len(split))
@@ -833,11 +834,26 @@ func CodexComposer(screen string) (string, bool) {
 		if first == nil {
 			continue
 		}
-		end := i + 1
-		for end < len(rows) && rows[end] != "" {
-			end++
+		// Codex 0.180+ frames the composer with horizontal rules (────) right
+		// above the indented footer, so blank lines inside a multi-line draft
+		// sit above that closing rule rather than ending the composer.
+		ruleEnd := -1
+		for j := len(rows) - 1; j > i; j-- {
+			if ruleRow.MatchString(rows[j]) {
+				ruleEnd = j
+				break
+			}
 		}
-		for _, l := range rows[end:] {
+		end := ruleEnd
+		footerStart := ruleEnd + 1
+		if end < 0 {
+			end = i + 1
+			for end < len(rows) && rows[end] != "" {
+				end++
+			}
+			footerStart = end
+		}
+		for _, l := range rows[footerStart:] {
 			if l != "" && !codexLead.MatchString(l) {
 				return "", false
 			}

@@ -546,6 +546,7 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 	// take the message as its search: close it.
 	term, termErr := s.terminal(address)
 	agent := ""
+	codexFresh := false
 	if termErr == nil {
 		agent = s.Claude.AgentOf(term)
 		for i := 0; herdrtranscript.IsPiAgent(agent) && i < 3; i++ {
@@ -567,6 +568,12 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 			s.sleep(150)
 		}
 		if agent == "codex" {
+			if screen, ok, fresh := s.codexReady(address, timeout); fresh {
+				codexFresh = true
+				if ok {
+					lastScreen, hasScreen, readAttempted = screen, true, true
+				}
+			}
 			if !readAttempted {
 				readAttempted = true
 				lastScreen, hasScreen = s.readText(address, timeout)
@@ -577,6 +584,9 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 					return nil, err
 				}
 				lastScreen = s.closeGoalPrompt(address, held, term, timeout)
+				if codexFresh && WaitsOnPerson(lastScreen) && !PickerOpen(lastScreen) && !GoalPromptOpen(lastScreen) {
+					return nil, &RPCError{Code: "agent_blocked", Message: "The agent is waiting on a choice: answer the question on screen first."}
+				}
 			}
 		}
 	}
@@ -747,6 +757,14 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 		}
 		pi = s.piSending(address, text, before, term, submitIO, timeout)
 	}
+	var codex *codexSend
+	if termErr == nil && agent == "codex" && codexFresh && jsonx.TrimJS(text) != "" && !isSlashCommand(text) {
+		before := ""
+		if hasScreen {
+			before = lastScreen
+		}
+		codex = s.codexSending(address, text, before, submitIO, timeout)
+	}
 	sent, err := s.client.Call("terminal.send", obj("terminal", address, "text", text), timeout)
 	if err != nil {
 		// The old herdr's code for an agent waiting on its own question.
@@ -797,6 +815,9 @@ func (s *CoreSource) agentPrompt(p *jsonx.Object, timeout time.Duration) (any, e
 	}
 	if pi != nil {
 		return pi.went(sent)
+	}
+	if codex != nil {
+		return codex.went(sent, pressed)
 	}
 	return sent, nil
 }

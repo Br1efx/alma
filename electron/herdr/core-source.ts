@@ -48,6 +48,18 @@ import { codexGoalStatus } from './keep-going';
 import { piExtLabel, pruneDeadPiSessions, readPiPidSession, type PiPidSession } from './pi-live';
 import { TURN_READERS, agyDialogAsks, goalPromptOpen, hermesScreen, limitMenuOpen, pickerOpen, tailLines, waitsOnPerson, type HermesState, type Turn } from './core-status';
 import {
+    CODEX_DROPPED_MESSAGE,
+    CODEX_DROP_MS,
+    CODEX_DROP_POLL_MS,
+    CODEX_FRESH_MS,
+    CODEX_POLL_MS,
+    CODEX_READY_MS,
+    CODEX_STILL_MS,
+    codexPromptDropped,
+    codexTalk,
+    hasCodexComposer,
+} from './codex-send';
+import {
     SUBMIT_SETTLE_MS,
     TYPED_SLASH_GAP_MS,
     breaksLine,
@@ -440,6 +452,8 @@ export class HerdrCoreSource {
     private readonly appSocket: string;
     /** Agents started through `agent.start`, by the name they were given. */
     private started = new Map<string, string>();
+    /** When `agent.start` last brought an agent up in a terminal, by address. */
+    private agentStartedAt = new Map<string, number>();
     /** Until when a Codex just resumed may still open "Resume paused goal?", by terminal (closeGoalPrompt). */
     private goalAsk = new Map<string, number>();
     private codex: Pick<CodexSessionFinder, 'find'> & Partial<Pick<CodexSessionFinder, 'explain' | 'noteLeft' | 'leftSession'>>;
@@ -2670,6 +2684,7 @@ export class HerdrCoreSource {
                 const term = await this.terminal(address).catch(() => null);
                 const agent = term ? this.agentOf(term) : null;
                 const size = term ? { cols: term.cols ?? 80, rows: term.rows ?? 24 } : { cols: 80, rows: 24 };
+                let codexFresh = false;
                 for (let i = 0; term && isPiAgent(this.agentOf(term)) && i < 3; i++) {
                     readAttempted = true;
                     const r = (await this.client.call('terminal.read', { terminal: address, lines: 0 }, timeoutMs).catch(() => null)) as {
@@ -2687,6 +2702,14 @@ export class HerdrCoreSource {
                     await sleep(150);
                 }
                 if (term && agent === 'codex') {
+                    const ready = await this.codexReady(address, timeoutMs);
+                    if (ready.fresh) {
+                        codexFresh = true;
+                        if (ready.screen !== null) {
+                            lastScreen = ready.screen;
+                            readAttempted = true;
+                        }
+                    }
                     if (!readAttempted) {
                         readAttempted = true;
                         const r = (await this.client.call('terminal.read', { terminal: address, lines: 0 }, timeoutMs).catch(() => null)) as {
@@ -2695,6 +2718,9 @@ export class HerdrCoreSource {
                         if (r) lastScreen = r.text ?? '';
                     }
                     if (lastScreen !== null) lastScreen = await this.closeGoalPrompt(address, lastScreen, size, timeoutMs);
+                    if (codexFresh && lastScreen !== null && waitsOnPerson(lastScreen) && !pickerOpen(lastScreen) && !goalPromptOpen(lastScreen)) {
+                        throw new HerdrRpcError('agent_blocked', 'The agent is waiting on a choice: answer the question on screen first.');
+                    }
                 }
                 const text = String(params.text ?? '');
                 const clearDraft = async (screen: string, skipIfHolds: boolean) => {
@@ -2833,6 +2859,9 @@ export class HerdrCoreSource {
                         sent?.started === false ? 0 : SUBMIT_SETTLE_MS
                     );
                     if (pressed) return { ...sent, started: true };
+                    if (term && agent === 'codex' && codexFresh && text.trim() && !/^\/[\w:-]+(?:\s|$)/.test(text.trimStart())) {
+                        return this.verifyFreshCodexPrompt(address, text, lastScreen ?? '', sent, submitIo, timeoutMs);
+                    }
                 }
                 return sent;
             }
@@ -3024,6 +3053,7 @@ export class HerdrCoreSource {
             // Up once it reports a status, or after a moment if it never does.
             seenAt ||= Date.now();
             if (now.status?.state || Date.now() - seenAt > 2_500) {
+                this.agentStartedAt.set(pane, Date.now());
                 if (goalAsk) this.goalAsk.set(pane, Date.now() + goalAsk);
                 else this.goalAsk.delete(pane);
                 return { agent: { name: params.name ?? null, pane_id: coreId(pane) } };
@@ -3037,6 +3067,68 @@ export class HerdrCoreSource {
     private async screenText(pane: string): Promise<string | null> {
         const r = (await this.client.call('terminal.read', { terminal: pane, lines: 0 }, 3_000).catch(() => null)) as { text?: string } | null;
         return r ? (r.text ?? '') : null;
+    }
+
+    /** Waits for a freshly started Codex to draw and settle its composer before the first prompt. */
+    private async codexReady(address: string, timeoutMs: number): Promise<{ screen: string | null; fresh: boolean }> {
+        const at = this.agentStartedAt.get(address);
+        this.agentStartedAt.delete(address);
+        if (at === undefined || Date.now() - at > CODEX_FRESH_MS) return { screen: null, fresh: false };
+        const from = Date.now();
+        let last = '';
+        let since = from;
+        for (;;) {
+            const r = (await this.client.call('terminal.read', { terminal: address, lines: 0 }, timeoutMs).catch(() => null)) as {
+                text?: string;
+            } | null;
+            if (!r) return { screen: null, fresh: true };
+            const cur = r.text ?? '';
+            if (cur !== last) {
+                last = cur;
+                since = Date.now();
+            }
+            if (waitsOnPerson(cur) || pickerOpen(cur) || goalPromptOpen(cur)) return { screen: cur, fresh: true };
+            if (hasCodexComposer(cur) && Date.now() - since >= CODEX_STILL_MS) return { screen: cur, fresh: true };
+            if (Date.now() - from >= CODEX_READY_MS) return { screen: cur, fresh: true };
+            await sleep(CODEX_POLL_MS);
+        }
+    }
+
+    /** Confirms the first prompt to a freshly started Codex landed, retrying once when safe. */
+    private async verifyFreshCodexPrompt(
+        address: string,
+        text: string,
+        before: string,
+        sent: { started?: boolean } | null,
+        submitIo: { read(): Promise<string | null>; enter(): Promise<void>; sleep(ms: number): Promise<void> },
+        timeoutMs: number
+    ): Promise<{ started?: boolean } | null> {
+        const watch = async (base: string): Promise<{ last: string; dropped: boolean; blocked: boolean }> => {
+            for (let waited = 0; ; waited += CODEX_DROP_POLL_MS) {
+                const r = (await this.client.call('terminal.read', { terminal: address, lines: 0 }, timeoutMs).catch(() => null)) as {
+                    text?: string;
+                } | null;
+                if (!r) return { last: '', dropped: false, blocked: false };
+                const cur = r.text ?? '';
+                if (waitsOnPerson(cur) && !pickerOpen(cur) && !goalPromptOpen(cur)) return { last: cur, dropped: false, blocked: true };
+                if (!codexPromptDropped(base, cur, text)) return { last: cur, dropped: false, blocked: false };
+                if (waited >= CODEX_DROP_MS) return { last: cur, dropped: true, blocked: false };
+                await sleep(CODEX_DROP_POLL_MS);
+            }
+        };
+        const first = await watch(before);
+        if (first.blocked) throw new HerdrRpcError('agent_blocked', 'The agent is waiting on a choice: answer the question on screen first.');
+        if (!first.dropped) return sent;
+        const talk = codexTalk(first.last);
+        if (!talk.ok || !talk.emptyBox) throw new HerdrRpcError('not_submitted', CODEX_DROPPED_MESSAGE);
+        const again = (await this.client.call('terminal.send', { terminal: address, text }, timeoutMs)) as { started?: boolean } | null;
+        if (again?.started === true) return again;
+        const pressed = await ensureSubmitted(submitIo, text, again?.started === false ? 0 : SUBMIT_SETTLE_MS);
+        if (pressed) return { ...again, started: true };
+        const second = await watch(first.last);
+        if (second.blocked) throw new HerdrRpcError('agent_blocked', 'The agent is waiting on a choice: answer the question on screen first.');
+        if (second.dropped) throw new HerdrRpcError('not_submitted', CODEX_DROPPED_MESSAGE);
+        return { ...again, started: true };
     }
 
     /**
