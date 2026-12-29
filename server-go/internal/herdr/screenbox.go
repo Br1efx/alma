@@ -9,6 +9,7 @@ package herdr
 import (
 	"strings"
 
+	"github.com/yetone/alma/server-go/internal/herdrtranscript"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 )
@@ -60,7 +61,56 @@ func UnderInputBox(lines []string, h int) bool { return underInputBox(lines, h) 
 
 // agyFooter is agy's footer when it gives no keys: "? for shortcuts", or
 // "Press up to edit queued messages" while a message waits.
-var agyFooter = lazyre.New(`^(\? for shortcuts|Press up to edit queued messages)\b`)
+var (
+	agyFooter       = lazyre.New(`^(\? for shortcuts|Press up to edit queued messages)\b`)
+	agyIdleFooter   = lazyre.New(`^\? for shortcuts\b`)
+	agyCronTaskRow  = lazyre.New(`^[●○◉◌•]\s*\[\d{1,2}:\d{2}(:\d{2})?\]\s+cron\b`)
+	agyTaskRowEnded = lazyre.New(`\b(completed|cancell?ed|failed|killed|stopped)\s*$`)
+)
+
+// agyIdleScreen reports whether an agy screen is back at its idle input box
+// ("? for shortcuts", with no approval panel or dialog). When idle is true,
+// activeCron is true if the task panel under the input box shows a running
+// cron job, and cronsKnown is false when the footer reports more tasks than
+// rows visible in the panel.
+func agyIdleScreen(screen string) (idle, activeCron, cronsKnown bool) {
+	lines := BlankHcNotes(crlf.Split(screen, -1))
+	if AgyApprovalRow(lines) >= 0 || OmpApprovalRow(lines) >= 0 {
+		return false, false, false
+	}
+	h := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := strings.TrimFunc(lines[i], isFrame)
+		if t == "" {
+			continue
+		}
+		if agyIdleFooter.MatchString(t) {
+			h = i
+		}
+		break
+	}
+	if h < 0 {
+		return false, false, false
+	}
+	boxBottom, ok := inputBoxBottom(lines, h)
+	if !ok {
+		return false, false, false
+	}
+	panelAndFooter := strings.Join(lines[boxBottom:h+1], "\n")
+	crons, known := herdrtranscript.AgyScreenCrons(panelAndFooter)
+	if crons > 0 {
+		return true, true, true
+	}
+	if !known {
+		for _, raw := range lines[boxBottom:h] {
+			t := strings.TrimFunc(raw, isFrame)
+			if agyCronTaskRow.MatchString(t) && !agyTaskRowEnded.MatchString(t) {
+				return true, true, true
+			}
+		}
+	}
+	return true, false, known
+}
 
 // InputBoxShows is prompt.ts inputBoxShows: whether the screen ends in the
 // agent's input box, its footer under it ("esc to cancel" while agy works,

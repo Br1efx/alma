@@ -14,8 +14,9 @@ import (
 )
 
 // AgyTurnState is agyTurnOf's answer: agy asks the person (its ask_question
-// tool), is at work on its next step, or has a call of its waiting.
-type AgyTurnState struct{ Asks, Busy, Pending bool }
+// tool), is at work on its next step, has a call of its waiting, or finished
+// its latest turn (Done).
+type AgyTurnState struct{ Asks, Busy, Pending, Done bool }
 
 // PaneExtras is the paneExtras HerdrService gives the hub. A nil hook
 // answers nothing (false, "", none).
@@ -39,6 +40,7 @@ type PaneExtras struct {
 	Agy                func(paneID string) (session string, sure, ok bool)
 	AgyTurnOf          func(paneID string, p *jsonx.Object, session any) AgyTurnState
 	AgyBoxOnScreen     func(paneID string, p *jsonx.Object) bool
+	AgyIdleOnScreen    func(paneID string, p *jsonx.Object, session any, turnDone bool) bool
 	PiRunsByTranscript func(paneID string, p *jsonx.Object) bool
 	// PiGoalGoesOn is piGoalGoesOn: omp in goal mode only between rounds.
 	PiGoalGoesOn func(paneID string, p *jsonx.Object) bool
@@ -232,6 +234,8 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	// limit's) is up whatever the transcript says (corestatus.go).
 	agyBusy := !agyAsking && agyNow.Busy && status == "blocked" && p.Val("screen_ask") != true
 	agyIdle := !agyAsking && !agyBusy && !agyNow.Pending && call1(x.AgyBoxOnScreen, id, p)
+	agyTurnDone := !agyAsking && !agyBusy && !agyNow.Pending && agyNow.Done && status == "working" && !jsonx.Truthy(pane.Val("sleeping"))
+	agyDone := x.AgyIdleOnScreen != nil && x.AgyIdleOnScreen(id, p, session, agyTurnDone)
 	asks := (claudeAsks || piAsks || agyAsking) && status != "blocked"
 	mainRuns := !asks && (agyBusy || call1(x.PiRunsByTranscript, id, p) || call1(x.PiGoalGoesOn, id, p))
 	kind := ""
@@ -300,7 +304,7 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	subRuns := false
 	if x.SubagentsRunning != nil && !asks && !mainRuns && !sleeping && !staleBlocked && agentStr != "" &&
 		disconnected == nil && usageLimit == nil && accountError == nil &&
-		status != "working" && (status != "blocked" || agyIdle) {
+		(status != "working" || agyDone) && (status != "blocked" || agyIdle) {
 		subRuns = x.SubagentsRunning(id, p, session)
 	}
 	runs := mainRuns || subRuns
@@ -324,7 +328,7 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	if x.Account != nil {
 		account, onAccount = x.Account(id, p)
 	}
-	if !onAccount && title == "" && !asks && !runs && !agyIdle && !staleBlocked && heldSession == nil && kind == "" && agy == "" && omp == nil && oc == "" && grok == "" && !hasTitleOverride && overlay == nil && !hasActive && machineID == "" && usageLimit == nil && disconnected == nil && accountError == nil && schedResume == nil && schedSend == nil && permMode == "" {
+	if !onAccount && title == "" && !asks && !runs && !agyIdle && !agyDone && !staleBlocked && heldSession == nil && kind == "" && agy == "" && omp == nil && oc == "" && grok == "" && !hasTitleOverride && overlay == nil && !hasActive && machineID == "" && usageLimit == nil && disconnected == nil && accountError == nil && schedResume == nil && schedSend == nil && permMode == "" {
 		return nil
 	}
 	// The overlay is this call's own: pane was merged from a copy of it.
@@ -355,6 +359,9 @@ func (x *PaneExtras) Extras(id string, raw *jsonx.Object) *jsonx.Object {
 	}
 	if agyIdle && !subRuns {
 		out.Set("agent_status", "idle")
+	}
+	if agyDone && !asks && !runs {
+		out.Set("agent_status", "done")
 	}
 	if kind != "" {
 		out.Set("blocked_kind", kind)

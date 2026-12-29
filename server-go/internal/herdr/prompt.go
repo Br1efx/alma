@@ -709,6 +709,14 @@ var agyTaskRe = lazyre.New(`^(?:[●○◉◌•](?:` + jsS + `|\[[0-9]{1,2}:[0-
 // underInputBox is underInputBox: the hint row h is the footer of the
 // agent's input box.
 func underInputBox(lines []string, h int) bool {
+	_, ok := inputBoxBottom(lines, h)
+	return ok
+}
+
+// inputBoxBottom returns the row index of the input box's bottom rule when
+// footer row h sits directly under it (or under up to two agy task/status
+// panels below it).
+func inputBoxBottom(lines []string, h int) (int, bool) {
 	trim := func(s string) string { return strings.TrimFunc(s, isFrame) }
 	bottom := -1
 	if strings.HasPrefix(trim(lines[h]), "───") {
@@ -735,7 +743,7 @@ func underInputBox(lines []string, h int) bool {
 			}
 		}
 		if top < 0 {
-			return false
+			return -1, false
 		}
 		tasks := false
 		for j := top + 1; j < bottom; j++ {
@@ -748,16 +756,19 @@ func underInputBox(lines []string, h int) bool {
 				continue
 			}
 			if tasks {
-				return false
+				return -1, false
 			}
-			return strings.HasPrefix(t, ">") || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›")
+			if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›") {
+				return bottom, true
+			}
+			return -1, false
 		}
 		if !tasks {
-			return false
+			return -1, false
 		}
 		bottom = top
 	}
-	return false
+	return -1, false
 }
 
 // hintRow is the last line that gives the dialog's keys, among the last six

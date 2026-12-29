@@ -47,18 +47,19 @@ type PaneReaders struct {
 	// `/new` or `/clear` session while still bound to an old session ID.
 	OnCodexNewSession func(paneID, sessionID string)
 
-	mu           sync.Mutex
-	claudeFiles  map[string]*claudeFileSeen
-	claudeTurns  map[string]claudeTurnSeen
-	claudePerms  map[string]*claudePermSeen
-	piScreens    map[string]*screenSeen
-	agyScreens   map[string]*screenSeen
-	piTurns      map[string]*transcriptSeen
-	agyTurns     map[string]*transcriptSeen
-	piGoals      map[string]*piGoalSeen
-	piTitleFiles map[string]*piTitleFileSeen
-	health       map[string]*paneHealthSeen
-	subagents    map[string]*subagentsSeen
+	mu             sync.Mutex
+	claudeFiles    map[string]*claudeFileSeen
+	claudeTurns    map[string]claudeTurnSeen
+	claudePerms    map[string]*claudePermSeen
+	piScreens      map[string]*screenSeen
+	agyScreens     map[string]*screenSeen
+	agyIdleScreens map[string]*screenSeen
+	piTurns        map[string]*transcriptSeen
+	agyTurns       map[string]*transcriptSeen
+	piGoals        map[string]*piGoalSeen
+	piTitleFiles   map[string]*piTitleFileSeen
+	health         map[string]*paneHealthSeen
+	subagents      map[string]*subagentsSeen
 
 	// Ongoing is the runtime's OngoingScan (nil: one of its own).
 	Ongoing *herdrtranscript.OngoingScan
@@ -213,6 +214,9 @@ func (r *PaneReaders) init() {
 	}
 	if r.claudePerms == nil {
 		r.claudePerms = map[string]*claudePermSeen{}
+	}
+	if r.agyIdleScreens == nil {
+		r.agyIdleScreens = map[string]*screenSeen{}
 	}
 	if r.piGoals == nil {
 		r.piGoals = map[string]*piGoalSeen{}
@@ -515,6 +519,57 @@ func (r *PaneReaders) AgyBoxOnScreen(id string, p *jsonx.Object) bool {
 	return r.onScreen(func() map[string]*screenSeen { return r.agyScreens }, id, InputBoxShows)
 }
 
+func (r *PaneReaders) agyTranscriptFile(id, sess string) string {
+	r.mu.Lock()
+	if at := r.agyTurns[id]; at != nil && at.session == sess && at.file != "" && fileExists(at.file) {
+		f := at.file
+		r.mu.Unlock()
+		return f
+	}
+	r.mu.Unlock()
+	return herdrtranscript.FindAgyTranscript(sess, herdrtranscript.AgyDataDirs(r.home(), r.getenv))
+}
+
+// AgyIdleOnScreen reports whether a local agy pane that herdr/hc still marks
+// "working" (for example because a stale background shell command stays in its
+// task panel) has finished its turn and returned to its idle "? for shortcuts"
+// prompt with no active cron job running.
+func (r *PaneReaders) AgyIdleOnScreen(id string, p *jsonx.Object, session any, turnDone bool) bool {
+	if agentOf(p) != "agy" || p.Val("agent_status") != "working" || !turnDone || r.remote(id) || jsonx.Truthy(p.Val("sleeping")) {
+		r.mu.Lock()
+		if len(r.agyIdleScreens) > 0 {
+			delete(r.agyIdleScreens, id)
+		}
+		r.mu.Unlock()
+		return false
+	}
+	sess, _ := session.(string)
+	return r.onScreen(func() map[string]*screenSeen { return r.agyIdleScreens }, id, func(screen string) bool {
+		idle, activeCron, cronsKnown := agyIdleScreen(screen)
+		if !idle || activeCron {
+			return false
+		}
+		if !cronsKnown {
+			if sess == "" {
+				return false
+			}
+			file := r.agyTranscriptFile(id, sess)
+			if file == "" {
+				return false
+			}
+			r.mu.Lock()
+			r.init()
+			ongoing := r.Ongoing
+			now := r.now()
+			r.mu.Unlock()
+			if crons := ongoing.AgyCrons(file); herdrtranscript.AgyLoop(crons, 0, false, now) != nil {
+				return false
+			}
+		}
+		return true
+	})
+}
+
 // transcriptOf is the entry of a pane's transcript, found again when the
 // session changes or, while missing, every retryMS; the turn is read again
 // when the file changes. ok false when there is no file.
@@ -672,6 +727,7 @@ func (r *PaneReaders) AgyTurnOf(id string, p *jsonx.Object, session any) AgyTurn
 		Asks:    e.turn != nil && e.turn.Asks,
 		Busy:    TranscriptBusy(e.turn, e.mtime, now),
 		Pending: e.turn != nil && e.turn.ToolPending && now-e.mtime < 10*60_000,
+		Done:    e.turn != nil && e.turn.State == "done",
 	}
 }
 

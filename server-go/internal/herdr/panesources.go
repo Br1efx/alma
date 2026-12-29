@@ -184,6 +184,7 @@ func NewPaneSources(o PaneSourcesOptions) *PaneSources {
 		},
 		AgyTurnOf:          s.Readers.AgyTurnOf,
 		AgyBoxOnScreen:     s.Readers.AgyBoxOnScreen,
+		AgyIdleOnScreen:    s.Readers.AgyIdleOnScreen,
 		PiRunsByTranscript: s.Readers.PiRunsByTranscript,
 		PiGoalGoesOn:       s.Readers.PiGoalGoesOn,
 		SubagentsRunning:   s.Readers.SubagentsRunning,
