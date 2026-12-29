@@ -3,6 +3,7 @@ package app
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func vtRow(t *vtTerm, y int) string { return t.ViewLine(y).text(0, t.cols) }
@@ -346,5 +347,72 @@ func TestVTColorQueries(t *testing.T) {
 	vt.Write([]byte("\x1bc\x1b]11;?\x1b\\"))
 	if got := string(vt.reply); got != "\x1b]11;rgb:2828/2c2c/3434\x1b\\" {
 		t.Fatalf("after a reset: %q", got)
+	}
+}
+
+func TestVTSynchronizedOutputDECRQM(t *testing.T) {
+	vt := newVT(20, 4)
+	vt.Write([]byte("\x1b[?2026$p"))
+	if got := string(vt.reply); got != "\x1b[?2026;2$y" {
+		t.Fatalf("initial DECRQM = %q, want reset", got)
+	}
+	vt.reply = vt.reply[:0]
+	vt.Write([]byte("\x1b[?2026h\x1b[?2026$p"))
+	if got := string(vt.reply); got != "\x1b[?2026;1$y" {
+		t.Fatalf("set DECRQM = %q, want set", got)
+	}
+	vt.reply = vt.reply[:0]
+	vt.Write([]byte("\x1b[?2026l\x1b[?2026$p"))
+	if got := string(vt.reply); got != "\x1b[?2026;2$y" {
+		t.Fatalf("after reset DECRQM = %q, want reset", got)
+	}
+	vt.reply = vt.reply[:0]
+	vt.Write([]byte("\x1b[?2026h\x1b[!p\x1b[?2026$p"))
+	if got := string(vt.reply); got != "\x1b[?2026;2$y" {
+		t.Fatalf("after DECSTR DECRQM = %q, want reset", got)
+	}
+}
+
+func TestArtTermEnqueueSynchronizedOutput(t *testing.T) {
+	flushes := make(chan string, 8)
+	ss := &artTermSession{vt: newVT(40, 6), gen: 1}
+	ss.vt.Write([]byte("initial viewport"))
+	a := &App{post: func(fn func()) {
+		fn()
+		flushes <- ss.vt.ViewLine(0).text(0, 40)
+	}}
+	defer ss.stopSyncTimer()
+
+	// Chunk 1 opens synchronized output and clears the screen — must not flush yet.
+	a.artTermEnqueueOutput(ss, 1, "\x1b[?2026h\x1b[2J\x1b[H")
+	select {
+	case got := <-flushes:
+		t.Fatalf("flushed mid-sync frame: %q", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+	if got := ss.vt.ViewLine(0).text(0, 40); got != "initial viewport" {
+		t.Fatalf("vt mutated mid-sync: %q", got)
+	}
+
+	// Chunk 2 finishes redraw and closes mode 2026 — flushes atomically.
+	a.artTermEnqueueOutput(ss, 1, "updated viewport\x1b[?2026l")
+	select {
+	case got := <-flushes:
+		if got != "updated viewport" {
+			t.Fatalf("after ESU got %q, want %q", got, "updated viewport")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("did not flush after ESU")
+	}
+
+	// Unclosed synchronized update flushes on safety timeout instead of stalling.
+	a.artTermEnqueueOutput(ss, 1, "\x1b[?2026h\x1b[2J\x1b[Htimed-out")
+	select {
+	case got := <-flushes:
+		if got != "timed-out" {
+			t.Fatalf("after timeout got %q, want %q", got, "timed-out")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unclosed sync update never timed out")
 	}
 }

@@ -37,9 +37,11 @@ type artTermSession struct {
 	hadFocus bool // the focus as of the last frame (focusReport)
 
 	// output the socket brought, not yet written (socket goroutine → UI)
-	mu      sync.Mutex
-	pending []byte
-	queued  bool
+	mu        sync.Mutex
+	pending   []byte
+	queued    bool
+	syncScan  artTermSyncScan
+	syncTimer *time.Timer
 
 	fitCols, fitRows       int // the grid the view fits
 	sharedCols, sharedRows int // terminal_resize's grid (0 = none)
@@ -110,6 +112,7 @@ func (st *artTermState) fileChanged(a *App, s *artState, path, event string) {}
 func (st *artTermState) closeAll() {
 	for _, ss := range st.sessions {
 		ss.gen++
+		ss.stopSyncTimer()
 		if ss.conn != nil {
 			ss.conn.Close()
 			ss.conn = nil
@@ -318,6 +321,7 @@ func (a *App) artTermKill(s *artState, id string) {
 		return
 	}
 	ss.gen++
+	ss.stopSyncTimer()
 	if ss.conn != nil {
 		ss.conn.Close()
 		ss.conn = nil
@@ -345,6 +349,7 @@ func (a *App) artTermKill(s *artState, id string) {
 // server replays the session's scrollback.
 func (a *App) artTermRestart(ss *artTermSession) {
 	ss.gen++
+	ss.stopSyncTimer()
 	if ss.conn != nil {
 		ss.conn.Close()
 		ss.conn = nil
@@ -372,7 +377,11 @@ func (a *App) artTermConnect(ss *artTermSession) {
 	ss.status = artTermConnecting
 	ss.sentCols, ss.sentRows = 0, 0
 	ss.mu.Lock()
-	ss.pending, ss.queued = nil, false
+	if ss.syncTimer != nil {
+		ss.syncTimer.Stop()
+		ss.syncTimer = nil
+	}
+	ss.pending, ss.queued, ss.syncScan = nil, false, artTermSyncScan{}
 	ss.mu.Unlock()
 	ss.conn = c.ArtTerminalDial(a.ctx, ss.id,
 		func() {
@@ -385,18 +394,7 @@ func (a *App) artTermConnect(ss *artTermSession) {
 		func(m api.ArtTermMsg) {
 			switch {
 			case m.Type == "terminal_output" && m.Cols == 0:
-				ss.mu.Lock()
-				ss.pending = append(ss.pending, m.Data...)
-				q := ss.queued
-				ss.queued = true
-				ss.mu.Unlock()
-				if !q {
-					a.update(func() {
-						if ss.gen == gen {
-							a.artTermFlush(ss)
-						}
-					})
-				}
+				a.artTermEnqueueOutput(ss, gen, m.Data)
 			default:
 				a.update(func() {
 					if ss.gen == gen {
@@ -415,10 +413,81 @@ func (a *App) artTermConnect(ss *artTermSession) {
 		})
 }
 
+const (
+	// artTermSyncMax bounds how long synchronized output (CSI ? 2026 h ... l)
+	// can defer a terminal redraw if the closing sequence never arrives.
+	artTermSyncMax = 150 * time.Millisecond
+	// artTermSyncCap bounds buffered bytes while waiting for CSI ? 2026 l.
+	artTermSyncCap = 256 * 1024
+)
+
+func (ss *artTermSession) stopSyncTimer() {
+	ss.mu.Lock()
+	if ss.syncTimer != nil {
+		ss.syncTimer.Stop()
+		ss.syncTimer = nil
+	}
+	ss.syncScan = artTermSyncScan{}
+	ss.mu.Unlock()
+}
+
+// artTermEnqueueOutput buffers PTY output for the UI goroutine. While the
+// stream is inside DEC synchronized output (CSI ? 2026 h ... l), flushing is
+// held until CSI ? 2026 l arrives (bounded by artTermSyncMax / artTermSyncCap)
+// so a mid-frame clear is never painted before the redraw completes (#852).
+func (a *App) artTermEnqueueOutput(ss *artTermSession, gen int, data string) {
+	ss.mu.Lock()
+	ss.pending = append(ss.pending, data...)
+	ss.syncScan.feed(data)
+	if ss.syncScan.syncing && len(ss.pending) < artTermSyncCap {
+		if ss.syncTimer == nil {
+			ss.syncTimer = time.AfterFunc(artTermSyncMax, func() {
+				ss.mu.Lock()
+				ss.syncTimer = nil
+				ss.syncScan.syncing = false
+				if len(ss.pending) == 0 || ss.queued {
+					ss.mu.Unlock()
+					return
+				}
+				ss.queued = true
+				ss.mu.Unlock()
+				a.update(func() {
+					if ss.gen == gen {
+						a.artTermFlush(ss)
+					}
+				})
+			})
+		}
+		ss.mu.Unlock()
+		return
+	}
+	if ss.syncTimer != nil {
+		ss.syncTimer.Stop()
+		ss.syncTimer = nil
+	}
+	if len(ss.pending) >= artTermSyncCap {
+		ss.syncScan.syncing = false
+	}
+	q := ss.queued
+	ss.queued = true
+	ss.mu.Unlock()
+	if !q {
+		a.update(func() {
+			if ss.gen == gen {
+				a.artTermFlush(ss)
+			}
+		})
+	}
+}
+
 // artTermFlush writes what the socket brought and sends the terminal's
 // answers (DA, DSR) back, as xterm's onData does.
 func (a *App) artTermFlush(ss *artTermSession) {
 	ss.mu.Lock()
+	if ss.syncTimer != nil {
+		ss.syncTimer.Stop()
+		ss.syncTimer = nil
+	}
 	b := ss.pending
 	ss.pending, ss.queued = nil, false
 	ss.mu.Unlock()
@@ -426,6 +495,108 @@ func (a *App) artTermFlush(ss *artTermSession) {
 		return
 	}
 	ss.write(b)
+}
+
+// artTermSyncScan tracks DEC mode 2026 (CSI ? 2026 h / l) across chunk
+// boundaries so a synchronized frame is applied atomically.
+type artTermSyncScan struct {
+	syncing bool
+	st      uint8
+	priv    byte
+	inter   byte
+	params  [8]int
+	nparam  int
+	cur     int
+	hasCur  bool
+}
+
+const (
+	atsGround uint8 = iota
+	atsEsc
+	atsCSI
+	atsStr
+	atsStrEsc
+)
+
+func (s *artTermSyncScan) feed(data string) {
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		switch s.st {
+		case atsGround:
+			if c == 0x1b {
+				s.st = atsEsc
+			}
+		case atsEsc:
+			switch c {
+			case '[':
+				s.st = atsCSI
+				s.priv, s.inter = 0, 0
+				s.nparam, s.cur, s.hasCur = 0, 0, false
+			case ']', 'P', '_', '^', 'X':
+				s.st = atsStr
+			case 0x1b:
+				s.st = atsEsc
+			default:
+				s.st = atsGround
+			}
+		case atsStr:
+			if c == 0x07 {
+				s.st = atsGround
+			} else if c == 0x1b {
+				s.st = atsStrEsc
+			}
+		case atsStrEsc:
+			switch c {
+			case '\\':
+				s.st = atsGround
+			case 0x1b:
+				s.st = atsStrEsc
+			default:
+				s.st = atsStr
+			}
+		case atsCSI:
+			switch {
+			case c >= '0' && c <= '9':
+				if s.cur < 1_000_000 {
+					s.cur = s.cur*10 + int(c-'0')
+				}
+				s.hasCur = true
+			case c == ';':
+				if s.nparam < len(s.params) {
+					s.params[s.nparam] = s.cur
+					s.nparam++
+				}
+				s.cur, s.hasCur = 0, false
+			case c >= 0x3c && c <= 0x3f:
+				if s.nparam == 0 && !s.hasCur && s.priv == 0 {
+					s.priv = c
+				}
+			case c >= 0x20 && c <= 0x2f:
+				if s.inter == 0 {
+					s.inter = c
+				}
+			case c >= 0x40 && c <= 0x7e:
+				if (s.hasCur || s.nparam > 0) && s.nparam < len(s.params) {
+					s.params[s.nparam] = s.cur
+					s.nparam++
+				}
+				if s.priv == '?' && s.inter == 0 && (c == 'h' || c == 'l') {
+					for k := 0; k < s.nparam; k++ {
+						if s.params[k] == 2026 {
+							s.syncing = c == 'h'
+						}
+					}
+				} else if s.priv == 0 && s.inter == '!' && c == 'p' {
+					s.syncing = false
+				}
+				s.st = atsGround
+			case c == 0x18 || c == 0x1a:
+				s.st = atsGround
+			case c == 0x1b:
+				s.st = atsEsc
+			}
+		}
+	}
 }
 
 // take handles a frame that has to wait for the output before it.
@@ -516,6 +687,7 @@ func (a *App) artTermEvent(ev api.Event) {
 	case "terminal_closed":
 		if ss := st.find(d.SessionID); ss != nil {
 			ss.gen++
+			ss.stopSyncTimer()
 			if ss.conn != nil {
 				ss.conn.Close()
 				ss.conn = nil

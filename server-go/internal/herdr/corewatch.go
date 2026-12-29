@@ -24,12 +24,26 @@ const (
 	// (the core sends 256 KB before it waits).
 	watchCredit = 64 * 1024
 	// watchFlood: with this much output since the draw nothing more is
-	// learned from reading on, so the attach is closed.
-	watchFlood = 32 * 1024
+	// learned from reading on, so the attach is closed. While synchronized
+	// output (DEC mode 2026) is open, keep reading up to watchSyncFlood so
+	// we still observe the closing CSI ? 2026 l of a large frame.
+	watchFlood     = 32 * 1024
+	watchSyncFlood = 256 * 1024
 	// watchNoEnd is how long a screen without the end marker is waited for.
 	watchNoEnd = time.Second
 	// watchNoMarker is the error's code then: Observe can still read it.
 	watchNoMarker = "no_end_marker"
+)
+
+// screenHold reports whether live output indicates the terminal is mid-frame
+// (synchronized update, cursor hidden for repaint, or display erased without
+// redraw yet), so ScreenStream waits briefly before capturing the screen.
+type screenHold uint8
+
+const (
+	holdNone screenHold = iota
+	holdRepaint
+	holdSync
 )
 
 // CoreWatch is a terminal watched. Read is for one goroutine at a time;
@@ -297,8 +311,21 @@ func (w *CoreWatch) frame(f CoreFrame) (news bool) {
 	w.drawn = true
 	rest := w.screen[end:]
 	w.screen = w.screen[:end]
+	w.after.wasVisible = repaintCursorVisible(w.screen)
 	w.tell(nil)
 	return w.output(rest)
+}
+
+// Hold reports whether live output after the last draw left the terminal
+// mid-frame (e.g. inside DEC synchronized output CSI ? 2026 h ... l, or with
+// the cursor hidden / display cleared awaiting a redraw).
+func (w *CoreWatch) Hold() screenHold {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.channel == 0 || !w.drawn {
+		return holdNone
+	}
+	return w.after.hold()
 }
 
 // output is bytes after the draw.
@@ -306,8 +333,12 @@ func (w *CoreWatch) output(b []byte) bool {
 	if !w.after.output(b) {
 		return false
 	}
+	limit := watchFlood
+	if w.after.syncing {
+		limit = watchSyncFlood
+	}
 	w.live += len(b)
-	if w.live > watchFlood && w.channel != 0 {
+	if w.live > limit && w.channel != 0 {
 		_, _ = w.conn.Write(EncodeFrame(w.channel, FrameClose, nil))
 		w.channel = 0
 	}
@@ -316,23 +347,64 @@ func (w *CoreWatch) output(b []byte) bool {
 
 // afterPaint tells output from the end of a draw: past its end marker the
 // core still writes the status records it keeps for the terminal
-// (`OSC 7501`), which change nothing on the screen. at is how far into
-// one, or -1 once output came.
+// (`OSC 7501`), which change nothing on the screen. Once real output arrives
+// (at < 0), it also scans VT sequences to detect synchronized updates
+// (`CSI ? 2026 h` / `l`), cursor hide/show (`CSI ? 25 l` / `h`), and display
+// erases (`CSI J` / `2J`) across chunk boundaries.
 type afterPaint struct {
 	at  int
 	esc bool
+
+	// Streaming VT scan state after real output starts (at < 0).
+	wasVisible   bool // cursor was visible at the end of the last draw
+	syncing      bool // inside CSI ? 2026 h ... l
+	cursorHidden bool // saw CSI ? 25 l without a matching CSI ? 25 h
+	erased       bool // saw CSI 0J/2J/3J without printable redraw after it
+
+	st       uint8
+	priv     byte
+	inter    byte
+	params   [8]int
+	nparam   int
+	cur      int
+	hasCur   bool
+	overflow bool
 }
+
+const (
+	apGround uint8 = iota
+	apEsc
+	apCSI
+	apStr
+	apStrEsc
+)
 
 const statusOpen = "\x1b]7501;"
 
+func (a *afterPaint) hold() screenHold {
+	if a.syncing {
+		return holdSync
+	}
+	if (a.wasVisible && a.cursorHidden) || a.erased {
+		return holdRepaint
+	}
+	return holdNone
+}
+
 func (a *afterPaint) output(b []byte) bool {
-	for _, c := range b {
+	for i, c := range b {
 		switch {
 		case a.at < 0:
+			a.scan(b[i:])
 			return true
 		case a.at < len(statusOpen):
 			if c != statusOpen[a.at] {
+				matched := a.at
 				a.at = -1
+				if matched > 0 {
+					a.scan([]byte(statusOpen[:matched]))
+				}
+				a.scan(b[i:])
 				return true
 			}
 			a.at++
@@ -343,4 +415,175 @@ func (a *afterPaint) output(b []byte) bool {
 		}
 	}
 	return a.at < 0
+}
+
+func (a *afterPaint) scan(b []byte) {
+	for _, c := range b {
+		switch a.st {
+		case apGround:
+			if c == 0x1b {
+				a.st = apEsc
+			} else if c >= 0x20 && c != 0x7f || c == '\t' {
+				a.erased = false
+			}
+		case apEsc:
+			switch c {
+			case '[':
+				a.st = apCSI
+				a.priv, a.inter = 0, 0
+				a.nparam, a.cur, a.hasCur, a.overflow = 0, 0, false, false
+			case ']', 'P', '_', '^', 'X':
+				a.st = apStr
+			case 0x1b:
+				a.st = apEsc
+			default:
+				a.st = apGround
+			}
+		case apStr:
+			if c == 0x07 {
+				a.st = apGround
+			} else if c == 0x1b {
+				a.st = apStrEsc
+			}
+		case apStrEsc:
+			switch c {
+			case '\\':
+				a.st = apGround
+			case 0x1b:
+				a.st = apStrEsc
+			default:
+				a.st = apStr
+			}
+		case apCSI:
+			switch {
+			case c >= '0' && c <= '9':
+				if a.cur < 1_000_000 {
+					a.cur = a.cur*10 + int(c-'0')
+				}
+				a.hasCur = true
+			case c == ';':
+				if a.nparam < len(a.params) {
+					a.params[a.nparam] = a.cur
+					a.nparam++
+				} else {
+					a.overflow = true
+				}
+				a.cur, a.hasCur = 0, false
+			case c >= 0x3c && c <= 0x3f: // private prefix: < = > ?
+				if a.nparam == 0 && !a.hasCur && a.priv == 0 {
+					a.priv = c
+				}
+			case c >= 0x20 && c <= 0x2f: // intermediate
+				if a.inter == 0 {
+					a.inter = c
+				}
+			case c >= 0x40 && c <= 0x7e: // final byte
+				if a.hasCur || a.nparam > 0 {
+					if a.nparam < len(a.params) {
+						a.params[a.nparam] = a.cur
+						a.nparam++
+					} else {
+						a.overflow = true
+					}
+				}
+				a.dispatchCSI(c)
+				a.st = apGround
+			case c == 0x18 || c == 0x1a:
+				a.st = apGround
+			case c == 0x1b:
+				a.st = apEsc
+			}
+		}
+	}
+}
+
+func (a *afterPaint) dispatchCSI(final byte) {
+	if a.priv == '?' && a.inter == 0 && (final == 'h' || final == 'l') {
+		on := final == 'h'
+		for i := 0; i < a.nparam; i++ {
+			switch a.params[i] {
+			case 2026:
+				a.syncing = on
+				if !on {
+					a.erased = false
+				}
+			case 25:
+				a.cursorHidden = !on
+				if on {
+					a.erased = false
+				}
+			}
+		}
+		return
+	}
+	if a.priv == 0 && a.inter == 0 && final == 'J' {
+		mode := 0
+		if a.nparam > 0 {
+			mode = a.params[0]
+		}
+		if mode == 0 || mode == 2 || mode == 3 {
+			a.erased = true
+		}
+	}
+}
+
+// repaintCursorVisible scans a herdr-core repaint (which begins with CSI ! p
+// showing the cursor and may toggle CSI ? 25 l / h) and reports whether the
+// cursor ends visible.
+func repaintCursorVisible(screen []byte) bool {
+	vis := true
+	i := 0
+	for i < len(screen) {
+		if screen[i] != 0x1b || i+1 >= len(screen) {
+			i++
+			continue
+		}
+		next := screen[i+1]
+		if next == '[' {
+			j := i + 2
+			for j < len(screen) && (screen[j] < 0x40 || screen[j] > 0x7e) {
+				j++
+			}
+			if j >= len(screen) {
+				break
+			}
+			body, final := screen[i+2:j], screen[j]
+			i = j + 1
+			if len(body) == 1 && body[0] == '!' && final == 'p' {
+				vis = true
+				continue
+			}
+			if len(body) > 1 && body[0] == '?' && (final == 'h' || final == 'l') {
+				on := final == 'h'
+				p := body[1:]
+				for len(p) > 0 {
+					semi := bytes.IndexByte(p, ';')
+					var tok []byte
+					if semi < 0 {
+						tok, p = p, nil
+					} else {
+						tok, p = p[:semi], p[semi+1:]
+					}
+					if len(tok) == 2 && tok[0] == '2' && tok[1] == '5' {
+						vis = on
+					}
+				}
+			}
+			continue
+		}
+		if next == ']' || next == 'P' || next == '_' || next == '^' || next == 'X' {
+			j := i + 2
+			for j < len(screen) && screen[j] != 0x07 && !(screen[j] == 0x1b && j+1 < len(screen) && screen[j+1] == '\\') {
+				j++
+			}
+			if j < len(screen) && screen[j] == 0x07 {
+				i = j + 1
+			} else {
+				i = j + 2
+			}
+			continue
+		}
+		i += 2
+	}
+	return vis
 }

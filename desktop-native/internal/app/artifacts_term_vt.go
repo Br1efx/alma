@@ -169,6 +169,7 @@ type vtTerm struct {
 	mouse       int // 0 or the tracking mode asked for (1000/1002/1003)
 	sgrMouse    bool
 	focusEvents bool
+	syncOutput  bool // DEC mode 2026: synchronized output
 	title       string
 
 	// parser
@@ -797,10 +798,22 @@ func (t *vtTerm) csi(f byte) {
 		t.cursorStyle = t.p0(0, 0)
 		return
 	}
+	if t.priv == '?' && t.inter == '$' && f == 'p' {
+		// DECRQM: report synchronized output (mode 2026) support so TUIs
+		// (Codex CLI / Ratatui) wrap frame redraws in CSI ? 2026 h ... l.
+		if t.p0(0, 0) == 2026 {
+			if t.syncOutput {
+				t.reply = append(t.reply, "\x1b[?2026;1$y"...)
+			} else {
+				t.reply = append(t.reply, "\x1b[?2026;2$y"...)
+			}
+		}
+		return
+	}
 	if t.inter == '!' && f == 'p' {
 		// DECSTR soft reset.
 		t.style = vtStyle{}
-		t.insert, t.origin, t.appCursor, t.cursorShown, t.autowrap = false, false, false, true, true
+		t.insert, t.origin, t.appCursor, t.cursorShown, t.autowrap, t.syncOutput = false, false, false, true, true, false
 		b.top, b.bottom = 0, t.rows-1
 		b.saved = vtSaved{}
 	}
@@ -846,6 +859,8 @@ func (t *vtTerm) decMode(m int, on bool) {
 		t.focusEvents = on
 	case 2004:
 		t.bracketed = on
+	case 2026:
+		t.syncOutput = on
 	}
 	_ = b
 }

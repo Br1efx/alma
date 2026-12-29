@@ -21,6 +21,12 @@ const (
 	// screenSettleMax after the first.
 	screenSettle    = 4 * time.Millisecond
 	screenSettleMax = 12 * time.Millisecond
+	// screenSyncMax bounds waiting for DEC synchronized output
+	// (CSI ? 2026 h ... l) to finish; screenRepaintMax bounds waiting for a
+	// mid-repaint clear or hidden cursor (CSI ? 25 l ... h) to finish, as
+	// Windows ConPTY emits while redrawing an inline TUI (#852).
+	screenSyncMax    = 150 * time.Millisecond
+	screenRepaintMax = 50 * time.Millisecond
 	// screenGap is the least time from read to read while the program draws
 	// by itself; screenKeyGap that for screenKeyFor after input, when the
 	// screen follows a finger or a wheel.
@@ -51,16 +57,25 @@ type screenWatch interface {
 	Close()
 }
 
+// holdWatch is an optional screenWatch capability reporting whether live
+// output left the terminal mid-frame.
+type holdWatch interface {
+	Hold() screenHold
+}
+
 // screenPace says when a watched pane is read next.
 type screenPace struct {
-	read   time.Time // when the last read began
-	first  time.Time // the first output since, zero: none
-	last   time.Time // the last output
-	key    time.Time // the last input
-	gap    time.Duration
-	pause  time.Duration // the last screen's bytes, as time (screenRate)
-	unsent bool          // the last screen was not taken
-	forced []time.Time   // reads asked for
+	read     time.Time // when the last read began
+	first    time.Time // the first output since, zero: none
+	last     time.Time // the last output
+	key      time.Time // the last input
+	gap      time.Duration
+	pause    time.Duration // the last screen's bytes, as time (screenRate)
+	unsent   bool          // the last screen was not taken
+	forced   []time.Time   // reads asked for
+	hold     screenHold    // live output indicates a mid-frame clear/sync/hidden cursor
+	holdAt   time.Time     // when hold began
+	hiddenAt time.Time     // when an in-flight read first caught a visible->hidden cursor
 }
 
 // due is when the next read comes.
@@ -74,6 +89,9 @@ func (p *screenPace) due(now time.Time, patches bool, interval time.Duration) ti
 	if p.unsent {
 		sooner(p.read.Add(interval))
 	}
+	if !p.hiddenAt.IsZero() {
+		sooner(p.hiddenAt.Add(screenRepaintMax))
+	}
 	for _, t := range p.forced {
 		sooner(t)
 	}
@@ -86,9 +104,17 @@ func (p *screenPace) due(now time.Time, patches bool, interval time.Duration) ti
 		} else if !patches {
 			gap, pause = interval, 0
 		}
-		t := p.last.Add(screenSettle)
-		if most := p.first.Add(screenSettleMax); most.Before(t) {
-			t = most
+		var t time.Time
+		switch p.hold {
+		case holdSync:
+			t = p.holdAt.Add(screenSyncMax)
+		case holdRepaint:
+			t = p.holdAt.Add(screenRepaintMax)
+		default:
+			t = p.last.Add(screenSettle)
+			if most := p.first.Add(screenSettleMax); most.Before(t) {
+				t = most
+			}
 		}
 		if next := p.read.Add(max(gap, pause)); next.After(t) {
 			t = next
@@ -101,7 +127,7 @@ func (p *screenPace) due(now time.Time, patches bool, interval time.Duration) ti
 // begin is a read beginning now; it says whether output asked for it.
 func (p *screenPace) begin(now time.Time) (output bool) {
 	output = !p.first.IsZero()
-	p.read, p.first = now, time.Time{}
+	p.read, p.first, p.hold, p.holdAt = now, time.Time{}, holdNone, time.Time{}
 	left := p.forced[:0]
 	for _, t := range p.forced {
 		if t.After(now) {
@@ -226,10 +252,34 @@ func (s *ScreenStream) followWatch() (again bool) {
 		setScreen(read, drawn)
 		s.mu.Lock()
 		s.cols, s.rows = float64(r.Cols), float64(r.Rows)
+		if s.deferHiddenCursor(drawn, time.Now()) {
+			s.mu.Unlock()
+			continue
+		}
+		s.pace.hiddenAt = time.Time{}
+		if drawn.Cursor != nil {
+			s.lastVisible = drawn.Cursor.Visible
+		}
 		changed, sent, n := s.take(read)
 		s.pace.done(output, changed, sent, n, s.interval)
 		s.mu.Unlock()
 	}
+}
+
+// deferHiddenCursor holds back a read that raced into a ConPTY/TUI repaint
+// while the cursor flipped visible -> hidden: if the program finishes its
+// repaint and restores the cursor within screenRepaintMax we read the finished
+// frame instead of flashing a half-cleared screen; if it genuinely hid the
+// cursor, the screen is delivered once screenRepaintMax elapses. Holding mu.
+func (s *ScreenStream) deferHiddenCursor(drawn RepaintScreen, now time.Time) bool {
+	if !s.lastVisible || drawn.Cursor == nil || drawn.Cursor.Visible {
+		return false
+	}
+	if s.pace.hiddenAt.IsZero() {
+		s.pace.hiddenAt = now
+		return true
+	}
+	return now.Sub(s.pace.hiddenAt) < screenRepaintMax
 }
 
 // setNext sets the timer to the next read; false when that is now. The
@@ -254,7 +304,18 @@ func (s *ScreenStream) output() {
 		s.pace.first = now
 	}
 	s.pace.last = now
-	if first {
+	prevHold := s.pace.hold
+	var curHold screenHold
+	if hw, ok := s.watch.(holdWatch); ok {
+		curHold = hw.Hold()
+	}
+	s.pace.hold = curHold
+	if curHold == holdNone {
+		s.pace.holdAt = time.Time{}
+	} else if s.pace.holdAt.IsZero() {
+		s.pace.holdAt = now
+	}
+	if first || curHold != prevHold {
 		s.hurry(now)
 	}
 }

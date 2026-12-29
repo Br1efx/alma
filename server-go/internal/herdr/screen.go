@@ -98,11 +98,12 @@ type ScreenStream struct {
 	stop       chan struct{}
 
 	// patches: the view takes a screen as the rows that changed.
-	patches bool
-	open    func(changed func()) screenWatch // screenwatch.go; nil: none
-	watch   screenWatch                      // the one read over now
-	pace    screenPace
-	next    *time.Timer // the next read over watch
+	patches     bool
+	open        func(changed func()) screenWatch // screenwatch.go; nil: none
+	watch       screenWatch                      // the one read over now
+	pace        screenPace
+	next        *time.Timer // the next read over watch
+	lastVisible bool        // cursor was visible on the last screen delivered
 }
 
 // NewScreenStream is new HerdrScreenStream(client, pane, send, onEnd,

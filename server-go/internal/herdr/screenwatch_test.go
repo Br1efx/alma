@@ -453,3 +453,158 @@ func TestCoreWatch(t *testing.T) {
 		t.Error("read from a core that went away")
 	}
 }
+
+func TestCoreWatchSyncAndRepaintHold(t *testing.T) {
+	near, far := net.Pipe()
+	core := &watchCore{
+		conn:   far,
+		attach: make(chan string, 8),
+		screen: "\x18\x1b[!p\x1b[H\x1b[2Jready\x1b[?9001l",
+		tail:   "\x1b]7501;a=b\x1b\\",
+	}
+	go core.serve(far)
+	c := NewCoreClient(func() []string { return []string{"/x"} }, "")
+	c.goos = "linux"
+	c.dial = func(string, time.Duration) (io.ReadWriteCloser, error) { return near, nil }
+	news := make(chan struct{}, 64)
+	w := c.Watch("t1", func() { news <- struct{}{} })
+	defer w.Close()
+
+	if _, err := w.Read(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	<-core.attach
+	if h := w.Hold(); h != holdNone {
+		t.Fatalf("initial hold = %v, want holdNone", h)
+	}
+
+	// Synchronized update split across chunks right after OSC 7501 status.
+	core.put("\x1b")
+	core.put("[?2026h\x1b[2J")
+	<-news
+	if h := w.Hold(); h != holdSync {
+		t.Fatalf("inside BSU hold = %v, want holdSync", h)
+	}
+	core.put("redrawn\x1b[?2026l")
+	<-news
+	if h := w.Hold(); h != holdNone {
+		t.Fatalf("after ESU hold = %v, want holdNone", h)
+	}
+
+	// ConPTY-style cursor hide + clear -> holdRepaint until cursor show.
+	core.put("\x1b[?25l\x1b[0J")
+	<-news
+	if h := w.Hold(); h != holdRepaint {
+		t.Fatalf("cursor hidden hold = %v, want holdRepaint", h)
+	}
+	core.put("partial")
+	<-news
+	if h := w.Hold(); h != holdRepaint {
+		t.Fatalf("still cursor hidden hold = %v, want holdRepaint", h)
+	}
+	core.put("\x1b[?25h")
+	<-news
+	if h := w.Hold(); h != holdNone {
+		t.Fatalf("after cursor show hold = %v, want holdNone", h)
+	}
+
+	// Screen with cursor already hidden does not hold on repeated CSI ? 25 l.
+	core.mu.Lock()
+	core.screen = "\x18\x1b[!p\x1b[H\x1b[2Jmenu\x1b[?25l\x1b[?9001l"
+	core.mu.Unlock()
+	if _, err := w.Read(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	<-core.attach
+	core.put("\x1b[?25lstep")
+	<-news
+	if h := w.Hold(); h != holdNone {
+		t.Fatalf("already-hidden cursor hold = %v, want holdNone", h)
+	}
+	// Bare erase with no redraw yet still holds briefly, then clears on printable text.
+	core.put("\x1b[0J")
+	<-news
+	if h := w.Hold(); h != holdRepaint {
+		t.Fatalf("bare erase hold = %v, want holdRepaint", h)
+	}
+	core.put("done")
+	<-news
+	if h := w.Hold(); h != holdNone {
+		t.Fatalf("after redraw hold = %v, want holdNone", h)
+	}
+}
+
+// A synchronized update split by longer than screenSettleMax does not emit
+// the mid-update cleared screen.
+func TestWatchedScreenSyncUpdateNoTornFrame(t *testing.T) {
+	near, far := net.Pipe()
+	core := &watchCore{
+		conn:   far,
+		attach: make(chan string, 16),
+		screen: "\x18\x1b[!p\x1b[H\x1b[2Jheader\r\nviewport-0\x1b[?9001l",
+	}
+	go core.serve(far)
+	c := NewCoreClient(func() []string { return []string{"/x"} }, "")
+	c.goos = "linux"
+	c.dial = func(string, time.Duration) (io.ReadWriteCloser, error) { return near, nil }
+
+	v := &scrView{t: t}
+	s := NewScreenStream(nil, "hc:t1", v.send, func(r string) { t.Error("ended", r) }, 0)
+	s.patches = true
+	s.Watch(func(changed func()) screenWatch { return c.Watch("t1", changed) })
+	t.Cleanup(s.Stop)
+	s.Start()
+
+	scrUntil(t, "initial screen", func() bool { return strings.Contains(v.last(), "viewport-0") })
+	<-core.attach
+
+	// Begin synchronized update and clear viewport in core's grid; pause 25ms (> screenSettleMax).
+	core.mu.Lock()
+	core.screen = "\x18\x1b[!p\x1b[H\x1b[2Jheader\x1b[?25l\x1b[?9001l"
+	core.mu.Unlock()
+	core.put("\x1b[?2026h\x1b[?25l\x1b[2;1H\x1b[0J")
+	time.Sleep(25 * time.Millisecond)
+
+	// Finish synchronized update with redrawn viewport.
+	core.mu.Lock()
+	core.screen = "\x18\x1b[!p\x1b[H\x1b[2Jheader\r\nviewport-1\x1b[?9001l"
+	core.mu.Unlock()
+	core.put("viewport-1\x1b[?25h\x1b[?2026l")
+
+	scrUntil(t, "completed frame", func() bool { return strings.Contains(v.last(), "viewport-1") })
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i, frame := range v.shown {
+		if !strings.Contains(frame, "viewport-") {
+			t.Errorf("frame %d was torn (missing viewport): %q", i, frame)
+		}
+	}
+}
+
+// A read that races into a transient visible->hidden cursor repaint is
+// deferred, while a genuinely hidden cursor still delivers after screenRepaintMax.
+func TestWatchedScreenHiddenCursorDeferAndSettle(t *testing.T) {
+	w := &scrWatch{rows: []string{"\x1b[!phello"}}
+	v := &scrView{t: t}
+	s, _ := scrWatched(t, w, nil, v.send, func(r string) { t.Error("ended", r) })
+	s.Start()
+	scrUntil(t, "initial visible screen", func() bool { return strings.Contains(v.last(), "hello") })
+
+	// Transient hidden cursor (mid-repaint): restored 15ms later, never emitted torn.
+	w.draw("\x1b[!p\x1b[?25lcleared")
+	time.Sleep(15 * time.Millisecond)
+	w.draw("\x1b[!predrawn")
+	scrUntil(t, "redrawn screen", func() bool { return strings.Contains(v.last(), "redrawn") })
+	v.mu.Lock()
+	for i, frame := range v.shown {
+		if strings.Contains(frame, "cleared") {
+			t.Errorf("transient hidden-cursor frame %d leaked: %q", i, frame)
+		}
+	}
+	v.mu.Unlock()
+
+	// Genuine hidden cursor: delivered once screenRepaintMax elapses.
+	w.draw("\x1b[!p\x1b[?25lgenuinely-hidden")
+	scrUntil(t, "genuinely hidden screen", func() bool { return strings.Contains(v.last(), "genuinely-hidden") })
+}
