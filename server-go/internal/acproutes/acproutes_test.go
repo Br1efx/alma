@@ -2,6 +2,7 @@ package acproutes
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"os"
@@ -135,5 +136,151 @@ func TestG186AgyUsageRoute(t *testing.T) {
 	s.Host.Environ = func() []string { return []string{"PATH=" + filepath.Join(dir, "none")} }
 	if got := get(500); got != `{"error":"agy is not installed"}` {
 		t.Fatal(got)
+	}
+}
+
+func envLookup(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func TestAgyUsageByProviderID(t *testing.T) {
+	dir := t.TempDir()
+	defaultAgy := filepath.Join(dir, "agy")
+	customAgy := filepath.Join(dir, "custom", "agy")
+	if err := os.MkdirAll(filepath.Dir(customAgy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{defaultAgy, customAgy} {
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	schema := `CREATE TABLE providers (
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+		models TEXT NOT NULL, available_models TEXT NOT NULL, api_key TEXT NOT NULL,
+		base_url TEXT, api_version TEXT, is_response_api INTEGER, use_max_completion_tokens INTEGER,
+		custom_headers TEXT, image_generation_mode TEXT, api_format TEXT,
+		acp_command TEXT, acp_args TEXT, acp_env TEXT, acp_mcp_server_ids TEXT,
+		acp_auth_method_id TEXT, acp_api_provider_id TEXT, acp_model_mapping TEXT,
+		copilot_account_id TEXT, icon TEXT, key_routes TEXT,
+		enabled INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+	);`
+	db := routetest.DB(t, schema)
+	for _, q := range []string{
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, acp_command, acp_args, acp_env, enabled, created_at, updated_at)
+		 VALUES ('agy-default', 'Default Agy', 'acp', '[]', '[]', '', 'agy', '["acp"]', NULL, 1, 't1', 't1')`,
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, acp_command, acp_args, acp_env, enabled, created_at, updated_at)
+		 VALUES ('agy-a', 'Account A', 'acp', '[]', '[]', '', 'agy', '["acp","--gemini-dir","/srv/acc1/.gemini"]', '{"DBUS_SESSION_BUS_ADDRESS":"unix:path=/run/user/1000/bus-a","XDG_RUNTIME_DIR":"/run/user/1000/acc1"}', 1, 't2', 't2')`,
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, acp_command, acp_args, acp_env, enabled, created_at, updated_at)
+		 VALUES ('agy-b', 'Account B', 'acp', '[]', '[]', '', '` + strings.ReplaceAll(customAgy, "'", "''") + `', '["acp","--gemini-dir=~/.gemini-b","--app-data-dir","/srv/acc2/cli","--","--gemini-dir","/ignored"]', '{"HOME":"/srv/acc2","DBUS_SESSION_BUS_ADDRESS":"unix:path=/run/user/1000/bus-b","XDG_RUNTIME_DIR":"/run/user/1000/acc2","ANTIGRAVITY_GEMINI_DIR":"/overridden-by-flag"}', 1, 't3', 't3')`,
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, acp_command, acp_args, acp_env, enabled, created_at, updated_at)
+		 VALUES ('agy-disabled', 'Disabled Agy', 'acp', '[]', '[]', '', 'agy', '["acp","--gemini-dir","/srv/disabled/.gemini"]', NULL, 0, 't4', 't4')`,
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, acp_command, enabled, created_at, updated_at)
+		 VALUES ('cc', 'Claude Code', 'acp', '[]', '[]', '', 'claude-code-acp', 1, 't5', 't5')`,
+		`INSERT INTO providers (id, name, type, models, available_models, api_key, enabled, created_at, updated_at)
+		 VALUES ('openai', 'OpenAI', 'openai', '[]', '[]', 'sk-x', 1, 't6', 't6')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var lastBin string
+	var lastArgs, lastEnv []string
+	s := &Service{
+		DB: func() *sql.DB { return db },
+		Host: acpsession.Host{
+			GOOS: runtime.GOOS, Home: dir,
+			Getenv:  func(k string) string { return map[string]string{"AGY_BIN": defaultAgy, "PATH": dir}[k] },
+			Environ: func() []string { return []string{"KEEP=1", "PATH=" + dir} },
+		},
+		Run: func(_ context.Context, bin string, args, env []string) (string, string, error) {
+			lastBin, lastArgs, lastEnv = bin, args, env
+			gdir, _ := envLookup(env, "ANTIGRAVITY_GEMINI_DIR")
+			switch {
+			case gdir == "/srv/acc1/.gemini":
+				return "Gemini Models\tFive Hour Limit Remaining\t0%\t2026-12-05T14:40:07Z\n", "", nil
+			case strings.HasSuffix(filepath.ToSlash(gdir), "/srv/acc2/.gemini-b"):
+				return "Gemini Models\tFive Hour Limit Remaining\t88%\t2026-12-05T16:00:00Z\n", "", nil
+			default:
+				return "Gemini Models\tFive Hour Limit Remaining\t50%\t2026-12-05T15:00:00Z\n", "", nil
+			}
+		},
+	}
+	r := router.New("")
+	s.Register(r)
+
+	// Default (no providerId) keeps default behavior with no isolation env.
+	got := jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage", "", 200))
+	if !strings.Contains(got, `"remaining":50`) || lastBin != defaultAgy || !reflect.DeepEqual(lastArgs, []string{"usage"}) {
+		t.Fatalf("default: got=%s bin=%s args=%v", got, lastBin, lastArgs)
+	}
+	if _, has := envLookup(lastEnv, "ANTIGRAVITY_GEMINI_DIR"); has {
+		t.Fatalf("default should not set ANTIGRAVITY_GEMINI_DIR: %v", lastEnv)
+	}
+
+	// Provider A: --gemini-dir + DBUS/XDG env isolation -> 0% exhausted quota.
+	got = jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage?providerId=agy-a", "", 200))
+	if !strings.Contains(got, `"remaining":0`) || lastBin != defaultAgy || !reflect.DeepEqual(lastArgs, []string{"usage"}) {
+		t.Fatalf("agy-a: got=%s bin=%s args=%v", got, lastBin, lastArgs)
+	}
+	for k, want := range map[string]string{
+		"ANTIGRAVITY_GEMINI_DIR":      "/srv/acc1/.gemini",
+		"DBUS_SESSION_BUS_ADDRESS":    "unix:path=/run/user/1000/bus-a",
+		"XDG_RUNTIME_DIR":             "/run/user/1000/acc1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+	} {
+		if v, _ := envLookup(lastEnv, k); v != want {
+			t.Fatalf("agy-a env[%s] = %q, want %q", k, v, want)
+		}
+	}
+
+	// Provider B: --gemini-dir=~/... (expanded with HOME), --app-data-dir, explicit acp_command binary, -- stops flag parsing.
+	got = jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage?providerId=agy-b", "", 200))
+	if !strings.Contains(got, `"remaining":88`) || lastBin != customAgy || !reflect.DeepEqual(lastArgs, []string{"usage"}) {
+		t.Fatalf("agy-b: got=%s bin=%s args=%v", got, lastBin, lastArgs)
+	}
+	if v, _ := envLookup(lastEnv, "ANTIGRAVITY_GEMINI_DIR"); filepath.ToSlash(v) != "/srv/acc2/.gemini-b" {
+		t.Fatalf("agy-b ANTIGRAVITY_GEMINI_DIR = %q", v)
+	}
+	if v, _ := envLookup(lastEnv, "ANTIGRAVITY_APP_DATA_DIR"); v != "/srv/acc2/cli" {
+		t.Fatalf("agy-b ANTIGRAVITY_APP_DATA_DIR = %q", v)
+	}
+	if v, _ := envLookup(lastEnv, "DBUS_SESSION_BUS_ADDRESS"); v != "unix:path=/run/user/1000/bus-b" {
+		t.Fatalf("agy-b DBUS = %q", v)
+	}
+
+	// Unknown providerId -> 404.
+	if errObj := jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage?providerId=missing", "", 404)); errObj != `{"error":"Provider not found"}` {
+		t.Fatalf("unknown provider: %s", errObj)
+	}
+	// Non-ACP provider -> 400.
+	if errObj := jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage?providerId=openai", "", 400)); errObj != `{"error":"Provider is not an ACP provider"}` {
+		t.Fatalf("non-acp provider: %s", errObj)
+	}
+	// Non-agy ACP provider -> 400.
+	if errObj := jsonx.MarshalString(routetest.Obj(t, r, http.MethodGet, "/api/acp/agy-usage?providerId=cc", "", 400)); errObj != `{"error":"Provider is not an Antigravity ACP provider"}` {
+		t.Fatalf("non-agy provider: %s", errObj)
+	}
+
+	// ListIsolatedAgyProviders returns only enabled isolated Antigravity providers.
+	isolated := s.ListIsolatedAgyProviders(context.Background())
+	if len(isolated) != 2 {
+		t.Fatalf("isolated = %+v, want 2", isolated)
+	}
+	byID := map[string]AgyProvider{}
+	for _, p := range isolated {
+		byID[p.ID] = p
+	}
+	if p, ok := byID["agy-a"]; !ok || p.Name != "Account A" || filepath.ToSlash(p.DataDir) != "/srv/acc1/.gemini/antigravity-cli" {
+		t.Fatalf("isolated agy-a = %+v", p)
+	}
+	if p, ok := byID["agy-b"]; !ok || p.Name != "Account B" || filepath.ToSlash(p.DataDir) != "/srv/acc2/cli" {
+		t.Fatalf("isolated agy-b = %+v", p)
 	}
 }

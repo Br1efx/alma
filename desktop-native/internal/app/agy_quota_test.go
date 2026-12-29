@@ -33,6 +33,7 @@ func TestIsAgyACP(t *testing.T) {
 // agent shows no quota (Discord: GuanM).
 func TestAgyQuotaBox(t *testing.T) {
 	var calls int
+	var gotProviderIDs []string
 	fail := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/acp/agy-usage" {
@@ -40,6 +41,8 @@ func TestAgyQuotaBox(t *testing.T) {
 			return
 		}
 		calls++
+		pid := r.URL.Query().Get("providerId")
+		gotProviderIDs = append(gotProviderIDs, pid)
 		if fail {
 			w.WriteHeader(500)
 			fmt.Fprint(w, `{"error":"agy is not installed"}`)
@@ -47,6 +50,10 @@ func TestAgyQuotaBox(t *testing.T) {
 		}
 		soon := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
 		later := time.Now().Add(70 * time.Hour).UTC().Format(time.RFC3339)
+		if pid == "agy-b" {
+			fmt.Fprintf(w, `{"windows":[{"group":"Gemini Models","window":"fiveHour","remaining":92,"resetsAt":%q}]}`, soon)
+			return
+		}
 		fmt.Fprintf(w, `{"windows":[{"group":"Gemini Models","window":"weekly","remaining":95,"resetsAt":%q},{"group":"Gemini Models","window":"fiveHour","remaining":18,"resetsAt":%q},{"group":"Claude and GPT models","window":"weekly","remaining":100},{"group":"Claude and GPT models","window":"fiveHour","remaining":100}]}`, later, soon)
 	}))
 	defer srv.Close()
@@ -80,12 +87,15 @@ func TestAgyQuotaBox(t *testing.T) {
 		tt.Frame()
 	}
 	tt.Frame()
-	run(func() bool { return !st.agyQuota.loading && st.agyQuota.asked })
+	run(func() bool { s := st.agyQuotaFor(prov.ID); return !s.loading && s.asked })
 	texts := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{"Gemini Models · Weekly", "Gemini Models · 5-hour", "95% left", "18% left", "Claude and GPT models · 5-hour"} {
 		if !strings.Contains(texts, want) {
 			t.Errorf("missing %q in\n%s", want, texts)
 		}
+	}
+	if len(gotProviderIDs) == 0 || gotProviderIDs[len(gotProviderIDs)-1] != "antigravity-acp" {
+		t.Errorf("providerIds = %v, want antigravity-acp", gotProviderIDs)
 	}
 	if n := strings.Count(texts, "resets "); n != 2 {
 		t.Errorf("%d reset times, want 2 (an untouched limit has none)", n)
@@ -96,21 +106,33 @@ func TestAgyQuotaBox(t *testing.T) {
 		_ = os.WriteFile(dir+"/agy-quota.png", b.Bytes(), 0o644)
 	}
 
+	// Switching to a second isolated Antigravity provider queries its own
+	// providerId and shows its quota instead of reusing the first one's state.
+	prov = &api.ProvConfig{ID: "agy-b", Type: "acp", AcpCommand: "agy", AcpArgs: []string{"acp", "--gemini-dir", "/acc2/.gemini"}}
+	tt.Frame()
+	run(func() bool { s := st.agyQuotaFor(prov.ID); return !s.loading && s.asked })
+	if gotProviderIDs[len(gotProviderIDs)-1] != "agy-b" {
+		t.Errorf("providerIds = %v, want agy-b", gotProviderIDs)
+	}
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "92% left") {
+		t.Errorf("second provider did not render its quota: %v", tt.Texts())
+	}
+
 	// agy not installed or signed out: say so.
 	fail = true
-	st.agyQuota = agyQuotaState{}
+	st.agyQuota = nil
 	tt.Frame()
-	run(func() bool { return !st.agyQuota.loading && st.agyQuota.asked })
+	run(func() bool { s := st.agyQuotaFor(prov.ID); return !s.loading && s.asked })
 	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "Couldn’t read agy’s usage") {
 		t.Errorf("no failure message: %v", tt.Texts())
 	}
 
 	before := calls
 	prov.AcpCommand = "claude-code-acp"
-	st.agyQuota = agyQuotaState{}
+	st.agyQuota = nil
 	tt.Frame()
 	tt.Frame()
-	if calls != before || st.agyQuota.asked {
+	if calls != before || st.agyQuota[prov.ID] != nil {
 		t.Error("a non-agy ACP provider asked agy for its quota")
 	}
 	if strings.Contains(strings.Join(tt.Texts(), "\n"), "Usage quota") {

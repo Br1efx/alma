@@ -32,19 +32,33 @@ func isAgyACP(command string) bool {
 	return base == "agy" || base == "agy-acp"
 }
 
-func (a *App) agyQuotaFetch(s *agyQuotaState) {
+func (st *provState) agyQuotaFor(id string) *agyQuotaState {
+	if st.agyQuota == nil {
+		st.agyQuota = map[string]*agyQuotaState{}
+	}
+	s := st.agyQuota[id]
+	if s == nil {
+		s = &agyQuotaState{}
+		st.agyQuota[id] = s
+	}
+	return s
+}
+
+func (a *App) agyQuotaFetch(s *agyQuotaState, providerID string) {
 	if a.client == nil || s.loading {
 		return
 	}
 	s.asked, s.loading = true, true
 	client, ctx := a.client, a.ctx
 	go func() {
-		w, err := client.AgyUsage(ctx)
+		w, err := client.AgyUsage(ctx, providerID)
 		a.update(func() {
 			s.loading = false
 			s.failed = err != nil || len(w) == 0
 			if !s.failed {
 				s.windows = w
+			} else {
+				s.windows = nil
 			}
 		})
 	}()
@@ -66,11 +80,12 @@ func (a *App) agyQuotaBox(c *ui.Context, p *theme.Palette, st *provState, prov *
 	if prov == nil || !isAgyACP(prov.AcpCommand) {
 		return
 	}
-	s := &st.agyQuota
+	id := prov.ID
+	s := st.agyQuotaFor(id)
 	if !s.asked {
-		a.agyQuotaFetch(s)
+		a.agyQuotaFetch(s, id)
 	}
-	provQuotaGroup(c.Key("agy-quota"), p, s.loading, func() { a.agyQuotaFetch(s) }, func() {
+	provQuotaGroup(c.Key("agy-quota"), p, s.loading, func() { a.agyQuotaFetch(s, id) }, func() {
 		for i, w := range s.windows {
 			provQuotaRow(c, p, fmt.Sprint("q", i), agyQuotaWindowLabel(w), w.ResetsAt, 100-max(0, min(100, w.Remaining)))
 		}

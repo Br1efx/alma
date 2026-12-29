@@ -176,11 +176,17 @@ type AgyUsageWindow struct {
 }
 
 // AgyUsage reads the Antigravity CLI's quota (Discord: GuanM).
-func (c *Client) AgyUsage(ctx context.Context) ([]AgyUsageWindow, error) {
+// When providerID is non-empty, the server runs `agy usage` with that
+// provider's ACP isolation (acpArgs / acpEnv).
+func (c *Client) AgyUsage(ctx context.Context, providerID string) ([]AgyUsageWindow, error) {
 	var out struct {
 		Windows []AgyUsageWindow `json:"windows"`
 	}
-	err := c.do(ctx, http.MethodGet, "/api/acp/agy-usage", nil, &out)
+	path := "/api/acp/agy-usage"
+	if providerID != "" {
+		path += "?providerId=" + url.QueryEscape(providerID)
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
 	return out.Windows, err
 }
 
@@ -227,9 +233,10 @@ func (c *Client) GatewayQuotas(ctx context.Context, provider string, refresh boo
 // QuotaAccount is one account's allowance, wherever its agents run: an own
 // login of this computer, or one in Magpie. Provider and Icon say whose.
 type QuotaAccount struct {
-	ID       string `json:"id"`
-	Provider string `json:"provider"`
-	Icon     string `json:"icon,omitempty"`
+	ID         string `json:"id"`
+	Provider   string `json:"provider"`
+	ProviderID string `json:"providerId,omitempty"`
+	Icon       string `json:"icon,omitempty"`
 	// Label is what the person calls a further login of an agent.
 	Label string `json:"label,omitempty"`
 	// Machine is the other computer the login is on, "" for this one's.

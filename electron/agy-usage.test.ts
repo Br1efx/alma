@@ -7,7 +7,7 @@ vi.mock('./acp-launch', () => ({
     resolveAgyCliPath: () => '/agy/bin/agy',
 }));
 
-import { parseAgyUsage, readAgyUsage } from './agy-usage';
+import { extractAgyArgFlags, parseAgyUsage, readAgyUsage } from './agy-usage';
 
 describe('agy usage', () => {
     it('reads each group and window, dropping the epoch reset of an untouched limit', () => {
@@ -43,6 +43,34 @@ describe('agy usage', () => {
             expect(opts.windowsHide).toBe(true);
             expect(opts.env.PATH).toBe('/agy/bin');
             expect(opts.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
+        });
+
+        it('applies provider acpArgs (--gemini-dir / --app-data-dir) and acpEnv isolation', async () => {
+            execFile.mockImplementation((_bin, _args, _opts, cb) => cb?.(null, 'G\tFive Hour Limit Remaining\t88%\n', ''));
+            await expect(
+                readAgyUsage(20_000, {
+                    acpCommand: 'agy',
+                    acpArgs: ['acp', '--gemini-dir', '/srv/acc2/.gemini', '--app-data-dir=/srv/acc2/cli'],
+                    acpEnv: {
+                        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus2',
+                        XDG_RUNTIME_DIR: '/run/user/1000/acc2',
+                        ANTIGRAVITY_GEMINI_DIR: '/overridden-by-flag',
+                    },
+                }),
+            ).resolves.toEqual([{ group: 'G', window: 'fiveHour', remaining: 88 }]);
+            const [, args, opts] = execFile.mock.calls[0];
+            expect(args).toEqual(['usage']);
+            expect(opts.env.DBUS_SESSION_BUS_ADDRESS).toBe('unix:path=/run/user/1000/bus2');
+            expect(opts.env.XDG_RUNTIME_DIR).toBe('/run/user/1000/acc2');
+            expect(opts.env.ANTIGRAVITY_GEMINI_DIR).toBe('/srv/acc2/.gemini');
+            expect(opts.env.ANTIGRAVITY_APP_DATA_DIR).toBe('/srv/acc2/cli');
+        });
+    });
+
+    it('extracts --gemini-dir and --app-data-dir flags and stops at --', () => {
+        expect(extractAgyArgFlags(['acp', '--gemini-dir', '/a', '--app_data_dir=/b', '--', '--gemini-dir', '/ignored'])).toEqual({
+            geminiDir: '/a',
+            appDataDir: '/b',
         });
     });
 });

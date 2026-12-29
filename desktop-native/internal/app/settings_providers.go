@@ -85,9 +85,9 @@ type provModelsErr struct{ msg, details string }
 
 // provState is the tab's state (pageState "providers").
 type provState struct {
-	agyQuota   agyQuotaState            // agy_quota.go
-	ccQuota    ccQuotaState             // agy_quota.go
-	gwQuota    map[string]*gwQuotaState // magpie_quota.go, by provider
+	agyQuota   map[string]*agyQuotaState // agy_quota.go, by provider
+	ccQuota    ccQuotaState              // agy_quota.go
+	gwQuota    map[string]*gwQuotaState  // magpie_quota.go, by provider
 	asked      bool
 	loaded     bool
 	loadSeq    int
@@ -553,6 +553,13 @@ func (a *App) provPatch(st *provState, id string, patch map[string]any, local fu
 			delete(st.updating, id)
 			if err == nil {
 				a.gb1ProvPatched(st, id, patch) // gb1_analytics.go: provider_builtin_activated
+				if _, ok := patch["acpCommand"]; ok {
+					delete(st.agyQuota, id)
+				} else if _, ok := patch["acpArgs"]; ok {
+					delete(st.agyQuota, id)
+				} else if _, ok := patch["acpEnv"]; ok {
+					delete(st.agyQuota, id)
+				}
 			}
 			if err != nil && onErr != nil {
 				onErr()

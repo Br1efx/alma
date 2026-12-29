@@ -43298,10 +43298,34 @@ ${result.logs}
         }
     }
 
-    private async getAgyUsage(_req: express.Request, res: express.Response) {
+    private async getAgyUsage(req: express.Request, res: express.Response) {
         try {
             const { readAgyUsage } = await import('./agy-usage');
-            res.json({ windows: await readAgyUsage() });
+            const providerId = typeof req.query.providerId === 'string' ? req.query.providerId.trim() : '';
+            if (!providerId) {
+                res.json({ windows: await readAgyUsage() });
+                return;
+            }
+            const provider = databaseService.getProviderByIdFromDatabaseOnly(providerId);
+            if (!provider) {
+                res.status(404).json({ error: 'Provider not found' });
+                return;
+            }
+            if (provider.type !== 'acp') {
+                res.status(400).json({ error: 'Provider is not an ACP provider' });
+                return;
+            }
+            if (!isAgyCommand(provider.acpCommand)) {
+                res.status(400).json({ error: 'Provider is not an Antigravity ACP provider' });
+                return;
+            }
+            res.json({
+                windows: await readAgyUsage(undefined, {
+                    acpCommand: provider.acpCommand,
+                    acpArgs: provider.acpArgs,
+                    acpEnv: provider.acpEnv,
+                }),
+            });
         } catch (error) {
             res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
         }

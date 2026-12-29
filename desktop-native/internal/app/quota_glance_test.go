@@ -108,6 +108,26 @@ func TestQuotaChosen(t *testing.T) {
 	if got, want := ids(quotaChosen(list, nil, map[string][]string{"cx1": {"|7 days"}})), "cc cx1 agy kimi"; got != want {
 		t.Errorf("with a window chosen %s, want %s", got, want)
 	}
+
+	// Active provider preference: when unpinned, the active Antigravity ACP
+	// provider is preferred over another account of the same vendor even if
+	// the other has more left; explicit pins/windows still override.
+	agyA := quotaAcct("agy-a", "agy", quotaWin("5 hours", 100))
+	agyA.ProviderID = "prov-agy-a"
+	agyB := quotaAcct("agy-b", "agy", quotaWin("5 hours", 20))
+	agyB.ProviderID = "prov-agy-b"
+	agyC := quotaAcct("agy-c", "agy", quotaWin("5 hours", 0))
+	agyC.ProviderID = "prov-agy-c"
+	multi := quotaOrder([]api.QuotaAccount{agyA, agyB, agyC})
+	if got, want := ids(quotaChosenFor(multi, nil, nil, "prov-agy-b")), "agy-b"; got != want {
+		t.Errorf("active provider: %s, want %s", got, want)
+	}
+	if got, want := ids(quotaChosenFor(multi, nil, nil, "other")), "agy-c"; got != want {
+		t.Errorf("non-matching active provider: %s, want %s", got, want)
+	}
+	if got, want := ids(quotaChosenFor(multi, []string{"agy-a"}, nil, "prov-agy-b")), "agy-a"; got != want {
+		t.Errorf("pinned overrides active: %s, want %s", got, want)
+	}
 }
 
 // Short of room the accounts Alma picked go first, from the end, then the

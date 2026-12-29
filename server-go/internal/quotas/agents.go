@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/acproutes"
@@ -564,22 +565,112 @@ func newest(dir string) (at time.Time) {
 // reach one (over SSH, in its daemon), so on most computers there is none.
 // Signed out, `agy usage` says so and ends, and asks for no login.
 func Agy(home func() string, usage func(ctx context.Context) ([]acproutes.Window, error)) Source {
+	return AgyWithProviders(home, nil, usage, nil)
+}
+
+// AgyWithProviders reads both the default Antigravity CLI login and any
+// configured isolated Antigravity ACP providers (GitHub: #1252).
+func AgyWithProviders(
+	home func() string,
+	listProviders func(ctx context.Context) []acproutes.AgyProvider,
+	usage func(ctx context.Context) ([]acproutes.Window, error),
+	providerUsage func(ctx context.Context, providerID string) ([]acproutes.Window, error),
+) Source {
 	dir := func() string { return filepath.Join(home(), ".gemini", "antigravity-cli") }
+	var (
+		idsMu           sync.Mutex
+		lastProviderIDs string
+	)
 	return Source{
 		Name: "agy", Every: agyEvery,
-		Due: func(last time.Time) bool { return newest(filepath.Join(dir(), "conversations")).After(last) },
+		Due: func(last time.Time) bool {
+			if newest(filepath.Join(dir(), "conversations")).After(last) {
+				return true
+			}
+			if listProviders == nil {
+				return false
+			}
+			ps := listProviders(context.Background())
+			var ids []string
+			for _, p := range ps {
+				ids = append(ids, p.ID)
+				if p.DataDir == "" || newest(filepath.Join(p.DataDir, "conversations")).After(last) {
+					return true
+				}
+			}
+			idsMu.Lock()
+			prev := lastProviderIDs
+			idsMu.Unlock()
+			return strings.Join(ids, "\x00") != prev
+		},
 		Read: func(ctx context.Context, _ bool) ([]Account, bool) {
-			if modTime(filepath.Join(dir(), "conversations")).IsZero() {
-				return nil, true // never used here
+			var ps []acproutes.AgyProvider
+			if listProviders != nil && providerUsage != nil {
+				ps = listProviders(ctx)
 			}
-			rows, err := usage(ctx)
-			if err != nil && strings.Contains(err.Error(), "sign in") {
-				return nil, true
+			var ids []string
+			for _, p := range ps {
+				ids = append(ids, p.ID)
 			}
-			if err != nil || len(rows) == 0 {
+			idsMu.Lock()
+			lastProviderIDs = strings.Join(ids, "\x00")
+			idsMu.Unlock()
+
+			var (
+				defaultAcct *Account
+				isolated    []Account
+				attempted   int
+				succeeded   int
+			)
+			if !modTime(filepath.Join(dir(), "conversations")).IsZero() {
+				attempted++
+				rows, err := usage(ctx)
+				if err != nil && strings.Contains(err.Error(), "sign in") {
+					succeeded++
+				} else if err == nil && len(rows) > 0 {
+					succeeded++
+					a := agyAccount(rows)
+					defaultAcct = &a
+				}
+			}
+			for _, p := range ps {
+				attempted++
+				rows, err := providerUsage(ctx, p.ID)
+				if err != nil && strings.Contains(err.Error(), "sign in") {
+					succeeded++
+					continue
+				}
+				if err != nil || len(rows) == 0 {
+					continue
+				}
+				succeeded++
+				a := agyAccount(rows)
+				a.ProviderID = p.ID
+				a.Label = p.Name
+				a.dir = "provider:" + p.ID
+				isolated = append(isolated, a)
+			}
+			if attempted > 0 && succeeded == 0 {
 				return nil, false
 			}
-			return []Account{agyAccount(rows)}, true
+			var out []Account
+			if defaultAcct != nil {
+				dup := false
+				for _, a := range isolated {
+					if resetTogether(*defaultAcct, a) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, *defaultAcct)
+				}
+			}
+			out = append(out, isolated...)
+			if len(out) == 0 {
+				return nil, true
+			}
+			return out, true
 		},
 	}
 }

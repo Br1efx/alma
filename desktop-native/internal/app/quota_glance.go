@@ -303,7 +303,14 @@ func quotaRanked(rank map[string]int, v string) bool { _, ok := rank[v]; return 
 // vendor's: those with a window chosen, or the one with the most left, which
 // is the one to go on with. This computer's logins stand before another's:
 // work here can't go on with those.
-func quotaChosen(list []*api.QuotaAccount, pins []string, wins map[string][]string) (out []*api.QuotaAccount) {
+func quotaChosen(list []*api.QuotaAccount, pins []string, wins map[string][]string) []*api.QuotaAccount {
+	return quotaChosenFor(list, pins, wins, "")
+}
+
+// quotaChosenFor is quotaChosen, preferring an account whose ProviderID
+// matches activeProviderID (e.g. an isolated Antigravity ACP provider) when
+// neither pins nor per-window selections override it (GitHub: #1252).
+func quotaChosenFor(list []*api.QuotaAccount, pins []string, wins map[string][]string, activeProviderID string) (out []*api.QuotaAccount) {
 	for _, q := range list {
 		if text, _ := quotaFigure(q); text != "" && slices.Contains(pins, q.ID) {
 			out = append(out, q)
@@ -312,7 +319,7 @@ func quotaChosen(list []*api.QuotaAccount, pins []string, wins map[string][]stri
 	if len(out) > 0 {
 		return out
 	}
-	at, picked := map[string]int{}, map[string]bool{}
+	at, picked, activePicked := map[string]int{}, map[string]bool{}, map[string]bool{}
 	for _, q := range list {
 		if len(wins[q.ID]) > 0 {
 			picked[quotaVendor(q)] = true
@@ -329,15 +336,24 @@ func quotaChosen(list []*api.QuotaAccount, pins []string, wins map[string][]stri
 			if len(wins[q.ID]) > 0 {
 				out = append(out, q)
 			}
-		} else if !seen {
+			continue
+		}
+		isActive := activeProviderID != "" && q.ProviderID == activeProviderID
+		if !seen {
 			at[v] = len(out)
 			out = append(out, q)
-		} else if far := q.Machine != ""; far != (out[i].Machine != "") {
-			if !far {
+			activePicked[v] = isActive
+		} else if isActive {
+			out[i] = q
+			activePicked[v] = true
+		} else if !activePicked[v] {
+			if far := q.Machine != ""; far != (out[i].Machine != "") {
+				if !far {
+					out[i] = q
+				}
+			} else if most, _, _ := quotaLeft(out[i]); left > most {
 				out[i] = q
 			}
-		} else if most, _, _ := quotaLeft(out[i]); left > most {
-			out[i] = q
 		}
 	}
 	return out
@@ -517,9 +533,9 @@ func quotaFit(marks []quotaShown, room float32, wide func(text string) float32) 
 }
 
 // listed is the chosen accounts with their figures.
-func (g *quotaGlance) listed(list []*api.QuotaAccount) []quotaShown {
+func (g *quotaGlance) listed(list []*api.QuotaAccount, activeProviderID string) []quotaShown {
 	var marks []quotaShown
-	for _, q := range quotaChosen(list, g.pinned(), g.windows()) {
+	for _, q := range quotaChosenFor(list, g.pinned(), g.windows(), activeProviderID) {
 		wins := g.windows()[q.ID]
 		if figs := quotaFigures(q, wins); len(figs) > 0 {
 			marks = append(marks, quotaShown{q, figs, len(wins) > 0})
@@ -540,8 +556,9 @@ func (a *App) quotaRoomFor(c *ui.Context, f *quotaFrom, room float32) int {
 	if f == nil || len(f.accounts) == 0 {
 		return 0
 	}
+	activeProviderID, _, _ := strings.Cut(a.pickModel(), ":")
 	n := 0
-	for _, m := range quotaFit(a.sb.quota.listed(quotaOrder(f.accounts)), room-2*quotaMarkPad, quotaWide(c)) {
+	for _, m := range quotaFit(a.sb.quota.listed(quotaOrder(f.accounts), activeProviderID), room-2*quotaMarkPad, quotaWide(c)) {
 		n += len(m.figs)
 	}
 	return n
@@ -556,7 +573,8 @@ func (a *App) quotaMarks(c *ui.Context, p *theme.Palette, f *quotaFrom, w, taken
 		return
 	}
 	list := quotaOrder(f.accounts)
-	marks := quotaFit(g.listed(list), w-taken-2*quotaMarkPad, quotaWide(c))
+	activeProviderID, _, _ := strings.Cut(a.pickModel(), ":")
+	marks := quotaFit(g.listed(list, activeProviderID), w-taken-2*quotaMarkPad, quotaWide(c))
 	var tips []string
 	now := time.Now()
 	for _, m := range marks {

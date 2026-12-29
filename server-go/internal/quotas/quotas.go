@@ -56,19 +56,20 @@ type Window struct {
 
 // Account is one login's or key's allowance.
 type Account struct {
-	Provider string // claude, codex, agy, or Magpie's own id
-	Icon     string // Magpie's icon id
-	Name     string
-	Account  string
-	Label    string // what the person calls a login besides the agent's own
-	Plan     string
-	Balance  string
-	AsOf     string // the numbers are from then
-	Windows  []Window
-	own      bool   // read here, not told by a gateway
-	dir      string // the agent's folder it was read from
-	login    string // the account's id, where the agent keeps one
-	machine  string // the other computer it is signed in on
+	Provider   string // claude, codex, agy, or Magpie's own id
+	ProviderID string // Alma provider id for an isolated ACP provider
+	Icon       string // Magpie's icon id
+	Name       string
+	Account    string
+	Label      string // what the person calls a login besides the agent's own
+	Plan       string
+	Balance    string
+	AsOf       string // the numbers are from then
+	Windows    []Window
+	own        bool   // read here, not told by a gateway
+	dir        string // the agent's folder it was read from
+	login      string // the account's id, where the agent keeps one
+	machine    string // the other computer it is signed in on
 }
 
 // tells reports a figure: rows of words alone are not worth a line.
@@ -247,7 +248,7 @@ func (s *Service) Accounts(ctx context.Context, refresh bool) (out []Account, pe
 		if a.own && told(all, a) {
 			continue
 		}
-		if a.dir != "" && a.machine == "" && s.Label != nil {
+		if a.Label == "" && a.dir != "" && a.machine == "" && s.Label != nil {
 			a.Label = s.Label(a.dir)
 		}
 		a = a.at(now)
@@ -346,6 +347,7 @@ func (a Account) object() *jsonx.Object {
 	}
 	o.Set("id", a.id())
 	o.Set("provider", a.Provider)
+	set(o, "providerId", a.ProviderID)
 	set(o, "icon", a.Icon)
 	o.Set("name", a.Name)
 	set(o, "account", a.Account)

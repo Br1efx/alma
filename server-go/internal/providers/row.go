@@ -183,6 +183,11 @@ func providerByID(ctx context.Context, q querier, id string) (*jsonx.Object, err
 	return rows[0], nil
 }
 
+// All is getAllProviders for other packages.
+func All(ctx context.Context, db *sql.DB) ([]*jsonx.Object, error) {
+	return allProviders(ctx, db)
+}
+
 // ByID is getProviderByIdFromDatabaseOnly for other packages (nil when
 // absent; an error for a row Drizzle would throw on).
 func ByID(ctx context.Context, db *sql.DB, id string) (*jsonx.Object, error) {

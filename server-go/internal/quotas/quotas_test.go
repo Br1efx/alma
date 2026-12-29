@@ -409,6 +409,54 @@ func TestAgySignedInHasNoTokenFile(t *testing.T) {
 	}
 }
 
+func TestAgyWithIsolatedProviders(t *testing.T) {
+	home := t.TempDir()
+	write(t, filepath.Join(home, ".gemini", "antigravity-cli", "conversations", "a.db"), "x", time.Now())
+	acc2Dir := filepath.Join(t.TempDir(), "acc2", "antigravity-cli")
+	write(t, filepath.Join(acc2Dir, "conversations", "b.db"), "x", time.Now())
+
+	providers := []acproutes.AgyProvider{
+		{ID: "agy-a", Name: "Account A", DataDir: filepath.Join(home, ".gemini", "antigravity-cli")},
+		{ID: "agy-b", Name: "Account B", DataDir: acc2Dir},
+		{ID: "agy-c", Name: "Account C"}, // signed out
+	}
+	src := AgyWithProviders(
+		func() string { return home },
+		func(context.Context) []acproutes.AgyProvider { return providers },
+		func(context.Context) ([]acproutes.Window, error) {
+			return []acproutes.Window{{Group: "Gemini Models", Window: "fiveHour", Remaining: 0, ResetsAt: "2099-01-01T05:00:00Z"}}, nil
+		},
+		func(_ context.Context, id string) ([]acproutes.Window, error) {
+			switch id {
+			case "agy-a":
+				// Same reset time as default -> deduplicates unlabeled default.
+				return []acproutes.Window{{Group: "Gemini Models", Window: "fiveHour", Remaining: 0, ResetsAt: "2099-01-01T05:00:30Z"}}, nil
+			case "agy-b":
+				return []acproutes.Window{{Group: "Gemini Models", Window: "fiveHour", Remaining: 92, ResetsAt: "2099-01-02T10:00:00Z"}}, nil
+			default:
+				return nil, errors.New("Error: Please sign in to view account usage.")
+			}
+		},
+	)
+	svc := &Service{
+		Label:   func(dir string) string { return "wrong-" + dir },
+		Sources: []Source{src},
+	}
+	got, pending := svc.Accounts(context.Background(), true)
+	if pending || len(got) != 2 {
+		t.Fatalf("pending=%v got=%+v", pending, got)
+	}
+	if got[0].ProviderID != "agy-a" || got[0].Label != "Account A" || got[0].Windows[0].Used != 100 {
+		t.Fatalf("acct 0 = %+v", got[0])
+	}
+	if got[1].ProviderID != "agy-b" || got[1].Label != "Account B" || got[1].Windows[0].Used != 8 {
+		t.Fatalf("acct 1 = %+v", got[1])
+	}
+	if got[0].id() == got[1].id() {
+		t.Fatalf("duplicate account ids: %s", got[0].id())
+	}
+}
+
 func fixed(name string, every time.Duration, read func() ([]Account, bool)) Source {
 	return Source{Name: name, Every: every, Read: func(context.Context, bool) ([]Account, bool) { return read() }}
 }
