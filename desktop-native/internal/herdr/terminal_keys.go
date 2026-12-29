@@ -2,7 +2,10 @@ package herdr
 
 // What a key press on a pane's screen sends to the pane, so the screen
 // takes the keyboard as a terminal window would. A port of origin
-// src/lib/herdr/terminalKeys.ts. Keys herdr knows go by name, so herdr
+// src/lib/herdr/terminalKeys.ts, except Ctrl/Alt combos prefer the layout's
+// ASCII letter or digit in Key over the physical Code so non-QWERTY layouts
+// (e.g. Colemak) send the character the key produces rather than its QWERTY
+// position. Keys herdr knows go by name, so herdr
 // encodes them for the program's own modes (application cursor keys, the
 // kitty protocol); the ones it has no name for (Home, End, Page Up/Down,
 // Delete, Insert) go as the bytes xterm sends.
@@ -60,6 +63,24 @@ var codeChars = map[string]string{
 
 var fKey = lazyre.New(`^F([1-9]|1[0-2])$`)
 var codeKey = lazyre.New(`^(?:Key([A-Z])|Digit([0-9]))$`)
+
+// LayoutAlnum returns the lowercased single ASCII letter or digit produced by
+// KeyboardEvent.key, or "" otherwise. Non-ASCII characters (such as macOS
+// Option dead-key output like "∫" / "Ï" or Cyrillic letters), shifted symbols,
+// and named keys return "" so callers fall back to the physical Code.
+func LayoutAlnum(key string) string {
+	if len(key) != 1 {
+		return ""
+	}
+	c := key[0]
+	switch {
+	case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		return key
+	case c >= 'A' && c <= 'Z':
+		return string(c + ('a' - 'A'))
+	}
+	return ""
+}
 
 // TerminalKeyInput is what the key press sends, or nil to leave it to the
 // view: plain typing arrives as text (input methods included), and ⌘ is
@@ -123,15 +144,20 @@ func TerminalKeyInput(e KeyPress) *TerminalInput {
 		return &TerminalInput{Keys: []string{named}}
 	}
 	// Typing, unless ⌃ or ⌥ (as Meta, the way terminal users set it) makes
-	// it a key.
+	// it a key. Diverges from origin terminalKeys.ts by preferring the
+	// layout-produced ASCII letter/digit in e.Key before falling back to the
+	// physical e.Code (which still handles macOS Option symbols like "∫"/"Ï",
+	// non-Latin layouts, shifted digits, and punctuation/Space).
 	if !e.Ctrl && !e.Alt {
 		return nil
 	}
-	key := ""
-	if sm := codeKey.FindStringSubmatch(e.Code); sm != nil {
-		key = strings.ToLower(sm[1] + sm[2])
-	} else {
-		key = codeChars[e.Code]
+	key := LayoutAlnum(e.Key)
+	if key == "" {
+		if sm := codeKey.FindStringSubmatch(e.Code); sm != nil {
+			key = strings.ToLower(sm[1] + sm[2])
+		} else {
+			key = codeChars[e.Code]
+		}
 	}
 	if key == "" {
 		return nil

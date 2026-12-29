@@ -239,8 +239,12 @@
     if (!key && /^F([1-9]|1[0-5])$/.test(e.key)) key = e.key.toLowerCase();
     if (!key) {
       if (!e.metaKey && !e.ctrlKey && !e.altKey) return '';
-      const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code);
-      key = m ? (m[1] || m[2]).toLowerCase() : codeChars[e.code];
+      if (/^[A-Za-z0-9]$/.test(e.key)) {
+        key = e.key.toLowerCase();
+      } else {
+        const m = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(e.code);
+        key = m ? (m[1] || m[2]).toLowerCase() : codeChars[e.code];
+      }
       if (!key) return '';
     }
     return mods.concat(key).join('+');

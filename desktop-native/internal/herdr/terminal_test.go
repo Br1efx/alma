@@ -187,6 +187,50 @@ func TestTerminalInput(t *testing.T) {
 	}
 }
 
+func TestTerminalKeyInputLayouts(t *testing.T) {
+	cases := []struct {
+		name string
+		got  *TerminalInput
+		want *TerminalInput
+	}{
+		// QWERTY baseline
+		{"qwerty ctrl+e", press("e", "KeyE", "ctrl"), keys("ctrl+e")},
+		{"qwerty ctrl+1", press("1", "Digit1", "ctrl"), keys("ctrl+1")},
+		// Colemak: physical K produces 'e', physical ';' produces 'o'
+		{"colemak ctrl+e", press("e", "KeyK", "ctrl"), keys("ctrl+e")},
+		{"colemak ctrl+o on semicolon", press("o", "Semicolon", "ctrl"), keys("ctrl+o")},
+		{"colemak ctrl+shift+e upper", press("E", "KeyK", "ctrl", "shift"), keys("ctrl+shift+e")},
+		{"colemak ctrl+shift+e lower", press("e", "KeyK", "ctrl", "shift"), keys("ctrl+shift+e")},
+		{"colemak alt+e", press("e", "KeyK", "alt"), keys("alt+e")},
+		{"colemak ctrl+alt+e", press("e", "KeyK", "ctrl", "alt"), keys("ctrl+alt+e")},
+		// Layout digit remap and shifted digit fallback
+		{"remapped digit", press("7", "Digit3", "ctrl"), keys("ctrl+7")},
+		{"shifted digit fallback", press("!", "Digit1", "ctrl", "shift"), keys("ctrl+shift+1")},
+		// Non-Latin & macOS Option non-ASCII fallback to physical code
+		{"cyrillic ctrl+c fallback", press("с", "KeyC", "ctrl"), keys("ctrl+c")},
+		{"empty key fallback", press("", "KeyC", "ctrl"), keys("ctrl+c")},
+		{"option non-ascii fallback", press("∫", "KeyB", "alt"), keys("alt+b")},
+		{"option shift non-ascii fallback", press("Ï", "KeyF", "alt", "shift"), keys("alt+shift+f")},
+		// Symbol keys stay on codeChars
+		{"ctrl+bracket", press("[", "BracketLeft", "ctrl"), keys("ctrl+[")},
+		{"ctrl+shift+minus", press("_", "Minus", "ctrl", "shift"), keys("ctrl+shift+-")},
+		{"ctrl+space", press(" ", "Space", "ctrl"), keys("ctrl+space")},
+		{"alt+period", press(".", "Period", "alt"), keys("alt+.")},
+		// F keys, arrows, Meta, and modifier-only keys unchanged
+		{"ctrl+f5", press("F5", "F5", "ctrl"), keys("ctrl+f5")},
+		{"ctrl+up", press("ArrowUp", "ArrowUp", "ctrl"), keys("ctrl+up")},
+		{"meta+e ignored", press("e", "KeyK", "meta"), nil},
+		{"meta+left", press("ArrowLeft", "ArrowLeft", "meta"), keys("ctrl+a")},
+		{"bare modifier", press("Control", "ControlLeft", "ctrl"), nil},
+		{"plain colemak typing", press("e", "KeyK"), nil},
+	}
+	for _, c := range cases {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", c.name, c.got, c.want)
+		}
+	}
+}
+
 // origin herdr.test.ts "screenBackground".
 
 func TestScreenBackgroundFindsThePaintedScreen(t *testing.T) {

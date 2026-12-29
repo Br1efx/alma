@@ -282,10 +282,13 @@ func hdtRemoteKeyName(e herdr.KeyPress) string {
 		if !e.Meta && !e.Ctrl && !e.Alt {
 			return ""
 		}
-		if m := hdtRemoteCode.FindStringSubmatch(e.Code); m != nil {
-			key = strings.ToLower(m[1] + m[2])
-		} else {
-			key = hdtRemoteCodeChars[e.Code]
+		key = herdr.LayoutAlnum(e.Key)
+		if key == "" {
+			if m := hdtRemoteCode.FindStringSubmatch(e.Code); m != nil {
+				key = strings.ToLower(m[1] + m[2])
+			} else {
+				key = hdtRemoteCodeChars[e.Code]
+			}
 		}
 		if key == "" {
 			return ""

@@ -187,8 +187,11 @@ func hdtBrowserKey(e herdr.KeyPress) string {
 		if !chord {
 			return ""
 		}
-		// The key under the finger, not what Option made of it (⌥A is "å").
-		if m := hdtRemoteCode.FindStringSubmatch(e.Code); m != nil {
+		// Prefer the layout's ASCII letter/digit; fall back to physical code
+		// when Option or a non-Latin layout produces another rune (⌥A is "å").
+		if k := herdr.LayoutAlnum(e.Key); k != "" {
+			key = k
+		} else if m := hdtRemoteCode.FindStringSubmatch(e.Code); m != nil {
 			key = strings.ToLower(m[1] + m[2])
 		} else if len([]rune(key)) != 1 {
 			return ""
