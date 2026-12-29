@@ -390,12 +390,12 @@ import {
 } from './acp-session-model';
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
-import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
+import { acpReplayBudgetBytes, acpReplayBudgetTokens, acpWin32PromptCharBudget, boundAcpReplayMessages } from './acp-replay-budget';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
 import { acpSummaryLanguageModelV3 } from './acp-summary-model';
 import { handoffGoTurn } from './go-turn-handoff';
-import { resolveAcpLaunch, buildAcpEnv, getAcpInstallHint, acpInitTimeoutMs, purgeAcpNpxCache, codexKeyLaunch, isAgyCommand, acpAgentModelId, acpAgentKeyEnv, acpAuthMethodFor, withAcpUserEnv } from './acp-launch';
+import { resolveAcpLaunch, buildAcpEnv, getAcpInstallHint, acpInitTimeoutMs, purgeAcpNpxCache, codexKeyLaunch, isAgyCommand, isAgyAcpLaunch, acpAgentModelId, acpAgentKeyEnv, acpAuthMethodFor, withAcpUserEnv } from './acp-launch';
 import { AcpAgentSpawnError, acpErrorMessage, acpStartupFailureText, acpStreamError, watchAcpAgentExit } from './acp-startup-error';
 import { claudeCodeExecutableOverrides } from './acp-claude-executable';
 import { disposeAcpProvider } from './acp-dispose';
@@ -33129,15 +33129,29 @@ ${memoryList}`;
             // own compaction can't split a single message (too_few_groups), so every
             // later turn fails too. Keep the replay within budget (acp-replay-budget.ts).
             let turnMessages = currentModelMessages;
+            let turnSystemWithCache = systemWithCache;
             if (isAcpProvider) {
-                // agy also cuts any prompt past ~192 KB, newest text first to go.
+                const isAgy = isAgyCommand(provider?.acpCommand) || isAgyAcpLaunch(provider?.acpCommand ?? '', provider?.acpArgs ?? []);
+                // agy also cuts any prompt past ~192 KB, newest text first to go; on
+                // Windows CreateProcessW further caps the command line at 32,767
+                // UTF-16 code units (GitHub: alma#545).
+                const maxChars = acpWin32PromptCharBudget(isAgy, {
+                    command: provider?.acpCommand,
+                    args: provider?.acpArgs,
+                    cwd: turn.workspacePath,
+                });
                 const replay = boundAcpReplayMessages(currentModelMessages, {
                     maxTokens: acpReplayBudgetTokens(contextWindow),
-                    maxBytes: acpReplayBudgetBytes(isAgyCommand(provider?.acpCommand), systemPrompt),
+                    maxBytes: maxChars === undefined ? acpReplayBudgetBytes(isAgy, systemPrompt) : undefined,
+                    maxChars,
+                    systemPrompt,
                 });
-                if (replay.messages !== currentModelMessages) {
+                if (replay.messages !== currentModelMessages || replay.systemPrompt !== undefined) {
                     console.log(`[ACP] Bounded the history replay: ${replay.omittedMessages} oldest messages left out, ${replay.clippedParts} parts clipped`);
                     turnMessages = replay.messages;
+                    if (replay.systemPrompt !== undefined) {
+                        turnSystemWithCache = buildSystemWithCacheControl(replay.systemPrompt, effectiveProviderType);
+                    }
                 }
                 const acpSession = provider?.id ? acpSessionManager.getSession(threadId, provider.id) : undefined;
                 if (acpSession) {
@@ -33180,7 +33194,7 @@ ${memoryList}`;
             const observedAiModel = observeRetryModel(aiModel);
             const streamTextOptions = {
                 model: observedAiModel,
-                instructions: systemWithCache,
+                instructions: turnSystemWithCache,
                 messages: turnMessages,
                 headers: {
                     ...llmRequestHints(),

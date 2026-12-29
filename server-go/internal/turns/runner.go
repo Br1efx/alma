@@ -1671,6 +1671,7 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 
 		var stepMu sync.Mutex
 		turnMessages := current
+		turnInstructions := instructions
 		stopWhen := stopConditions(
 			func(steps []*ai.StepResult) bool { return len(steps) >= maxSteps+compaction.extraStep() },
 			geminiCompletion,
@@ -1687,11 +1688,35 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 			if p.ContextWindow != nil {
 				window = int(*p.ContextWindow)
 			}
-			// agy also cuts any prompt past ~192 KB, newest text first to go.
-			maxBytes := acpsession.ReplayBudgetBytes(acpsession.IsAgyCommand(p.ACP.AcpCommand), p.SystemPrompt)
-			if replay := acpsession.BoundReplayMessagesWithin(current, acpsession.ReplayBudgetTokens(window), maxBytes, 0); replay.Changed {
+			isAgy := acpsession.IsAgyCommand(p.ACP.AcpCommand) || acpsession.IsAgyAcpLaunch(p.ACP.Config.Command, p.ACP.Config.Args)
+			// agy also cuts any prompt past ~192 KB, newest text first to go; on
+			// Windows CreateProcessW further caps the command line at 32,767
+			// UTF-16 code units (GitHub: alma#545).
+			cmd := p.ACP.Config.Command
+			if cmd == "" {
+				cmd = p.ACP.AcpCommand
+			}
+			maxChars := acpsession.Win32PromptCharBudget(isAgy, cmd, p.ACP.Config.Args, p.ACP.Config.Cwd)
+			maxBytes := 0
+			if maxChars == 0 {
+				maxBytes = acpsession.ReplayBudgetBytes(isAgy, p.SystemPrompt)
+			}
+			if replay := acpsession.BoundReplayMessagesForTurn(current, acpsession.ReplayBudget{
+				MaxTokens:    acpsession.ReplayBudgetTokens(window),
+				MaxBytes:     maxBytes,
+				MaxChars:     maxChars,
+				SystemPrompt: p.SystemPrompt,
+			}); replay.Changed {
 				log.Printf("[ACP] Bounded the history replay: %d oldest messages left out, %d parts clipped", replay.OmittedMessages, replay.ClippedParts)
 				turnMessages = replay.Messages
+				if replay.SystemPromptClipped {
+					if (len(p.SystemWithCache) > 0 && string(p.SystemWithCache) != "null") || p.PromptCacheInGo {
+						sys := buildSystemWithCacheControl(replay.SystemPrompt, p.EffectiveProviderType)
+						turnInstructions = ai.InstructionsMessages(sys...)
+					} else {
+						turnInstructions = ai.InstructionsText(replay.SystemPrompt)
+					}
+				}
 			}
 			// One step: the agent runs its own tool loop.
 			stopWhen = []ai.StopCondition{func(steps []*ai.StepResult) bool { return len(steps) >= 1 }}
@@ -1737,7 +1762,7 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 		result := ai.StreamText(streamCtx, ai.StreamTextOptions{
 			Model: model,
 			PromptOptions: ai.PromptOptions{
-				Instructions:          instructions,
+				Instructions:          turnInstructions,
 				Messages:              turnMessages,
 				AllowSystemInMessages: true,
 			},

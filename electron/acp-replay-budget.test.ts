@@ -1,6 +1,16 @@
 import type { ModelMessage } from 'ai';
 import { describe, expect, it } from 'vitest';
-import { ACP_AGY_PROMPT_BYTES, acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
+import {
+    ACP_AGY_PROMPT_BYTES,
+    ACP_WIN32_CMD_MAX_CHARS,
+    ACP_WIN32_CMD_OVERHEAD_CHARS,
+    acpReplayBudgetBytes,
+    acpReplayBudgetTokens,
+    acpWin32PromptCharBudget,
+    boundAcpReplayMessages,
+    messageWin32Chars,
+    win32ArgChars,
+} from './acp-replay-budget';
 import { estimateTokensFromText } from './token-counter';
 
 const user = (text: string): ModelMessage => ({ role: 'user', content: [{ type: 'text', text }] });
@@ -107,7 +117,11 @@ describe('boundAcpReplayMessages', () => {
             }, 0);
         const messages: ModelMessage[] = [];
         for (let t = 0; t < 40; t++) {
-            messages.push(user(`第 ${t} 个问题：检查虚拟机状态`), assistantCall(`c${t}`, { command: `qm status ${t}` }), toolResult(`c${t}`, '日志输出'.repeat(1000)));
+            messages.push(
+                user(`第 ${t} 个问题：检查虚拟机状态`),
+                assistantCall(`c${t}`, { command: `qm status ${t}` }),
+                toolResult(`c${t}`, '日志输出'.repeat(1000))
+            );
             messages.push({ role: 'assistant', content: [{ type: 'text', text: `第 ${t} 轮的结论` }] });
         }
         const question = '仓库里能把 agy cli 配置到 magpie 上的插件，你觉得哪个好用？';
@@ -134,5 +148,148 @@ describe('boundAcpReplayMessages', () => {
     it('sets no byte limit for agents other than agy', () => {
         expect(acpReplayBudgetBytes(false, 'x')).toBeUndefined();
         expect(acpReplayBudgetBytes(true, 'x'.repeat(500_000))).toBe(16_000);
+    });
+
+    describe('Windows CreateProcessW 32,767 UTF-16 char limit (#545)', () => {
+        it('computes win32 prompt char budget from 32,767 minus command, args, cwd, and overhead', () => {
+            expect(acpWin32PromptCharBudget(false, { platform: 'win32', command: 'claude-code-acp' })).toBeUndefined();
+            expect(acpWin32PromptCharBudget(true, { platform: 'darwin', command: 'agy-acp' })).toBeUndefined();
+            expect(acpWin32PromptCharBudget(true, { platform: 'linux', command: 'agy-acp' })).toBeUndefined();
+
+            const bare = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'agy-acp' })!;
+            expect(bare).toBe(ACP_WIN32_CMD_MAX_CHARS - 'agy-acp'.length - ACP_WIN32_CMD_OVERHEAD_CHARS);
+            expect(bare).toBeLessThan(ACP_WIN32_CMD_MAX_CHARS);
+
+            const cmd = 'C:\\Users\\dev\\AppData\\Roaming\\npm\\agy-acp.cmd';
+            const cwd = 'C:\\Users\\dev\\projects\\alma';
+            const withPaths = acpWin32PromptCharBudget(true, { platform: 'win32', command: cmd, args: ['--verbose'], cwd })!;
+            const expectedCmdChars = win32ArgChars(`${cmd} --verbose`) + win32ArgChars(cwd);
+            expect(withPaths).toBe(ACP_WIN32_CMD_MAX_CHARS - expectedCmdChars - ACP_WIN32_CMD_OVERHEAD_CHARS);
+            expect(withPaths).toBeLessThan(bare);
+
+            // Even an absurdly long command never yields 0 (which Go treats as unlimited).
+            const extreme = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'a'.repeat(32_000) })!;
+            expect(extreme).toBeGreaterThan(0);
+            expect(extreme).toBeLessThanOrEqual(ACP_WIN32_CMD_MAX_CHARS - 32_000);
+        });
+
+        it('counts UTF-16 code units and Windows argv quote escaping accurately', () => {
+            expect(win32ArgChars('hello')).toBe(5);
+            // CJK characters are 1 UTF-16 unit each (not 3 UTF-8 bytes).
+            expect(win32ArgChars('你好世界')).toBe(4);
+            // Surrogate pair emoji is 2 UTF-16 units.
+            expect(win32ArgChars('😀')).toBe(2);
+            // Double quotes and preceding/trailing backslashes expand when quoted for CreateProcessW.
+            expect(win32ArgChars('a"b')).toBe(4);
+            expect(win32ArgChars('a\\"b')).toBe(6);
+            expect(win32ArgChars('C:\\foo\\')).toBe(8);
+        });
+
+        it('bounds a fresh thread whose system prompt + context exceed 32,767 chars without touching the user turn', () => {
+            // Reproduces #545: 28,131-char system prompt + ~14,321-char fresh user turn (context + reminders + 7-char ask) = 42,452 chars.
+            const systemPrompt = 'SYSTEM INFO - Windows.\n' + 'skill-entry '.repeat(2340) + '\nEND_CAPABILITIES';
+            expect(systemPrompt.length).toBeGreaterThan(28_000);
+
+            const userAsk = '你好，帮我查一下';
+            const freshUser = user(`[Context: ${'ctx '.repeat(1765)}]\n\n${'<reminder>note</reminder>\n'.repeat(280)}\n${userAsk}`);
+            const messages: ModelMessage[] = [freshUser];
+            const maxChars = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'agy-acp', cwd: 'C:\\work\\repo' })!;
+
+            expect(win32ArgChars(systemPrompt) + messageWin32Chars(freshUser)).toBeGreaterThan(ACP_WIN32_CMD_MAX_CHARS);
+
+            const result = boundAcpReplayMessages(messages, {
+                maxTokens: acpReplayBudgetTokens(1_000_000),
+                maxChars,
+                systemPrompt,
+            });
+            expect(result.systemPrompt).toBeDefined();
+            expect(result.clippedParts).toBeGreaterThanOrEqual(1);
+            expect(result.omittedMessages).toBe(0);
+            expect(result.messages).toBe(messages);
+            expect(result.systemPrompt).toContain('SYSTEM INFO - Windows.');
+            expect(result.systemPrompt).toContain('END_CAPABILITIES');
+
+            const totalWin32 = win32ArgChars(result.systemPrompt!) + 16 + result.messages.reduce((s, m) => s + messageWin32Chars(m), 0);
+            expect(totalWin32).toBeLessThanOrEqual(maxChars);
+            expect(totalWin32).toBeLessThan(ACP_WIN32_CMD_MAX_CHARS);
+        });
+
+        it('bounds both systemPrompt and multi-turn history under the Windows 32,767 char ceiling', () => {
+            const systemPrompt = '你是 Alma。'.repeat(4_000); // 28,000 UTF-16 chars
+            const messages: ModelMessage[] = [];
+            for (let t = 0; t < 20; t++) {
+                messages.push(
+                    user(`turn ${t} ask`),
+                    assistantCall(`c${t}`, { path: `C:\\repo\\file_${t}.ts`, q: 'a"b' }),
+                    toolResult(`c${t}`, '{"k":"v"}'.repeat(500))
+                );
+                messages.push({ role: 'assistant', content: [{ type: 'text', text: `turn ${t} answer` }] });
+            }
+            messages.push(user('latest question'));
+
+            const maxChars = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'agy-acp' })!;
+            const result = boundAcpReplayMessages(messages, {
+                maxTokens: acpReplayBudgetTokens(1_000_000),
+                maxChars,
+                systemPrompt,
+            });
+            expect(result.systemPrompt).toBeDefined();
+            expect(result.omittedMessages).toBeGreaterThan(0);
+            expect(result.messages.at(-1)).toBe(messages.at(-1));
+            const totalWin32 = win32ArgChars(result.systemPrompt!) + 16 + result.messages.reduce((s, m) => s + messageWin32Chars(m), 0);
+            expect(totalWin32).toBeLessThanOrEqual(maxChars);
+            expect(totalWin32).toBeLessThan(ACP_WIN32_CMD_MAX_CHARS);
+        });
+
+        it('still enforces the Windows ceiling when the latest user turn alone exceeds 32,767 chars, keeping the tail question', () => {
+            const systemPrompt = 'System rules.\n' + 's'.repeat(28_000);
+            const question = 'FINAL_USER_QUESTION_MUST_SURVIVE';
+            const messages: ModelMessage[] = [
+                {
+                    role: 'user',
+                    content: [
+                        { type: 'text', text: `<memories>${'m'.repeat(15_000)}</memories>` },
+                        { type: 'text', text: `[Context: ${'c'.repeat(30_000)}]\n\n${question}` },
+                    ],
+                },
+            ];
+            const maxChars = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'agy-acp' })!;
+            const result = boundAcpReplayMessages(messages, {
+                maxTokens: acpReplayBudgetTokens(1_000_000),
+                maxChars,
+                systemPrompt,
+            });
+            const totalWin32 = win32ArgChars(result.systemPrompt ?? systemPrompt) + 16 + result.messages.reduce((s, m) => s + messageWin32Chars(m), 0);
+            expect(totalWin32).toBeLessThanOrEqual(maxChars);
+            expect(JSON.stringify(result.messages)).toContain(question);
+        });
+
+        it('leaves short prompts untouched on Windows and does not split UTF-16 surrogate pairs when clipping', () => {
+            const shortSys = 'You are Alma.';
+            const shortMsgs = [user('hi')];
+            const maxChars = acpWin32PromptCharBudget(true, { platform: 'win32', command: 'agy-acp' })!;
+            const untouched = boundAcpReplayMessages(shortMsgs, { maxTokens: 50_000, maxChars, systemPrompt: shortSys });
+            expect(untouched.messages).toBe(shortMsgs);
+            expect(untouched.systemPrompt).toBeUndefined();
+            expect(untouched.clippedParts).toBe(0);
+
+            // Emoji-heavy system prompt clipped cleanly without lone surrogates.
+            const emojiSys = '😀'.repeat(20_000); // 40,000 UTF-16 code units
+            const res = boundAcpReplayMessages(shortMsgs, { maxTokens: 50_000, maxChars, systemPrompt: emojiSys });
+            expect(res.systemPrompt).toBeDefined();
+            expect(win32ArgChars(res.systemPrompt!) + 16 + messageWin32Chars(shortMsgs[0])).toBeLessThanOrEqual(maxChars);
+            // Verify no unpaired UTF-16 surrogates.
+            for (let i = 0; i < res.systemPrompt!.length; i++) {
+                const c = res.systemPrompt!.charCodeAt(i);
+                if (c >= 0xd800 && c <= 0xdbff) {
+                    const next = res.systemPrompt!.charCodeAt(i + 1);
+                    expect(next).toBeGreaterThanOrEqual(0xdc00);
+                    expect(next).toBeLessThanOrEqual(0xdfff);
+                    i++;
+                } else {
+                    expect(c < 0xdc00 || c > 0xdfff).toBe(true);
+                }
+            }
+        });
     });
 });

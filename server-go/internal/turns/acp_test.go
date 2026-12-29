@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"iter"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -268,5 +269,66 @@ func TestACPPartialReplyCarriesDisconnectToFinalizer(t *testing.T) {
 	}
 	if len(h.prompts) != 1 {
 		t.Fatal("disconnected ACP work was replayed")
+	}
+}
+
+func TestACPAgyWin32TurnBoundsSystemPrompt(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows CreateProcessW 32,767-char ceiling only applies on windows")
+	}
+	h := &fakeACP{script: []string{"ok"}}
+	b := &acpFakeBridge{fakeBridge: newFakeBridge()}
+	r := &Runner{Bridge: b, Threads: &fakeThreads{}}
+	r.DB = func() *sqlDB { return nil }
+	r.Model = func(*nodebridge.TurnPrepareResponse, providerutils.FetchFunc) (provider.LanguageModel, error) {
+		t.Fatal("an ACP turn built a provider model")
+		return nil, nil
+	}
+	r.ACP = func() ACPHost { return h }
+	b.mu.Lock()
+	b.runner = r
+	b.mu.Unlock()
+
+	sys := "SYSTEM INFO - Windows.\n" + strings.Repeat("skill-entry ", 2400) + "\nEND_SYS"
+	userText := "[Context: " + strings.Repeat("ctx ", 1800) + "]\n\nhello"
+	p := map[string]any{
+		"kind": "go", "turnId": "turn1", "threadId": "t1", "messageStorageId": "t1--ui1", "uiMessageId": "ui1",
+		"providerId": "antigravity-acp", "modelId": "default", "systemPrompt": sys,
+		"modelMessages":   []any{map[string]any{"role": "user", "content": userText}},
+		"streamTimeoutMs": 5000, "toolTimeoutMs": 5000,
+		"acp": map[string]any{
+			"acpCommand": "agy-acp",
+			"config":     map[string]any{"command": "agy-acp", "cwd": `C:\work\repo`},
+			"source":     "chat",
+		},
+	}
+	raw, _ := json.Marshal(p)
+	r.Run(raw)
+	select {
+	case fin := <-b.finish:
+		if fin.Error != nil {
+			t.Fatalf("finish error: %+v", fin.Error)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	if len(h.prompts) != 1 {
+		t.Fatalf("prompts=%d", len(h.prompts))
+	}
+	var gotSys string
+	for _, m := range h.prompts[0] {
+		if m.Role == provider.RoleSystem {
+			gotSys += m.System
+		}
+	}
+	if len(gotSys) >= len(sys) || !strings.Contains(gotSys, "SYSTEM INFO - Windows.") || !strings.Contains(gotSys, "END_SYS") {
+		t.Fatalf("system prompt was not bounded as expected: len=%d (orig %d)", len(gotSys), len(sys))
+	}
+	gotUser := lastUserText(h.prompts[0])
+	if gotUser != userText {
+		t.Fatalf("user prompt changed unexpectedly: len=%d want=%d", len(gotUser), len(userText))
+	}
+	if total := acpsession.Win32ArgChars(gotSys) + acpsession.Win32ArgChars(gotUser); total >= acpsession.ReplayWin32CmdMaxChars {
+		t.Fatalf("combined prompt %d >= %d", total, acpsession.ReplayWin32CmdMaxChars)
 	}
 }
