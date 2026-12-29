@@ -913,6 +913,109 @@ func TestRunAsksABrokenOffReplyAgain(t *testing.T) {
 	}
 }
 
+// #794: a malformed closed DSML tool-call block (missing opening invoke tag and
+// first parameter DSML prefix) is dropped and retried instead of rendering raw
+// markup and silently ending the turn.
+func TestRunRetriesMalformedDSMLBlock(t *testing.T) {
+	malformed := "<|DSML| calls>\n" +
+		"<parameter name=\"command\" string=\"true\">find ~/Library -name \"*.conf\"</|DSML| parameter>\n" +
+		"<|DSML| parameter name=\"description\" string=\"true\">Locate config</|DSML| parameter>\n" +
+		"</|DSML| invoke>\n" +
+		"</|DSML| calls>"
+	malformedJSON, _ := json.Marshal(malformed)
+	l := &llm{script: []func(http.ResponseWriter, http.Flusher){
+		sse(chunk(`{"role":"assistant","content":`+string(malformedJSON)+`}`, ""), chunk(`{}`, "stop")),
+		sse(chunk(`{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}}]}`, ""),
+			chunk(`{}`, "tool_calls")),
+		sse(chunk(`{"role":"assistant","content":"found config"}`, ""), chunk(`{}`, "stop")),
+	}}
+	b, th := newFakeBridge(), &fakeThreads{}
+	b.toolOut = `"loon.conf"`
+	b.setup = func(r *Runner) {
+		orig := r.Model
+		r.Model = func(p *nodebridge.TurnPrepareResponse, fetch providerutils.FetchFunc) (provider.LanguageModel, error) {
+			m, err := orig(p, fetch)
+			if err != nil {
+				return nil, err
+			}
+			return withDSMLToolCalls(m), nil
+		}
+	}
+	_, fin := startTurn(t, l, b, th, func(p map[string]any) {
+		p["tools"] = []any{map[string]any{"name": "Bash", "type": "function", "inputSchema": map[string]any{"type": "object"}}}
+	})
+	if fin.Outcome == nil || fin.Error != nil {
+		t.Fatalf("finish = %+v, err = %+v", fin.Outcome, fin.Error)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.bodies) != 3 || !strings.Contains(l.bodies[1], "malformed or broken text markup") {
+		t.Fatalf("%d requests, second = %s", len(l.bodies), l.bodies[min(1, len(l.bodies)-1)])
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.tools) != 1 || b.tools[0].ToolName != "Bash" {
+		t.Fatalf("tools = %+v", b.tools)
+	}
+	var saved string
+	for _, row := range b.rows {
+		if strings.Contains(string(row.Message), "DSML") {
+			t.Fatalf("raw DSML leaked into row: %s", string(row.Message))
+		}
+		if row.Op == nodebridge.RowStream || row.Op == nodebridge.RowFirst {
+			saved = string(row.Message)
+		}
+	}
+	if !strings.Contains(saved, "found config") {
+		t.Fatalf("saved message = %s", saved)
+	}
+}
+
+// #794: if the model keeps emitting malformed DSML after retries are exhausted,
+// the turn surfaces a visible error instead of silently completing.
+func TestRunErrorsAfterRepeatedMalformedDSML(t *testing.T) {
+	malformed := "Let me check.\n<|DSML| calls>\n" +
+		"<parameter name=\"command\" string=\"true\">ls</|DSML| parameter>\n" +
+		"</|DSML| invoke>\n" +
+		"</|DSML| calls>"
+	malformedJSON, _ := json.Marshal(malformed)
+	bad := sse(chunk(`{"role":"assistant","content":`+string(malformedJSON)+`}`, ""), chunk(`{}`, "stop"))
+	l := &llm{script: []func(http.ResponseWriter, http.Flusher){bad, bad, bad}}
+	b, th := newFakeBridge(), &fakeThreads{}
+	b.setup = func(r *Runner) {
+		orig := r.Model
+		r.Model = func(p *nodebridge.TurnPrepareResponse, fetch providerutils.FetchFunc) (provider.LanguageModel, error) {
+			m, err := orig(p, fetch)
+			if err != nil {
+				return nil, err
+			}
+			return withDSMLToolCalls(m), nil
+		}
+	}
+	_, fin := startTurn(t, l, b, th, func(p map[string]any) {
+		p["tools"] = []any{map[string]any{"name": "Bash", "type": "function", "inputSchema": map[string]any{"type": "object"}}}
+	})
+	if fin.Error == nil {
+		t.Fatalf("expected visible TurnError after repeated malformed DSML, got outcome=%+v", fin.Outcome)
+	}
+	if !strings.Contains(fin.Error.Message, "malformed tool call") || !strings.Contains(fin.Error.Message, "3 times in a row") {
+		t.Fatalf("unexpected error = %+v", fin.Error)
+	}
+	b.mu.Lock()
+	for _, row := range b.rows {
+		if strings.Contains(string(row.Message), "DSML") {
+			b.mu.Unlock()
+			t.Fatalf("raw DSML leaked into row: %s", string(row.Message))
+		}
+	}
+	b.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.bodies) != 3 {
+		t.Fatalf("expected 3 attempts (1 + %d retries), got %d", maxBrokenLeakContinues, len(l.bodies))
+	}
+}
+
 // A ToolSearch result activates the tools it found (plus their companions)
 // for the next step; the rest of the catalog stays off the wire.
 func TestRunToolSearchActivation(t *testing.T) {

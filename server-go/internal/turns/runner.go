@@ -2435,7 +2435,13 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 			}
 		}
 		announces := tools != nil && len(tools.Tools) > 0 && announced < maxAnnouncedContinues && announcedNextStep(last)
-		rewrite := brokenLeak.Load() && brokenLeaks < maxBrokenLeakContinues
+		hasBrokenLeak := brokenLeak.Load() && (last == nil || len(last.ToolCalls()) == 0)
+		if hasBrokenLeak && brokenLeaks >= maxBrokenLeakContinues && !t.isAborted() && !steerSwitch {
+			log.Printf("[turns] turn %s: malformed tool-call markup dropped (%d retries), stopping", p.TurnID, brokenLeaks)
+			iterCancel()
+			return nil, &nodebridge.TurnError{Message: brokenLeakStopMessage(brokenLeaks + 1), Name: "Error"}
+		}
+		rewrite := hasBrokenLeak && brokenLeaks < maxBrokenLeakContinues
 		// Tools ran, and then the reply stopped in the middle of its thinking:
 		// the turn looked finished and nothing said it wasn't. (With nothing
 		// done yet the turn is retried whole, as LLM_EMPTY_STREAM below.)
@@ -2471,6 +2477,10 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 		iterCancel()
 		if acpSteerCancelled.Load() && steerSwitch {
 			t.setCaptured(nil, false)
+		}
+		if hasBrokenLeak && !t.isAborted() && !steerSwitch {
+			log.Printf("[turns] turn %s: malformed tool-call markup dropped (%d retries), stopping", p.TurnID, brokenLeaks)
+			return nil, &nodebridge.TurnError{Message: brokenLeakStopMessage(brokenLeaks + 1), Name: "Error"}
 		}
 
 		if latest != nil {
@@ -2640,11 +2650,18 @@ func copyMap[K comparable](m map[K]float64) map[K]float64 {
 // maxAnnouncedContinues caps consecutive announcedNextStep continuations (reset whenever a step calls a tool).
 const maxAnnouncedContinues = 4
 
-// brokenLeakNudge follows a tool call the model wrote as broken text markup
-// (withDSMLBroken); maxBrokenLeakContinues bounds the retries in a turn.
-const brokenLeakNudge = "Your previous message ended in a tool call written as text markup that was broken off, so it never ran and was not shown. Issue that call again through the tool-call mechanism, not as text."
+// brokenLeakNudge follows a tool call the model wrote as broken or malformed
+// text markup (withDSMLBroken); maxBrokenLeakContinues bounds the retries in a turn.
+const brokenLeakNudge = "Your previous message ended in a tool call written as malformed or broken text markup, so it never ran and was not shown. Issue that call again through the tool-call mechanism, not as text."
 
 const maxBrokenLeakContinues = 2
+
+func brokenLeakStopMessage(times int) string {
+	if times <= 1 {
+		return "The model emitted a malformed tool call as plain text markup instead of a structured tool call, so it never ran. Try again or switch to another model or provider."
+	}
+	return "The model emitted a malformed tool call as plain text markup " + strconv.Itoa(times) + " times in a row, so it never ran and Alma stopped retrying. Try again or switch to another model or provider."
+}
 
 // maxCutOffContinues is MAX_CUT_OFF_CONTINUES (electron/cutOffStreak.ts): a
 // tool call cut off in transit is issued again this many times in a row, and

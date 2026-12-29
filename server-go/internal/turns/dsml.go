@@ -119,7 +119,7 @@ func genUITagCloseRE(name string, anchored bool) *lazyre.Regexp {
 const dsmlOpenerMax = 64
 
 var (
-	dsmlKeywords    = []string{"calls", "function_calls", "invoke"}
+	dsmlKeywords    = []string{"calls", "function_calls", "invoke", "parameter"}
 	dsTokenKeywords = []string{"tool_calls_begin", "tool_call_begin"}
 )
 
@@ -1223,6 +1223,11 @@ func splitDSMLText(text string, known dsmlKnown) (before, after string, calls []
 }
 
 func splitLeakedToolText(text string, known dsmlKnown, allowJSON bool) (before, after string, calls []dsmlCall, ok bool) {
+	before, after, calls, _, ok = splitLeakedToolTextWithBroken(text, known, allowJSON)
+	return before, after, calls, ok
+}
+
+func splitLeakedToolTextWithBroken(text string, known dsmlKnown, allowJSON bool) (before, after string, calls []dsmlCall, droppedBroken, ok bool) {
 	rest := text
 	foundFirst := false
 	for len(rest) > 0 {
@@ -1230,13 +1235,17 @@ func splitLeakedToolText(text string, known dsmlKnown, allowJSON bool) (before, 
 		if start < 0 || !full || kind == blockNone {
 			if foundFirst {
 				after += rest
+			} else {
+				before += rest
 			}
 			break
 		}
 		tail := rest[start:]
 		end := len(tail)
+		closed := false
 		if closeEnd := findLeakedBlockCloseEnd(kind, tail); closeEnd >= 0 {
 			end = closeEnd
+			closed = true
 		}
 		parsed := parseLeakedBlockCalls(kind, tail[:end], known, allowJSON)
 		if len(parsed) > 0 {
@@ -1254,6 +1263,13 @@ func splitLeakedToolText(text string, known dsmlKnown, allowJSON bool) (before, 
 				}
 				end += n
 			}
+		} else if dropsBrokenLeak(kind, tail[:end], closed) {
+			droppedBroken = true
+			if foundFirst {
+				after += rest[:start]
+			} else {
+				before += rest[:start]
+			}
 		} else {
 			chunk := rest[:start+end]
 			if foundFirst {
@@ -1265,9 +1281,12 @@ func splitLeakedToolText(text string, known dsmlKnown, allowJSON bool) (before, 
 		rest = tail[end:]
 	}
 	if len(calls) == 0 {
-		return text, "", nil, false
+		if droppedBroken {
+			return before, after, nil, true, false
+		}
+		return text, "", nil, false, false
 	}
-	return before, after, calls, true
+	return before, after, calls, droppedBroken, true
 }
 
 // dsmlTextState is one open text part's state in the stream.
@@ -1324,10 +1343,26 @@ func stripBrokenLeakTail(s string) string {
 		}
 		at := off + start
 		if end := findLeakedBlockCloseEnd(kind, s[at:]); end >= 0 {
+			if dropsBrokenLeak(kind, s[at:at+end], true) {
+				before := strings.TrimRight(s[:at], " \t\r\n")
+				after := s[at+end:]
+				if strings.TrimSpace(after) == "" {
+					if before != "" {
+						return before
+					}
+					return s
+				}
+				if strings.TrimSpace(before+after) != "" {
+					s = before + after
+					off = len(before)
+					continue
+				}
+				return s
+			}
 			off = at + end
 			continue
 		}
-		if !dropsBrokenLeak(kind, s[at:]) {
+		if !dropsBrokenLeak(kind, s[at:], false) {
 			return s
 		}
 		if kept := strings.TrimRight(s[:at], " \t\r\n"); kept != "" {
@@ -1338,14 +1373,44 @@ func stripBrokenLeakTail(s string) string {
 	return s
 }
 
-// dropsBrokenLeak: the block is a call's markup broken off, not prose that
-// names an opener — past the opener there is a second tag of its kind.
-func dropsBrokenLeak(kind leakedBlockKind, block string) bool {
+// dsmlBrokenInnerTagRE matches an invoke or parameter tag that lost its DSML
+// prefix inside an opened DSML block (e.g. `<parameter name="command">` or `</invoke>`).
+var dsmlBrokenInnerTagRE = lazyre.New(`(?i)` + dsmlOpen + `\s*(?:/\s*(?:invoke|parameter)\s*` + dsmlClose + `|parameter(?:\s+name\s*=|\s*=)|invoke(?:\s+name\s*=|\s*` + dsmlClose + `))`)
+
+func countDSMLBars(s string) int {
+	n := 0
+	for _, r := range s {
+		if isDSMLBar(r) {
+			n++
+		}
+	}
+	return n
+}
+
+// dropsBrokenLeak reports whether an unparsed block is broken or malformed
+// tool-call markup, not prose that mentions an opener or quotes a well-formed
+// example for an unknown tool. When closed is true, block includes its closing
+// tag, so inner markup is required beyond the opener/closer pair.
+func dropsBrokenLeak(kind leakedBlockKind, block string, closed bool) bool {
 	switch kind {
 	case blockDSML:
-		return strings.Count(block, "DSML") >= 2
+		// Well-formed DSML that only named undeclared/placeholder tools
+		// (e.g. prose quoting `<|DSML| invoke name="...">`) stays text.
+		if len(parseDSMLCalls(block, nil)) > 0 {
+			return false
+		}
+		if closed {
+			return strings.Count(block, "DSML") >= 3 || dsmlBrokenInnerTagRE.MatchString(block)
+		}
+		return strings.Count(block, "DSML") >= 2 || dsmlBrokenInnerTagRE.MatchString(block)
 	case blockDSTokenCalls, blockDSTokenCall:
-		return strings.Count(block, "｜") >= 4
+		if len(parseDSTokenCalls(block, nil)) > 0 {
+			return false
+		}
+		if closed {
+			return countDSMLBars(block) >= 6
+		}
+		return countDSMLBars(block) >= 4
 	}
 	return false
 }
@@ -1381,6 +1446,10 @@ func dsmlStreamResolved(src iter.Seq[provider.StreamPart], known dsmlKnown, allo
 					st.block, st.kind = "", blockNone
 					if calls := parseLeakedBlockCalls(kind, block, known, allowJSON); len(calls) > 0 {
 						st.calls = append(st.calls, calls...)
+					} else if dropsBrokenLeak(kind, block, true) {
+						if broken != nil {
+							broken.Store(true)
+						}
 					} else if !text(id, block) {
 						return false
 					}
@@ -1394,7 +1463,7 @@ func dsmlStreamResolved(src iter.Seq[provider.StreamPart], known dsmlKnown, allo
 						st.calls = append(st.calls, calls...)
 						return true
 					}
-					if dropsBrokenLeak(kind, block) {
+					if dropsBrokenLeak(kind, block, false) {
 						if broken != nil {
 							broken.Store(true)
 						}
@@ -1555,6 +1624,10 @@ func dsmlGenerateOpts(res *provider.GenerateResult, known dsmlKnown, allowJSON b
 }
 
 func dsmlGenerateResolved(res *provider.GenerateResult, known dsmlKnown, allowJSON bool, canonicalize func(string) string) *provider.GenerateResult {
+	return dsmlGenerateWithBroken(res, known, allowJSON, canonicalize, nil)
+}
+
+func dsmlGenerateWithBroken(res *provider.GenerateResult, known dsmlKnown, allowJSON bool, canonicalize func(string) string, broken *atomic.Bool) *provider.GenerateResult {
 	var content []provider.Content
 	converted := 0
 	stripped := false
@@ -1571,8 +1644,23 @@ func dsmlGenerateResolved(res *provider.GenerateResult, known dsmlKnown, allowJS
 			}
 			part.Text = t
 		}
-		before, after, calls, ok := splitLeakedToolText(part.Text, known, allowJSON)
+		before, after, calls, droppedBroken, ok := splitLeakedToolTextWithBroken(part.Text, known, allowJSON)
+		if droppedBroken {
+			stripped = true
+			if broken != nil {
+				broken.Store(true)
+			}
+		}
 		if !ok {
+			if droppedBroken {
+				after, _ = stripDSMLOrphanClosers(after, true)
+				if strings.TrimSpace(before+after) != "" {
+					t := part
+					t.Text = strings.TrimSpace(before) + after
+					content = append(content, t)
+				}
+				continue
+			}
 			content = append(content, part)
 			continue
 		}
@@ -1612,22 +1700,30 @@ func withDSMLToolCalls(m provider.LanguageModel) provider.LanguageModel {
 
 func withDSMLToolCallsOpts(m provider.LanguageModel, allowJSON bool) provider.LanguageModel {
 	return ai.WrapLanguageModel(ai.WrapLanguageModelOptions{Model: m, Middleware: []ai.LanguageModelMiddleware{{
-		WrapGenerate: func(_ context.Context, w ai.WrapCall) (*provider.GenerateResult, error) {
+		WrapGenerate: func(ctx context.Context, w ai.WrapCall) (*provider.GenerateResult, error) {
+			broken := dsmlBrokenFlag(ctx)
+			if broken != nil {
+				broken.Store(false)
+			}
 			res, err := w.DoGenerate()
 			if err != nil || res == nil || len(w.Params.Tools) == 0 {
 				return res, err
 			}
 			known, canonicalize := dsmlToolResolver(w.Params.Tools)
-			return dsmlGenerateResolved(res, known, allowJSON, canonicalize), nil
+			return dsmlGenerateWithBroken(res, known, allowJSON, canonicalize, broken), nil
 		},
 		WrapStream: func(ctx context.Context, w ai.WrapCall) (*provider.StreamResult, error) {
+			broken := dsmlBrokenFlag(ctx)
+			if broken != nil {
+				broken.Store(false)
+			}
 			res, err := w.DoStream()
 			if err != nil || res == nil || len(w.Params.Tools) == 0 {
 				return res, err
 			}
 			known, canonicalize := dsmlToolResolver(w.Params.Tools)
 			out := *res
-			out.Stream = dsmlStreamResolved(res.Stream, known, allowJSON, canonicalize, dsmlBrokenFlag(ctx))
+			out.Stream = dsmlStreamResolved(res.Stream, known, allowJSON, canonicalize, broken)
 			return &out, nil
 		},
 	}}})
