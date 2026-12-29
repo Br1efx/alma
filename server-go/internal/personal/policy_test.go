@@ -159,6 +159,87 @@ func TestTriage(t *testing.T) {
 	}
 }
 
+func TestBulkFilterAndCoalesceEmailBatch(t *testing.T) {
+	bulkCases := []InboundMessage{
+		{Source: "email", From: "QQ邮箱管理员 <admin@qq.com>", Subject: "邮箱扩容通知", Text: "您好，您的邮箱已升级。"},
+		{Source: "email", From: "10000@qq.com", Subject: "QQ邮箱提醒", Text: "欢迎使用"},
+		{Source: "email", From: "system@cloud.example.com", Subject: "实例到期提醒", Text: "请及时查看"},
+		{Source: "email", From: "service@mail.taobao.com", Subject: "权益更新", Text: "您好"},
+		{Source: "email", From: "notice@163.com", Subject: "积分提醒", Text: "即将过期"},
+		{Source: "email", From: "qzone@qq.com", Subject: "好友动态", Text: "有新留言"},
+		{Source: "email", From: "info@shop.cn", Subject: "本周精选", Text: "限时优惠\n如不想继续接收请点击退订"},
+		{Source: "email", From: "promo@mall.cn", Subject: "会员专享", Text: "点击这里取消订阅此类邮件"},
+		{Source: "email", From: "alert@app.cn", Subject: "【系统通知】每周概览", Text: "本周统计如下"},
+		{Source: "email", From: "mail@bank.cn", Subject: "服务提示", Text: "本邮件由系统自动发送，请勿回复。\n" + strings.Repeat("详情 ", 300)},
+		{Source: "email", From: "do-not-reply@example.com", Subject: "Receipt", Text: "Thanks"},
+	}
+	for _, m := range bulkCases {
+		if !IsBulkInbound(m) {
+			t.Errorf("expected bulk for %q / %q", m.From, m.Subject)
+		}
+		if d := FallbackTriage(m); d.Action != "ignore" || d.Reason != "looks automated" {
+			t.Errorf("fallback %q: %+v", m.From, d)
+		}
+	}
+
+	humanCases := []InboundMessage{
+		{Source: "email", From: "张三 <zhangsan@company.com>", Subject: "明天开会", Text: "明天下午两点同步进度，收到请回复。"},
+		{Source: "email", From: "alice@company.com", Subject: "讨论系统通知设计", Text: "明天上午评审一下需求文档。"},
+		{Source: "email", From: "admin@mycompany.com", Subject: "合同终版", Text: "附件已更新，请查收确认。"},
+		{Source: "email", From: "john.service@company.com", Subject: "Project update", Text: "Let's sync tomorrow morning."},
+	}
+	for _, m := range humanCases {
+		if IsBulkInbound(m) {
+			t.Errorf("false positive bulk for %q / %q", m.From, m.Subject)
+		}
+		if d := FallbackTriage(m); d.Action != "notify" || d.Reason != "no triage model" {
+			t.Errorf("fallback %q: %+v", m.From, d)
+		}
+	}
+
+	human1 := InboundMessage{Source: "email", From: "amy@x.com", Self: "me@x.com", Subject: "Dinner?", Text: "Free tonight at 7?"}
+	human2 := InboundMessage{Source: "email", From: "bob@x.com", Self: "me@x.com", Subject: "Q4 slides", Text: "Please review before Friday."}
+	bulk1 := InboundMessage{Source: "email", From: "admin@qq.com", Subject: "QQ邮箱提醒", Text: "系统自动发送，请勿回复"}
+	bulk2 := InboundMessage{Source: "email", From: "shop@mall.cn", Subject: "双十一大促", Text: "全场五折，点此退订"}
+
+	if _, ok := CoalesceEmailBatch([]InboundMessage{bulk1, bulk2}, "Work"); ok {
+		t.Fatal("all-bulk batch should be dropped")
+	}
+	if got, ok := CoalesceEmailBatch([]InboundMessage{bulk1, human1, bulk2}, "Work"); !ok || got != human1 {
+		t.Fatalf("single real mail should pass verbatim: ok=%v got=%+v", ok, got)
+	}
+	merged, ok := CoalesceEmailBatch([]InboundMessage{human1, bulk1, human2}, "Work")
+	if !ok || merged.From != "Work" || merged.Subject != "2 new emails" || merged.Self != "me@x.com" {
+		t.Fatalf("merged header: ok=%v %+v", ok, merged)
+	}
+	if !strings.Contains(merged.Text, "Batch of 2 new emails (1 automated filtered):") ||
+		!strings.Contains(merged.Text, "amy@x.com — Dinner?") ||
+		!strings.Contains(merged.Text, "bob@x.com — Q4 slides") {
+		t.Fatalf("merged text:\n%s", merged.Text)
+	}
+	if IsBulkInbound(merged) || FallbackTriage(merged).Action != "notify" {
+		t.Fatalf("merged batch should not be classified as bulk: %+v", FallbackTriage(merged))
+	}
+
+	sameThread, ok := CoalesceEmailBatch([]InboundMessage{
+		{Source: "email", From: "amy@x.com", Subject: "Re: Dinner?", Text: "7pm works?"},
+		{Source: "email", From: "amy@x.com", Subject: "Re: Dinner?", Text: "Actually 7:30pm."},
+	}, "Work")
+	if !ok || sameThread.From != "amy@x.com" || sameThread.Subject != "Re: Dinner?" || sameThread.ThreadKey != "" || InboundKey(sameThread) != "email:amy@x.com:dinner?" {
+		t.Fatalf("same-thread batch: %+v", sameThread)
+	}
+
+	var many []InboundMessage
+	for i := 1; i <= 13; i++ {
+		many = append(many, InboundMessage{Source: "email", From: fmt.Sprintf("user%d@example.com", i), Subject: fmt.Sprintf("Topic %d", i), Text: fmt.Sprintf("Body %d", i)})
+	}
+	capped, ok := CoalesceEmailBatch(many, "Work")
+	if !ok || capped.Subject != "13 new emails" || !strings.Contains(capped.Text, "showing latest 10, 3 earlier omitted") ||
+		strings.Contains(capped.Text, "Topic 1\n") || !strings.Contains(capped.Text, "Topic 4") || !strings.Contains(capped.Text, "Topic 13") {
+		t.Fatalf("capped batch: %+v", capped)
+	}
+}
+
 // reportOf (electron/personal/personalAgent.test.ts).
 func TestReportOf(t *testing.T) {
 	text := "# 结论\n\n判断：可以做。\n\n目前卡住：缺少项目目录，还没派发。\n\n需要你提供项目目录。"

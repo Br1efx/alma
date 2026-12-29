@@ -843,13 +843,104 @@ export function parseTriage(text: string | null | undefined, candidates: TriageC
     };
 }
 
+export interface EmailBatch {
+    accountId?: string;
+    accountName?: string;
+    items: InboundMessage[];
+}
+
+export const MAX_EMAIL_BATCH_ITEMS = 10;
+
+const BULK_EN_RE = /(no[-_]?reply|do[-_]?not[-_]?reply|donotreply|newsletter|notifications?@|mailer-daemon|marketing|digest|unsubscribe)/i;
+const BULK_FROM_RE =
+    /(?:^|[\s<"'([])(?:(?:system|service|notice|notify|postmaster|qzone|edm|promo|promotions?)@|(?:admin|10000)@qq\.com(?:$|[\s>"')\],;]))/i;
+const BULK_ZH_RE =
+    /(退订|取消订阅|不想再收到|不再接收(?:此类)?邮件|拒收此类邮件|自动发送|自动发出|系统自动|请勿回复|请勿直接回复|请不要回复|无需回复|系统邮件|(?:^|[\s"'【[（(])系统通知)/;
+
+/** Automated, system or marketing mail that fallback triage and batching should filter out. */
+export function isBulkInbound(m: Pick<InboundMessage, 'from' | 'subject' | 'text'>): boolean {
+    const from = m.from ?? '';
+    const subject = m.subject ?? '';
+    const text = m.text ?? '';
+    const head = text.slice(0, 400);
+    const tail = text.slice(-600);
+    if (BULK_FROM_RE.test(from)) return true;
+    if (BULK_EN_RE.test(`${from} ${tail}`)) return true;
+    return BULK_ZH_RE.test(`${from}\n${subject}\n${head}\n${tail}`);
+}
+
+/**
+ * Filter automated/bulk mail out of an email sync batch and coalesce
+ * multi-email bursts into one triage message. A single non-bulk human email
+ * passes through verbatim so conversation routing and full context stay intact.
+ */
+export function coalesceEmailBatch(
+    items: readonly InboundMessage[],
+    opts: { accountName?: string; maxItems?: number } = {}
+): InboundMessage | null {
+    const valid = items.filter(m => !!(m.text?.trim() || m.subject?.trim()));
+    if (!valid.length) return null;
+    const kept = valid.filter(m => !isBulkInbound(m));
+    if (!kept.length) return null;
+    if (kept.length === 1) {
+        return { ...kept[0], source: kept[0].source || 'email' };
+    }
+    const filteredCount = valid.length - kept.length;
+    const maxItems = opts.maxItems && opts.maxItems > 0 ? opts.maxItems : MAX_EMAIL_BATCH_ITEMS;
+    const shown = kept.length > maxItems ? kept.slice(-maxItems) : kept;
+    const omitted = kept.length - shown.length;
+
+    const firstFrom = (kept[0].from ?? '').trim();
+    const sameFrom = !!firstFrom && kept.every(m => (m.from ?? '').trim().toLowerCase() === firstFrom.toLowerCase());
+    const firstNormSubj = normalizeSubject(kept[0].subject);
+    const sameThread = sameFrom && !!firstNormSubj && kept.every(m => normalizeSubject(m.subject) === firstNormSubj);
+
+    const accountName = (opts.accountName ?? '').trim();
+    const from = sameFrom ? firstFrom : accountName || undefined;
+    const subject = sameThread ? (kept[0].subject ?? '').trim() : `${kept.length} new emails`;
+    const self = kept.find(m => m.self?.trim())?.self?.trim() || undefined;
+
+    const notes: string[] = [];
+    if (omitted > 0) notes.push(`showing latest ${shown.length}, ${omitted} earlier omitted`);
+    if (filteredCount > 0) notes.push(`${filteredCount} automated filtered`);
+    const header = `Batch of ${kept.length} new emails${notes.length ? ` (${notes.join('; ')})` : ''}:`;
+
+    const lines = [header];
+    shown.forEach((m, idx) => {
+        const sender = m.from?.trim() || '(unknown sender)';
+        const subj = m.subject?.trim() || '(no subject)';
+        lines.push(`${idx + 1}. ${sender} — ${subj}`);
+        const preview = conclusionOf(m.text, 160);
+        if (preview) lines.push(`   ${preview}`);
+    });
+
+    let threadKey: string | undefined;
+    if (!sameThread) {
+        const sig = shown
+            .slice(0, 3)
+            .map(m => normalizeSubject(m.subject) || (m.from ?? '').trim().toLowerCase())
+            .filter(Boolean)
+            .join('|');
+        threadKey = clip(`batch:${accountName.toLowerCase()}:${kept.length}:${sig}`, 120);
+    }
+
+    return {
+        source: 'email',
+        ...(from ? { from } : {}),
+        ...(self ? { self } : {}),
+        subject,
+        ...(threadKey ? { threadKey } : {}),
+        text: lines.join('\n'),
+    };
+}
+
 /** Without a model: file it, and only real-looking personal mail gets a heads-up. */
 export function fallbackTriage(m: InboundMessage): TriageDecision {
     // The Mac already showed it; without a model to judge it, saying it again is noise.
     if (m.source === 'notification') {
         return { action: 'ignore', interrupt: false, summary: clip(m.subject || conclusionOf(m.text, 160), 200), reason: 'already shown on the Mac' };
     }
-    const bulk = /(no-?reply|newsletter|notifications?@|mailer-daemon|marketing|digest|unsubscribe)/i.test(`${m.from ?? ''} ${m.text.slice(-600)}`);
+    const bulk = isBulkInbound(m);
     return {
         action: bulk ? 'ignore' : 'notify',
         interrupt: false,

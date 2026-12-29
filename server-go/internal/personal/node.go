@@ -884,6 +884,40 @@ func (s *Service) nodeOp(ctx context.Context, in *jsonx.Object) (any, error) {
 			return nil, err
 		}
 		return obj("run", run, "decision", decision), nil
+	case "onEmailBatch":
+		rawItems, _ := in.Val("items").([]any)
+		items := make([]InboundMessage, 0, len(rawItems))
+		for _, it := range rawItems {
+			o, ok := jsonx.AsObject(it)
+			if !ok {
+				continue
+			}
+			src := sv(o, "source")
+			if src == "" {
+				src = "email"
+			}
+			items = append(items, InboundMessage{
+				Source:    src,
+				From:      sv(o, "from"),
+				Subject:   sv(o, "subject"),
+				Text:      sv(o, "text"),
+				URL:       sv(o, "url"),
+				ThreadKey: sv(o, "threadKey"),
+				Self:      sv(o, "self"),
+			})
+		}
+		run, decision, err := a.OnEmailBatch(ctx, EmailBatch{
+			AccountID:   sv(in, "accountId"),
+			AccountName: sv(in, "accountName"),
+			Items:       items,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if run == nil {
+			return nil, nil
+		}
+		return obj("run", run, "decision", decision), nil
 	case "onNotifications":
 		a.OnNotifications(ctx, NotificationBatch{BundleID: sv(in, "bundleId"), App: sv(in, "app"), Subject: sv(in, "subject"), Text: sv(in, "text"), ThreadKey: sv(in, "threadKey")})
 	case "setNotificationInfo":

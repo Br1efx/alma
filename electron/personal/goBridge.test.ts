@@ -97,6 +97,19 @@ describe('GoPersonalAgent', () => {
         await a.idle();
         expect(go.ops.slice(1)).toEqual([{ op: 'cronBefore' }, { op: 'cronStart', job: { id: 'j', name: 'J' }, runId: 'run1', threadId: 't9' }]);
     });
+
+    it('forwards email sync batches to Go via onEmailBatch', async () => {
+        const go = fakeGo({ onEmailBatch: { run: { id: 'r1', kind: 'inbound' }, decision: { action: 'notify', interrupt: false, summary: '2 new', reason: 'ok' } } });
+        const a = new GoPersonalAgent(go.post, host(), '/s');
+        const batch = {
+            accountId: 'em1',
+            accountName: 'Work',
+            items: [{ source: 'email', from: 'amy@x.com', subject: 'Hi', text: 'Hello' }],
+        };
+        const res = await a.onEmailBatch(batch);
+        expect(res).toMatchObject({ run: { id: 'r1' }, decision: { action: 'notify' } });
+        expect(go.ops.at(-1)).toEqual({ op: 'onEmailBatch', ...batch });
+    });
 });
 
 describe('personalHostOp', () => {

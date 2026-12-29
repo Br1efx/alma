@@ -11,7 +11,15 @@
  * Nothing here ever writes state.json.
  */
 
-import { isBackgroundSource, normalizePersonalSettings, type InboundMessage, type PersonalSettings, type SideReply, type TriageDecision } from './policy';
+import {
+    isBackgroundSource,
+    normalizePersonalSettings,
+    type EmailBatch,
+    type InboundMessage,
+    type PersonalSettings,
+    type SideReply,
+    type TriageDecision,
+} from './policy';
 import { stopBrief, type HerdrTaskStop } from '../herdr/watch';
 import {
     PersonalError,
@@ -46,6 +54,7 @@ export interface PersonalAgentApi {
     onRecoveryAborted?(threadId: string): void;
     onRecoverySettled?(threadId: string): void;
     inbound(m: InboundMessage): Promise<{ run: BackgroundRun; decision: TriageDecision }>;
+    onEmailBatch(batch: EmailBatch): Promise<{ run: BackgroundRun; decision: TriageDecision } | null>;
     onNotifications(batch: { bundleId: string; app: string; subject?: string; text: string; threadKey?: string }): Promise<void>;
     setNotificationInfo(info: { status: string; apps: { bundleId: string; app: string; count: number; lastAt: string }[] }): void;
     notifyChanged(): void;
@@ -274,6 +283,10 @@ export class GoPersonalAgent implements PersonalAgentApi {
 
     inbound(m: InboundMessage): Promise<{ run: BackgroundRun; decision: TriageDecision }> {
         return this.call({ op: 'inbound', ...m });
+    }
+
+    onEmailBatch(batch: EmailBatch): Promise<{ run: BackgroundRun; decision: TriageDecision } | null> {
+        return this.call({ op: 'onEmailBatch', ...batch });
     }
 
     async onNotifications(batch: { bundleId: string; app: string; subject?: string; text: string; threadKey?: string }): Promise<void> {

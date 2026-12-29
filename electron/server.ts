@@ -825,6 +825,7 @@ import { forgetIntervalPhase, observeIntervalPhase, setIntervalPhaseSource } fro
 import { writeConversationFile } from './conversationFile';
 import { PersonalAgent, getPersonalAgent, personalStateDir, setPersonalAgent, type PersonalHost } from './personal/personalAgent';
 import { GoPersonalAgent, personalHostOp, type PersonalAgentApi } from './personal/goBridge';
+import { EmailTriageBatcher } from './personal/emailBatcher';
 import { postPersonalNotice } from './personal/notice';
 import {
     parseNewChatReasoningEffort,
@@ -836,7 +837,7 @@ import { registerPersonalRoutes } from './personal/routes';
 import { todayMessageOf } from './personal/today';
 import { answersOthers, OTHERS_HINT, othersMessageIds } from './personal/othersWords';
 import { latestUserText, pickReplyTarget, repeatedReply } from './personal/replyTarget';
-import { builtinCoderChosen, codingGoesToHerdr, endedOnCompletion, finalReplyText, withoutPersonalVoice } from './personal/policy';
+import { builtinCoderChosen, codingGoesToHerdr, endedOnCompletion, finalReplyText, withoutPersonalVoice, type InboundMessage } from './personal/policy';
 import { mobileRelayLogFile, relayLog, setMobileRelayLogDir } from './mobile-relay-log';
 import { LINK_DROPS_PATH, linkDropLines } from './link-drops';
 import { createIdempotencyMiddleware } from './idempotent-requests';
@@ -4905,6 +4906,7 @@ export class APIServer {
     private readonly goCronPhaseOwner = {};
     /** The personal agent: main conversation, background runs, their rules. */
     private personalAgent: PersonalAgentApi | null = null;
+    private readonly emailTriageBatcher = new EmailTriageBatcher(batch => this.dispatchEmailBatchToPersonal(batch));
     /** G159: a lead's report turn, for Go's lead service (/__alma_go/lead-host). */
     private leadTurnForGo: ((threadId: string, text: string) => Promise<'started' | 'busy' | 'failed'>) | null = null;
     private notificationWatcher: MacNotificationWatcher | null = null;
@@ -22374,10 +22376,15 @@ Write it in the same language as the user's message (or the agent's reply if the
         // and routes new mail. Never on the critical path of the broadcast.
         if (
             this.personalAgent &&
-            (type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'inbox_item_new')
+            (type === 'generation_completed' ||
+                type === 'generation_error' ||
+                type === 'generation_stopped' ||
+                type === 'inbox_item_new' ||
+                type === 'inbox_mail_batch')
         ) {
             try {
                 if (type === 'inbox_item_new') this.routeInboxItemToPersonal(data);
+                else if (type === 'inbox_mail_batch') this.flushInboxBatchToPersonal(data);
                 else this.personalAgent.onThreadEvent(type, data);
             } catch (err) {
                 console.warn('[Personal] event failed:', err);
@@ -45171,26 +45178,56 @@ ${result.logs}
     }
 
     /** New mail goes to the main conversation for triage (Settings → Personal agent → Route email). */
-    private routeInboxItemToPersonal(data: { id?: string; backfill?: boolean } | undefined): void {
+    private routeInboxItemToPersonal(data: { id?: string; accountId?: string; accountName?: string; backfill?: boolean } | undefined): void {
         const agent = this.personalAgent;
         // Backfilled mail (`alma mail unread`) was asked for by whoever is
         // already working on it, so it is not news for triage.
         if (!agent || !data?.id || data.backfill) return;
         const s = agent.settings();
         if (!s.routing.email || !agent.mainThreadId()) return;
-        const item = databaseService.getInboxItemById(data.id);
-        if (!item) return;
-        // The agent must know which address is the user's: a reply quotes the
-        // user's own earlier words (their price, their promise) below the new part.
-        const self = databaseService.getEmailAccountById(item.accountId)?.email?.trim() || undefined;
-        const fromSelf = !!self && bareAddress(item.fromAddr) === bareAddress(self);
-        agent
-            .inbound({
+        const accountId = data.accountId || databaseService.getInboxItemById(data.id)?.accountId || '__default__';
+        this.emailTriageBatcher.add({ id: data.id, accountId, accountName: data.accountName });
+    }
+
+    private flushInboxBatchToPersonal(data: { accountId?: string; accountName?: string } | undefined): void {
+        if (!data?.accountId) return;
+        this.emailTriageBatcher.flush(data.accountId, data.accountName);
+    }
+
+    private dispatchEmailBatchToPersonal(batch: { accountId: string; accountName?: string; itemIds: string[] }): void {
+        const agent = this.personalAgent;
+        if (!agent || !batch.itemIds.length) return;
+        const s = agent.settings();
+        if (!s.routing.email || !agent.mainThreadId()) return;
+        const accountCache = new Map<string, string | undefined>();
+        const items: InboundMessage[] = [];
+        for (const id of batch.itemIds) {
+            const item = databaseService.getInboxItemById(id);
+            if (!item) continue;
+            // The agent must know which address is the user's: a reply quotes the
+            // user's own earlier words (their price, their promise) below the new part.
+            let self: string | undefined;
+            if (accountCache.has(item.accountId)) {
+                self = accountCache.get(item.accountId);
+            } else {
+                self = databaseService.getEmailAccountById(item.accountId)?.email?.trim() || undefined;
+                accountCache.set(item.accountId, self);
+            }
+            const fromSelf = !!self && bareAddress(item.fromAddr) === bareAddress(self);
+            items.push({
                 source: 'email',
                 from: fromSelf ? `the user themselves (${item.fromAddr})` : (item.fromAddr ?? undefined),
                 self,
                 subject: item.subject ?? undefined,
                 text: inboundEmailText(item.bodyText || item.snippet || '', self),
+            });
+        }
+        if (!items.length) return;
+        agent
+            .onEmailBatch({
+                accountId: batch.accountId === '__default__' ? undefined : batch.accountId,
+                accountName: batch.accountName,
+                items,
             })
             .catch(err => console.warn('[Personal] email routing failed:', err instanceof Error ? err.message : err));
     }

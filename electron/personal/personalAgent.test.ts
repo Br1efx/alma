@@ -17,6 +17,7 @@ import type { ChatMessageReplyTo, MessageReaction } from '../database-schema';
 import { ackReactions } from '../../shared/lib/messageReactions';
 import {
     classifyToolCall,
+    coalesceEmailBatch,
     codingCommandKind,
     conclusionOf,
     reportOf,
@@ -30,6 +31,7 @@ import {
     summarizeToolCall,
     fallbackTriage,
     inboundKey,
+    isBulkInbound,
     normalizePersonalSettings,
     parseTriage,
 } from './policy';
@@ -180,6 +182,85 @@ describe('triage', () => {
     it('falls back without a model', () => {
         expect(fallbackTriage({ source: 'email', from: 'news@shop.com', subject: 'Weekly deals', text: 'unsubscribe' }).action).toBe('ignore');
         expect(fallbackTriage({ source: 'email', from: 'amy@x.com', subject: 'Dinner?', text: 'Free tonight?' }).action).toBe('notify');
+    });
+    it('filters Chinese system notifications, automated senders and unsubscribe promos without false positives', () => {
+        const bulkCases = [
+            { source: 'email', from: 'QQ邮箱管理员 <admin@qq.com>', subject: '邮箱扩容通知', text: '您好，您的邮箱已升级。' },
+            { source: 'email', from: '10000@qq.com', subject: 'QQ邮箱提醒', text: '欢迎使用' },
+            { source: 'email', from: 'system@cloud.example.com', subject: '实例到期提醒', text: '请及时查看' },
+            { source: 'email', from: 'service@mail.taobao.com', subject: '权益更新', text: '您好' },
+            { source: 'email', from: 'notice@163.com', subject: '积分提醒', text: '即将过期' },
+            { source: 'email', from: 'qzone@qq.com', subject: '好友动态', text: '有新留言' },
+            { source: 'email', from: 'info@shop.cn', subject: '本周精选', text: '限时优惠\n如不想继续接收请点击退订' },
+            { source: 'email', from: 'promo@mall.cn', subject: '会员专享', text: '点击这里取消订阅此类邮件' },
+            { source: 'email', from: 'alert@app.cn', subject: '【系统通知】每周概览', text: '本周统计如下' },
+            { source: 'email', from: 'mail@bank.cn', subject: '服务提示', text: '本邮件由系统自动发送，请勿回复。\n' + '详情 '.repeat(300) },
+            { source: 'email', from: 'do-not-reply@example.com', subject: 'Receipt', text: 'Thanks' },
+        ];
+        for (const m of bulkCases) {
+            expect(isBulkInbound(m), `${m.from} / ${m.subject}`).toBe(true);
+            expect(fallbackTriage(m), `${m.from} / ${m.subject}`).toMatchObject({ action: 'ignore', reason: 'looks automated' });
+        }
+
+        const humanCases = [
+            { source: 'email', from: '张三 <zhangsan@company.com>', subject: '明天开会', text: '明天下午两点同步进度，收到请回复。' },
+            { source: 'email', from: 'alice@company.com', subject: '讨论系统通知设计', text: '明天上午评审一下需求文档。' },
+            { source: 'email', from: 'admin@mycompany.com', subject: '合同终版', text: '附件已更新，请查收确认。' },
+            { source: 'email', from: 'john.service@company.com', subject: 'Project update', text: "Let's sync tomorrow morning." },
+        ];
+        for (const m of humanCases) {
+            expect(isBulkInbound(m), `${m.from} / ${m.subject}`).toBe(false);
+            expect(fallbackTriage(m), `${m.from} / ${m.subject}`).toMatchObject({ action: 'notify', reason: 'no triage model' });
+        }
+    });
+    it('coalesces email sync batches while passing a single real email straight through', () => {
+        const human1 = { source: 'email', from: 'amy@x.com', self: 'me@x.com', subject: 'Dinner?', text: 'Free tonight at 7?' };
+        const human2 = { source: 'email', from: 'bob@x.com', self: 'me@x.com', subject: 'Q4 slides', text: 'Please review before Friday.' };
+        const bulk1 = { source: 'email', from: 'admin@qq.com', subject: 'QQ邮箱提醒', text: '系统自动发送，请勿回复' };
+        const bulk2 = { source: 'email', from: 'shop@mall.cn', subject: '双十一大促', text: '全场五折，点此退订' };
+
+        // All automated -> dropped completely.
+        expect(coalesceEmailBatch([bulk1, bulk2], { accountName: 'Work' })).toBeNull();
+        // Single real human email (even alongside bulk mail) -> passes straight through verbatim.
+        expect(coalesceEmailBatch([bulk1, human1, bulk2], { accountName: 'Work' })).toEqual(human1);
+        // Multi-email burst -> merged into one digest that fallbackTriage still treats as non-bulk.
+        const merged = coalesceEmailBatch([human1, bulk1, human2], { accountName: 'Work' });
+        expect(merged).not.toBeNull();
+        expect(merged!.from).toBe('Work');
+        expect(merged!.subject).toBe('2 new emails');
+        expect(merged!.self).toBe('me@x.com');
+        expect(merged!.text).toContain('Batch of 2 new emails (1 automated filtered):');
+        expect(merged!.text).toContain('amy@x.com — Dinner?');
+        expect(merged!.text).toContain('bob@x.com — Q4 slides');
+        expect(isBulkInbound(merged!)).toBe(false);
+        expect(fallbackTriage(merged!).action).toBe('notify');
+
+        // Same-thread multi-reply burst keeps thread routing identity.
+        const sameThread = coalesceEmailBatch(
+            [
+                { source: 'email', from: 'amy@x.com', subject: 'Re: Dinner?', text: '7pm works?' },
+                { source: 'email', from: 'amy@x.com', subject: 'Re: Dinner?', text: 'Actually 7:30pm.' },
+            ],
+            { accountName: 'Work' }
+        );
+        expect(sameThread!.from).toBe('amy@x.com');
+        expect(sameThread!.subject).toBe('Re: Dinner?');
+        expect(sameThread!.threadKey).toBeUndefined();
+        expect(inboundKey(sameThread!)).toBe('email:amy@x.com:dinner?');
+
+        // Overflow burst keeps the latest 10 items.
+        const many = Array.from({ length: 13 }, (_, i) => ({
+            source: 'email',
+            from: `user${i + 1}@example.com`,
+            subject: `Topic ${i + 1}`,
+            text: `Body ${i + 1}`,
+        }));
+        const capped = coalesceEmailBatch(many, { accountName: 'Work' })!;
+        expect(capped.subject).toBe('13 new emails');
+        expect(capped.text).toContain('showing latest 10, 3 earlier omitted');
+        expect(capped.text).not.toContain('Topic 1\n');
+        expect(capped.text).toContain('Topic 4');
+        expect(capped.text).toContain('Topic 13');
     });
     it('keeps an email conversation together', () => {
         expect(inboundKey({ source: 'email', from: 'A@x.com', subject: 'Re: Plans', text: '' })).toBe(
@@ -1615,6 +1696,56 @@ describe('PersonalAgent', () => {
             agent.onThreadEvent('generation_completed', { threadId: plain.threadId!, source: 'dispatch', assistantMessageId: 'a2' });
             expect(agent.getRun(plain.id)).toMatchObject({ status: 'done', reportStatus: 'skipped', reportSkipReason: 'report_results_off' });
             expect(posted).toHaveLength(1);
+        });
+
+        it('coalesces email sync bursts in onEmailBatch and filters Chinese system/ad spam', async () => {
+            const smallCalls: string[] = [];
+            const { agent, posted } = setup({
+                smallText: async (_sys, prompt) => {
+                    smallCalls.push(prompt);
+                    return JSON.stringify({ action: 'notify', interrupt: false, summary: '收到 2 封重要邮件', reason: 'batch' });
+                },
+            });
+
+            // All automated / Chinese system notices -> 0 LLM calls, 0 runs, 0 main-chat notices.
+            const bulkOnly = await agent.onEmailBatch({
+                accountId: 'em1',
+                accountName: 'QQ',
+                items: [
+                    { source: 'email', from: 'admin@qq.com', subject: 'QQ邮箱提醒', text: '系统自动发送，请勿回复' },
+                    { source: 'email', from: 'qzone@qq.com', subject: '空间动态', text: '点击退订' },
+                ],
+            });
+            expect(bulkOnly).toBeNull();
+            expect(smallCalls).toHaveLength(0);
+            expect(posted).toHaveLength(0);
+            expect(agent.listRuns(10)).toHaveLength(0);
+
+            // Multi-email burst with mixed bulk + 2 real human emails -> exactly 1 triage call & 1 notice.
+            const mixed = await agent.onEmailBatch({
+                accountId: 'em1',
+                accountName: 'Work',
+                items: [
+                    { source: 'email', from: 'service@promo.cn', subject: '会员福利', text: '点此取消订阅' },
+                    { source: 'email', from: 'amy@x.com', subject: 'Dinner?', text: 'Free tonight?' },
+                    { source: 'email', from: 'bob@x.com', subject: 'Q4 plan', text: 'Please check the doc.' },
+                ],
+            });
+            expect(mixed).not.toBeNull();
+            expect(smallCalls).toHaveLength(1);
+            expect(smallCalls[0]).toContain('Batch of 2 new emails (1 automated filtered):');
+            expect(posted).toHaveLength(1);
+            expect(posted[0].text).toContain('收到 2 封重要邮件');
+
+            // Routing email off -> skipped cleanly.
+            agent.updateSettings({ routing: { ...agent.settings().routing, email: false } });
+            const off = await agent.onEmailBatch({
+                accountId: 'em1',
+                accountName: 'Work',
+                items: [{ source: 'email', from: 'carol@x.com', subject: 'Hi', text: 'Hello' }],
+            });
+            expect(off).toBeNull();
+            expect(smallCalls).toHaveLength(1);
         });
     });
 });

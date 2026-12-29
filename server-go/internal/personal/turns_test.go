@@ -974,3 +974,81 @@ func TestReportGoesToTheAskingThread(t *testing.T) {
 		t.Fatal(jsonx.MarshalString(got), h.notices)
 	}
 }
+
+type captureSmallHost struct {
+	textHost
+	prompts *[]string
+	reply   string
+}
+
+func (h captureSmallHost) SmallText(_ context.Context, _, prompt, _ string) string {
+	*h.prompts = append(*h.prompts, prompt)
+	return h.reply
+}
+
+func TestOnEmailBatchAndNodeOp(t *testing.T) {
+	a, h, _ := newTurnAgent(t, `{"settings":{"threadId":"main","reportResults":true,"routing":{"email":true,"autoHandle":true}}}`)
+	var smallPrompts []string
+	a.host = captureSmallHost{
+		textHost: textHost{h},
+		prompts:  &smallPrompts,
+		reply:    `{"action":"notify","interrupt":false,"summary":"收到 2 封重要邮件","reason":"batch"}`,
+	}
+	ctx := context.Background()
+
+	// All bulk Chinese system notices / promos: dropped before triage.
+	run, dec, err := a.OnEmailBatch(ctx, EmailBatch{
+		AccountID:   "em1",
+		AccountName: "QQ",
+		Items: []InboundMessage{
+			{Source: "email", From: "admin@qq.com", Subject: "QQ邮箱提醒", Text: "系统自动发送，请勿回复"},
+			{Source: "email", From: "qzone@qq.com", Subject: "空间动态", Text: "点此退订"},
+		},
+	})
+	if err != nil || run != nil || dec != nil || len(smallPrompts) != 0 || len(h.notices) != 0 {
+		t.Fatalf("bulk-only batch should not triage: run=%v dec=%v err=%v prompts=%d notices=%v", run, dec, err, len(smallPrompts), h.notices)
+	}
+
+	// Mixed burst over Node bridge op onEmailBatch: filters bulk and merges 2 real emails into 1 triage call.
+	s := &Service{Agent: a}
+	w := httptest.NewRecorder()
+	body := `{"op":"onEmailBatch","accountId":"em1","accountName":"Work","items":[` +
+		`{"source":"email","from":"service@promo.cn","subject":"会员活动","text":"点击取消订阅"},` +
+		`{"source":"email","from":"amy@x.com","subject":"Dinner?","text":"Free tonight?"},` +
+		`{"source":"email","from":"bob@x.com","subject":"Q4 plan","text":"Please review."}` +
+		`]}`
+	s.ServeNode(w, httptest.NewRequest("POST", NodeBridgePath, strings.NewReader(body)))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"kind":"inbound"`) || !strings.Contains(w.Body.String(), `"action":"notify"`) {
+		t.Fatalf("ServeNode onEmailBatch: code=%d body=%s", w.Code, w.Body.String())
+	}
+	if len(smallPrompts) != 1 || !strings.Contains(smallPrompts[0], "Batch of 2 new emails (1 automated filtered):") {
+		t.Fatalf("expected 1 coalesced triage prompt, got %d: %v", len(smallPrompts), smallPrompts)
+	}
+	if len(h.notices) != 1 || !strings.Contains(h.notices[0], "收到 2 封重要邮件") {
+		t.Fatalf("expected 1 notice in main thread, got %v", h.notices)
+	}
+
+	// All-bulk via ServeNode returns {"result":null}.
+	w2 := httptest.NewRecorder()
+	s.ServeNode(w2, httptest.NewRequest("POST", NodeBridgePath, strings.NewReader(`{"op":"onEmailBatch","accountId":"em1","items":[{"from":"notice@163.com","subject":"系统通知","text":"自动发送"}]}`)))
+	if w2.Code != 200 || strings.TrimSpace(w2.Body.String()) != `{"result":null}` {
+		t.Fatalf("ServeNode bulk-only: code=%d body=%s", w2.Code, w2.Body.String())
+	}
+
+	// Rate-limit fallback still blocks Chinese system mail while keeping normal human mail.
+	a.mu.Lock()
+	now := a.now()
+	a.turns.inboundTimes = make([]time.Time, inboundPerHour)
+	for i := range a.turns.inboundTimes {
+		a.turns.inboundTimes[i] = now
+	}
+	a.mu.Unlock()
+	_, dBulk, err := a.Inbound(ctx, InboundMessage{Source: "email", From: "admin@qq.com", Subject: "安全提醒", Text: "本邮件由系统自动发送，请勿回复"})
+	if err != nil || sv(dBulk, "action") != "ignore" {
+		t.Fatalf("flooded Chinese bulk should ignore: err=%v dec=%s", err, jsonx.MarshalString(dBulk))
+	}
+	_, dHuman, err := a.Inbound(ctx, InboundMessage{Source: "email", From: "carol@company.com", Subject: "明天评审", Text: "明天下午两点见"})
+	if err != nil || sv(dHuman, "action") != "notify" {
+		t.Fatalf("flooded human mail should notify: err=%v dec=%s", err, jsonx.MarshalString(dHuman))
+	}
+}

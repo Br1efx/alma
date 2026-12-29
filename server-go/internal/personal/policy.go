@@ -8,6 +8,7 @@
 package personal
 
 import (
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -895,7 +896,173 @@ func ParseTriage(text string, candidates []TriageCandidate, autoHandle bool) (Tr
 	return d, true
 }
 
-var bulkRE = lazyre.New(`(?i)(no-?reply|newsletter|notifications?@|mailer-daemon|marketing|digest|unsubscribe)`)
+// EmailBatch is one account's sync batch of newly arrived emails.
+type EmailBatch struct {
+	AccountID   string
+	AccountName string
+	Items       []InboundMessage
+}
+
+// MaxEmailBatchItems is MAX_EMAIL_BATCH_ITEMS: the most recent non-bulk emails
+// expanded into one merged triage digest.
+const MaxEmailBatchItems = 10
+
+var (
+	bulkEnRE   = lazyre.New(`(?i)(no[-_]?reply|do[-_]?not[-_]?reply|donotreply|newsletter|notifications?@|mailer-daemon|marketing|digest|unsubscribe)`)
+	bulkFromRE = lazyre.New(`(?i)(?:^|[\s<"'(\[])(?:(?:system|service|notice|notify|postmaster|qzone|edm|promo|promotions?)@|(?:admin|10000)@qq\.com(?:$|[\s>"')\],;]))`)
+	bulkZhRE   = lazyre.New(`(退订|取消订阅|不想再收到|不再接收(?:此类)?邮件|拒收此类邮件|自动发送|自动发出|系统自动|请勿回复|请勿直接回复|请不要回复|无需回复|系统邮件|(?:^|[\s"'【\[（(])系统通知)`)
+)
+
+// IsBulkInbound is isBulkInbound: automated, system or marketing mail that
+// fallback triage and email batching should filter out.
+func IsBulkInbound(m InboundMessage) bool {
+	if bulkFromRE.MatchString(m.From) {
+		return true
+	}
+	tail := sliceTailUTF16(m.Text, 600)
+	if bulkEnRE.MatchString(m.From + " " + tail) {
+		return true
+	}
+	head := sliceUTF16(m.Text, 400)
+	return bulkZhRE.MatchString(m.From + "\n" + m.Subject + "\n" + head + "\n" + tail)
+}
+
+// CoalesceEmailBatch is coalesceEmailBatch: filter automated/bulk mail out of
+// an email sync batch and coalesce multi-email bursts into one triage message.
+// A single non-bulk human email passes through verbatim so conversation routing
+// and full context stay intact.
+func CoalesceEmailBatch(items []InboundMessage, accountName string) (InboundMessage, bool) {
+	return coalesceEmailBatchMax(items, accountName, MaxEmailBatchItems)
+}
+
+func coalesceEmailBatchMax(items []InboundMessage, accountName string, maxItems int) (InboundMessage, bool) {
+	var valid []InboundMessage
+	for _, m := range items {
+		if jsonx.TrimJS(m.Text) != "" || jsonx.TrimJS(m.Subject) != "" {
+			valid = append(valid, m)
+		}
+	}
+	if len(valid) == 0 {
+		return InboundMessage{}, false
+	}
+	var kept []InboundMessage
+	for _, m := range valid {
+		if !IsBulkInbound(m) {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		return InboundMessage{}, false
+	}
+	if len(kept) == 1 {
+		out := kept[0]
+		if out.Source == "" {
+			out.Source = "email"
+		}
+		return out, true
+	}
+	filteredCount := len(valid) - len(kept)
+	if maxItems <= 0 {
+		maxItems = MaxEmailBatchItems
+	}
+	shown := kept
+	if len(kept) > maxItems {
+		shown = kept[len(kept)-maxItems:]
+	}
+	omitted := len(kept) - len(shown)
+
+	firstFrom := jsonx.TrimJS(kept[0].From)
+	sameFrom := firstFrom != ""
+	for _, m := range kept[1:] {
+		if !sameFrom {
+			break
+		}
+		if !strings.EqualFold(jsonx.TrimJS(m.From), firstFrom) {
+			sameFrom = false
+		}
+	}
+	firstNormSubj := NormalizeSubject(kept[0].Subject)
+	sameThread := sameFrom && firstNormSubj != ""
+	for _, m := range kept[1:] {
+		if !sameThread {
+			break
+		}
+		if NormalizeSubject(m.Subject) != firstNormSubj {
+			sameThread = false
+		}
+	}
+
+	acct := jsonx.TrimJS(accountName)
+	from := acct
+	if sameFrom {
+		from = firstFrom
+	}
+	subject := strconv.Itoa(len(kept)) + " new emails"
+	if sameThread {
+		subject = jsonx.TrimJS(kept[0].Subject)
+	}
+	self := ""
+	for _, m := range kept {
+		if s := jsonx.TrimJS(m.Self); s != "" {
+			self = s
+			break
+		}
+	}
+
+	var notes []string
+	if omitted > 0 {
+		notes = append(notes, "showing latest "+strconv.Itoa(len(shown))+", "+strconv.Itoa(omitted)+" earlier omitted")
+	}
+	if filteredCount > 0 {
+		notes = append(notes, strconv.Itoa(filteredCount)+" automated filtered")
+	}
+	header := "Batch of " + strconv.Itoa(len(kept)) + " new emails"
+	if len(notes) > 0 {
+		header += " (" + strings.Join(notes, "; ") + ")"
+	}
+	header += ":"
+
+	lines := make([]string, 0, 1+len(shown)*2)
+	lines = append(lines, header)
+	for i, m := range shown {
+		sender := jsonx.TrimJS(m.From)
+		if sender == "" {
+			sender = "(unknown sender)"
+		}
+		subj := jsonx.TrimJS(m.Subject)
+		if subj == "" {
+			subj = "(no subject)"
+		}
+		lines = append(lines, strconv.Itoa(i+1)+". "+sender+" — "+subj)
+		if preview := ConclusionOf(m.Text, 160); preview != "" {
+			lines = append(lines, "   "+preview)
+		}
+	}
+
+	threadKey := ""
+	if !sameThread {
+		var sigParts []string
+		for i := 0; i < len(shown) && i < 3; i++ {
+			p := NormalizeSubject(shown[i].Subject)
+			if p == "" {
+				p = strings.ToLower(jsonx.TrimJS(shown[i].From))
+			}
+			if p != "" {
+				sigParts = append(sigParts, p)
+			}
+		}
+		threadKey = Clip("batch:"+strings.ToLower(acct)+":"+strconv.Itoa(len(kept))+":"+strings.Join(sigParts, "|"), 120)
+	}
+
+	return InboundMessage{
+		Source:    "email",
+		From:      from,
+		Self:      self,
+		Subject:   subject,
+		ThreadKey: threadKey,
+		Text:      strings.Join(lines, "\n"),
+	}, true
+}
 
 // FallbackTriage is fallbackTriage: without a model.
 func FallbackTriage(m InboundMessage) TriageDecision {
@@ -906,7 +1073,7 @@ func FallbackTriage(m InboundMessage) TriageDecision {
 		}
 		return TriageDecision{Action: "ignore", Summary: Clip(s, 200), Reason: "already shown on the Mac"}
 	}
-	if bulkRE.MatchString(m.From + " " + sliceTailUTF16(m.Text, 600)) {
+	if IsBulkInbound(m) {
 		s := m.Subject
 		if s == "" {
 			s = ConclusionOf(m.Text, 160)

@@ -33,6 +33,7 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import {
     type ActionCategory,
+    type EmailBatch,
     type InboundMessage,
     type PersonalSettings,
     type TriageCandidate,
@@ -42,6 +43,7 @@ import {
     buildRoutineDigestPrompt,
     buildTriagePrompt,
     classifyToolCall,
+    coalesceEmailBatch,
     codingCommandKind,
     codingWorkBlockText,
     DIRECT_CODING_MARKER,
@@ -1580,6 +1582,15 @@ export class PersonalAgent implements PersonalAgentApi {
         if (!workThread) this.finishRun(run, 'done', summary, undefined, false);
         this.changed();
         return { run, decision };
+    }
+
+    /** One account's sync batch of newly arrived emails (Settings → Route email). */
+    async onEmailBatch(batch: EmailBatch): Promise<{ run: BackgroundRun; decision: TriageDecision } | null> {
+        const s = this.settings();
+        if (!s.routing.email || !this.mainThreadId()) return null;
+        const msg = coalesceEmailBatch(batch.items, { accountName: batch.accountName });
+        if (!msg) return null;
+        return this.inbound(msg);
     }
 
     /** One app's new Mac notifications, from the watcher (Settings → Route Mac notifications). */

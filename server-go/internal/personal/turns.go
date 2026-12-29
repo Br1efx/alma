@@ -1797,6 +1797,22 @@ func (a *Agent) appThreadsLocked(ctx context.Context, m InboundMessage) []Triage
 	return out
 }
 
+// OnEmailBatch is onEmailBatch: filter automated bulk mail and coalesce
+// multi-email sync bursts into a single triage pass.
+func (a *Agent) OnEmailBatch(ctx context.Context, b EmailBatch) (*jsonx.Object, *jsonx.Object, error) {
+	a.mu.Lock()
+	ok := a.settingsLocked().Routing.Email && a.mainThreadIDLocked(ctx) != ""
+	a.mu.Unlock()
+	if !ok {
+		return nil, nil, nil
+	}
+	msg, has := CoalesceEmailBatch(b.Items, b.AccountName)
+	if !has {
+		return nil, nil, nil
+	}
+	return a.Inbound(ctx, msg)
+}
+
 // NotificationBatch is one app's new Mac notifications, from the watcher.
 type NotificationBatch struct {
 	BundleID, App, Subject, Text, ThreadKey string
