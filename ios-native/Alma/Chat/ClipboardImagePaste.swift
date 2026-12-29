@@ -33,6 +33,18 @@ enum PastedImage: Sendable {
             return AttachmentImage.jpeg(from: image)
         }
     }
+
+    /// Encodes one JPEG for normal images or overlapping slices for tall
+    /// scrolling screenshots, matching `ComposerView`'s photo picker.
+    func attachmentJPEGs() -> [Data]? {
+        switch self {
+        case .data(let data):
+            if let parts = AttachmentImage.jpegs(from: data) { return parts }
+            return UIImage(data: data).flatMap { AttachmentImage.jpegs(from: $0) }
+        case .image(let image):
+            return AttachmentImage.jpegs(from: image)
+        }
+    }
 }
 
 enum ClipboardImagePaste {

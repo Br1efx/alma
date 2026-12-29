@@ -137,11 +137,24 @@ struct ComposerView: View {
 
     struct ComposerAttachment: Identifiable {
         enum Kind { case image(UIImage), file(bytes: Int) }
+        struct Slice: Equatable, Sendable {
+            let dataURL: String
+            let mediaType: String
+            let filename: String
+        }
         let id = UUID()
         let kind: Kind
         let dataURL: String
         let mediaType: String
         let filename: String
+        var slices: [Slice] = []
+
+        var outgoingFiles: [(mediaType: String, dataURL: String, filename: String)] {
+            if slices.isEmpty {
+                return [(mediaType: mediaType, dataURL: dataURL, filename: filename)]
+            }
+            return slices.map { (mediaType: $0.mediaType, dataURL: $0.dataURL, filename: $0.filename) }
+        }
     }
 
     /// A file of an unsent message, back in the composer.
@@ -151,6 +164,28 @@ struct ComposerView: View {
             return ComposerAttachment(kind: .image(image), dataURL: f.dataURL, mediaType: f.mediaType, filename: f.filename)
         }
         return ComposerAttachment(kind: .file(bytes: bytes?.count ?? 0), dataURL: f.dataURL, mediaType: f.mediaType, filename: f.filename)
+    }
+
+    /// Folds an unsent message's files back into composer chips: consecutive
+    /// `<base> (1 of N)...(N of N)` slices become one chip again.
+    static func attachments(from files: [ThreadModel.ComposerFile]) -> [ComposerAttachment] {
+        var out: [ComposerAttachment] = []
+        var i = 0
+        while i < files.count {
+            if let n = AttachmentImage.slicedRunLength(files, at: i, filename: \.filename, mediaType: \.mediaType) {
+                let run = files[i..<(i + n)]
+                let first = files[i]
+                let slices = run.map { ComposerAttachment.Slice(dataURL: $0.dataURL, mediaType: $0.mediaType, filename: $0.filename) }
+                let bytes = first.dataURL.firstIndex(of: ",").flatMap { Data(base64Encoded: String(first.dataURL[first.dataURL.index(after: $0)...])) }
+                let kind: ComposerAttachment.Kind = (bytes.flatMap(UIImage.init(data:))).map { .image($0) } ?? .file(bytes: bytes?.count ?? 0)
+                out.append(ComposerAttachment(kind: kind, dataURL: first.dataURL, mediaType: first.mediaType, filename: first.filename, slices: slices))
+                i += n
+                continue
+            }
+            out.append(attachment(files[i]))
+            i += 1
+        }
+        return out
     }
 
     /// Unsent attachments per thread, beside the text ComposerDrafts keeps,
@@ -882,7 +917,7 @@ struct ComposerView: View {
             Task {
                 for item in items {
                     if VideoExport.isVideo(item) { await addVideo(item); continue }
-                    if let data = try? await item.loadTransferable(type: Data.self) { await addImage { AttachmentImage.jpeg(from: data) } }
+                    if let data = try? await item.loadTransferable(type: Data.self) { await addImage { AttachmentImage.jpegs(from: data) } }
                 }
                 pickerItems = []
             }
@@ -891,7 +926,7 @@ struct ComposerView: View {
             if case .success(let urls) = result { Task { for url in urls { await add(fileAt: url) } } }
         }
         .fullScreenCover(isPresented: $showCamera) {
-            CameraPicker { ui in if let ui { Task { await addImage { AttachmentImage.jpeg(from: ui) } } } }.ignoresSafeArea()
+            CameraPicker { ui in if let ui { Task { await addImage { AttachmentImage.jpegs(from: ui) } } } }.ignoresSafeArea()
         }
         .computerCover(item: $desktop) { live in
             ComputerSheet(live: live) { desktop = nil }
@@ -940,7 +975,7 @@ struct ComposerView: View {
                 tokens += refs
                 replaceDraft(plain + "\n" + text)
             }
-            attachments = refill.files.map(Self.attachment) + attachments
+            attachments = Self.attachments(from: refill.files) + attachments
             requestFocus()
         }
         .onChange(of: model.replyFocusToken) { _, _ in
@@ -1043,19 +1078,39 @@ struct ComposerView: View {
 
     /// Shrinks and encodes off the main thread: a full-size photo used to be
     /// decoded, redrawn and base64'd on it, which froze the composer.
-    private func addImage(_ make: @escaping @Sendable () -> Data?) async {
-        let encoded = await Task.detached(priority: .userInitiated) { () -> (Data, String)? in
-            guard let jpeg = make() else { return nil }
-            return (jpeg, "data:image/jpeg;base64," + jpeg.base64EncodedString())
+    /// Tall scrolling screenshots are split into overlapping slices matching
+    /// the desktop app (`d1_image_slices.go`) while staying one chip here.
+    private func addImage(filename: String? = nil, _ make: @escaping @Sendable () -> [Data]?) async {
+        let encoded = await Task.detached(priority: .userInitiated) { () -> [(data: Data, dataURL: String)]? in
+            guard let parts = make(), !parts.isEmpty else { return nil }
+            return parts.map { ($0, "data:image/jpeg;base64," + $0.base64EncodedString()) }
         }.value
-        guard let (jpeg, dataURL) = encoded, let preview = UIImage(data: jpeg) else {
+        guard let parts = encoded, let first = parts.first, let preview = UIImage(data: first.data) else {
             attachError = String(localized: "The photo couldn't be read.")
             return
         }
-        Log.view.debug("attached photo \(Int(preview.size.width * preview.scale))×\(Int(preview.size.height * preview.scale)) \(jpeg.count) bytes")
+        let totalBytes = parts.reduce(0) { $0 + $1.data.count }
+        Log.view.debug("attached photo \(Int(preview.size.width * preview.scale))×\(Int(preview.size.height * preview.scale)) \(parts.count) part(s) \(totalBytes) bytes")
         Haptics.selection()
         let n = attachments.count + 1
-        attachments.append(ComposerAttachment(kind: .image(preview), dataURL: dataURL, mediaType: "image/jpeg", filename: "photo-\(n).jpg"))
+        let baseName = filename ?? "photo-\(n).jpg"
+        let slices: [ComposerAttachment.Slice] = parts.count > 1
+            ? parts.enumerated().map { i, part in
+                ComposerAttachment.Slice(
+                    dataURL: part.dataURL,
+                    mediaType: "image/jpeg",
+                    filename: AttachmentImage.sliceName(baseName, index: i, count: parts.count)
+                )
+            }
+            : []
+        let displayName = parts.count > 1 ? baseName : "photo-\(n).jpg"
+        attachments.append(ComposerAttachment(
+            kind: .image(preview),
+            dataURL: first.dataURL,
+            mediaType: "image/jpeg",
+            filename: displayName,
+            slices: slices
+        ))
     }
 
     /// A video rides in the message itself, so it goes small: 540p, and
@@ -1095,7 +1150,7 @@ struct ComposerView: View {
         let type = UTType(filenameExtension: (filename as NSString).pathExtension)
         let mime = type?.preferredMIMEType ?? (type?.conforms(to: .text) == true ? "text/plain" : "application/octet-stream")
         if mime.hasPrefix("image/"), AttachmentImage.isDecodable(data) {
-            await addImage { AttachmentImage.jpeg(from: data) }
+            await addImage(filename: filename) { AttachmentImage.jpegs(from: data) }
             return
         }
         // 20 MB of base64 is long enough to feel on the main thread.
@@ -1117,7 +1172,7 @@ struct ComposerView: View {
             return
         }
         for payload in payloads.prefix(8) {
-            Task { await addImage { payload.attachmentJPEG() } }
+            Task { await addImage { payload.attachmentJPEGs() } }
         }
     }
 
@@ -1169,7 +1224,7 @@ struct ComposerView: View {
                             attachError = String(localized: "The photo couldn't be read.")
                             return
                         }
-                        await addImage { AttachmentImage.jpeg(from: data) }
+                        await addImage { AttachmentImage.jpegs(from: data) }
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
@@ -1289,7 +1344,7 @@ struct ComposerView: View {
     private func queueDraft() {
         guard canSend else { return }
         let t = ComposerReferences.materialize(text.trimmingCharacters(in: .whitespacesAndNewlines), tokens: tokens)
-        let files = attachments.map { (mediaType: $0.mediaType, dataURL: $0.dataURL, filename: $0.filename) }
+        let files = attachments.flatMap(\.outgoingFiles)
         TextComposition.endComposition()
         ComposerHistory.alma.add(text, box: model.threadId)
         text = ""
@@ -1341,7 +1396,7 @@ struct ComposerView: View {
         if voice == nil, model.editing == nil, attachments.isEmpty, sideChatDoor != nil || model.side != nil, let question = SideChat.command(t) {
             return startSideChat(question)
         }
-        let files = attachments.map { (mediaType: $0.mediaType, dataURL: $0.dataURL, filename: $0.filename) }
+        let files = attachments.flatMap(\.outgoingFiles)
         let wasEditing = model.editing != nil
         let reply = model.takeReply()
         // A third-party keyboard's voice input (Doubao) leaves its words
@@ -2123,10 +2178,128 @@ private struct AttachmentThumb: View {
 }
 
 /// Photos leave the phone at most 1600 px on the long side, as JPEG.
+/// Long scrolling screenshots (aspect ratio > 2.5 and long side > 2048 px,
+/// or > 4000 px when wider than tall) are sliced into up to 8 overlapping
+/// 1024×1536 JPEG (q90) parts matching desktop's `d1_image_slices.go` so
+/// small text stays legible and `gallery/joined.go` stitches them back in chat.
 /// Sizes are in pixels: a UIGraphicsImageRenderer left at the screen scale
 /// turned "1600" into 4800 px and multi-megabyte uploads.
 enum AttachmentImage {
     static let maxPixels = 1600
+    static let sliceBox = 1024
+    static let sliceAspect = 2.5
+    static let sliceLong = 1536
+    static let sliceOver = 64
+    static let sliceMax = 8
+    static let sliceWhole = 2048
+    static let sliceWide = 4000
+    static let sliceJPEGQuality: CGFloat = 0.9
+
+    struct SlicePlan: Equatable, Sendable {
+        let sx: Double
+        let sy: Double
+        let sw: Double
+        let sh: Double
+        let width: Int
+        let height: Int
+    }
+
+    static func jsRound(_ v: Double) -> Int {
+        Int(floor(v + 0.5))
+    }
+
+    /// Port of desktop's `d1PlanImageSlices` (`desktop-native/internal/app/d1_image_slices.go`).
+    /// Returns 1 element for normal images (which keep the 1600 px whole-image path)
+    /// and 2…8 overlapping slices for tall screenshots or wide panoramas.
+    static func planSlices(width: Int, height: Int) -> [SlicePlan] {
+        let w = Double(width), h = Double(height)
+        let long = max(w, h), short = min(w, h)
+        guard short > 0 else { return [] }
+        let vertical = h >= w
+        func whole(_ scale: Double) -> [SlicePlan] {
+            [SlicePlan(sx: 0, sy: 0, sw: w, sh: h,
+                       width: max(1, jsRound(w * scale)),
+                       height: max(1, jsRound(h * scale)))]
+        }
+        let most = Double(vertical ? sliceWhole : sliceWide)
+        let fit = min(1.0, Double(maxPixels) / long)
+        if long / short <= sliceAspect || long <= most {
+            return whole(fit)
+        }
+        let step = Double(sliceLong - sliceOver)
+        var scale = min(1.0, Double(sliceBox) / short)
+        let maxDrawnLong = Double(sliceLong) + step * Double(sliceMax - 1)
+        if long * scale > maxDrawnLong {
+            scale = maxDrawnLong / long
+        }
+        let drawnLong = min(maxDrawnLong, long * scale)
+        if drawnLong <= Double(sliceLong) {
+            return whole(scale)
+        }
+        let count = min(sliceMax, Int(ceil((drawnLong - Double(sliceOver)) / step)))
+        let drawnShort = max(1, jsRound(short * scale))
+        var out: [SlicePlan] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            let start = Double(i) * (drawnLong - Double(sliceLong)) / Double(count - 1)
+            let from = start / scale
+            let span = Double(sliceLong) / scale
+            if vertical {
+                out.append(SlicePlan(sx: 0, sy: from, sw: w, sh: span, width: drawnShort, height: sliceLong))
+            } else {
+                out.append(SlicePlan(sx: from, sy: 0, sw: span, sh: h, width: sliceLong, height: drawnShort))
+            }
+        }
+        return out
+    }
+
+    static func sliceCropRect(_ slice: SlicePlan, sourceWidth: Int, sourceHeight: Int, decodedWidth: Int, decodedHeight: Int) -> CGRect {
+        let kx = Double(decodedWidth) / Double(sourceWidth)
+        let ky = Double(decodedHeight) / Double(sourceHeight)
+        let x0 = max(0, min(decodedWidth - 1, jsRound(slice.sx * kx)))
+        let y0 = max(0, min(decodedHeight - 1, jsRound(slice.sy * ky)))
+        let x1 = min(decodedWidth, x0 + max(1, jsRound(slice.sw * kx)))
+        let y1 = min(decodedHeight, y0 + max(1, jsRound(slice.sh * ky)))
+        return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+    }
+
+    /// Matches desktop's `d1SliceName`: `"<base> (i of n).jpg"` (or `.png`),
+    /// which `MessagePicture` and `server-go/internal/gallery/joined.go` stitch back into one image.
+    static func sliceName(_ name: String, index: Int, count: Int, mediaType: String = "image/jpeg") -> String {
+        let slash = name.lastIndex(of: "/")
+        let searchStart = slash.map { name.index(after: $0) } ?? name.startIndex
+        let base: String
+        if let dot = name[searchStart...].lastIndex(of: ".") {
+            base = String(name[..<dot])
+        } else {
+            base = name
+        }
+        let stem = base.isEmpty ? "image" : base
+        let ext = mediaType == "image/png" ? "png" : "jpg"
+        return "\(stem) (\(index + 1) of \(count)).\(ext)"
+    }
+
+    static func parseSliceName(_ name: String) -> (base: String, index: Int, count: Int)? {
+        guard name.hasSuffix(").jpg") || name.hasSuffix(").png"),
+              let open = name.range(of: " (", options: .backwards) else { return nil }
+        let words = name[open.upperBound...].dropLast(5).split(separator: " ", omittingEmptySubsequences: false)
+        guard words.count == 3, words[1] == "of", let i = Int(words[0]), let n = Int(words[2]) else { return nil }
+        return (String(name[..<open.lowerBound]), i, n)
+    }
+
+    /// Length of a complete consecutive `(1 of N)...(N of N)` image slice run starting at `start`.
+    static func slicedRunLength<T>(_ items: [T], at start: Int, filename: (T) -> String, mediaType: (T) -> String) -> Int? {
+        guard start < items.count, mediaType(items[start]).hasPrefix("image/"),
+              let first = parseSliceName(filename(items[start])),
+              first.index == 1, (2...sliceMax).contains(first.count),
+              start + first.count <= items.count else { return nil }
+        for j in 1..<first.count {
+            guard mediaType(items[start + j]).hasPrefix("image/"),
+                  let part = parseSliceName(filename(items[start + j])),
+                  part.base == first.base, part.index == j + 1, part.count == first.count else { return nil }
+        }
+        return first.count
+    }
 
     static func isDecodable(_ data: Data) -> Bool {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
@@ -2158,6 +2331,98 @@ enum AttachmentImage {
         return UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: 0.85) { _ in
             image.draw(in: CGRect(origin: .zero, size: target))
         }
+    }
+
+    /// Encodes a normal photo via `jpeg(from:)` (unchanged), or cuts a tall/wide
+    /// image into overlapping `planSlices` JPEG (q90) parts.
+    static func jpegs(from data: Data) -> [Data]? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let rawW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let rawH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              rawW > 0, rawH > 0 else {
+            return jpeg(from: data).map { [$0] }
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        let rotated = (5...8).contains(orientation)
+        let uprightW = rotated ? rawH : rawW
+        let uprightH = rotated ? rawW : rawH
+        let plan = planSlices(width: uprightW, height: uprightH)
+        if plan.count <= 1 {
+            return jpeg(from: data).map { [$0] }
+        }
+        let vertical = uprightH >= uprightW
+        let scale = vertical ? Double(sliceLong) / plan[0].sh : Double(sliceLong) / plan[0].sw
+        let cg: CGImage
+        if scale < 1.0 || orientation != 1 {
+            let maxPixel = max(1, jsRound(Double(max(uprightW, uprightH)) * scale))
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+            cg = thumb
+        } else {
+            guard let full = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            cg = full
+        }
+        return encodeSlices(cg: cg, sourceWidth: uprightW, sourceHeight: uprightH, plan: plan)
+    }
+
+    /// Encodes a decoded UIImage, slicing tall/wide images the same way as `jpegs(from: Data)`.
+    static func jpegs(from image: UIImage) -> [Data]? {
+        let w = jsRound(Double(image.size.width * image.scale))
+        let h = jsRound(Double(image.size.height * image.scale))
+        guard w > 0, h > 0 else { return nil }
+        let plan = planSlices(width: w, height: h)
+        if plan.count <= 1 {
+            return jpeg(from: image).map { [$0] }
+        }
+        if image.imageOrientation == .up, let cg = image.cgImage {
+            return encodeSlices(cg: cg, sourceWidth: w, sourceHeight: h, plan: plan)
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return plan.map { slice in
+            let target = CGSize(width: max(1, slice.width), height: max(1, slice.height))
+            let scaleX = target.width / CGFloat(slice.sw)
+            let scaleY = target.height / CGFloat(slice.sh)
+            let drawRect = CGRect(
+                x: -CGFloat(slice.sx) * scaleX,
+                y: -CGFloat(slice.sy) * scaleY,
+                width: CGFloat(w) * scaleX,
+                height: CGFloat(h) * scaleY
+            )
+            return UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: sliceJPEGQuality) { ctx in
+                ctx.cgContext.setFillColor(CGColor(gray: 1, alpha: 1))
+                ctx.fill(CGRect(origin: .zero, size: target))
+                image.draw(in: drawRect)
+            }
+        }
+    }
+
+    private static func encodeSlices(cg: CGImage, sourceWidth: Int, sourceHeight: Int, plan: [SlicePlan]) -> [Data]? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        var out: [Data] = []
+        out.reserveCapacity(plan.count)
+        for slice in plan {
+            let cropRect = sliceCropRect(slice, sourceWidth: sourceWidth, sourceHeight: sourceHeight,
+                                         decodedWidth: cg.width, decodedHeight: cg.height)
+            guard let cropped = cg.cropping(to: cropRect) else { return nil }
+            let target = CGSize(width: max(1, slice.width), height: max(1, slice.height))
+            let bytes = UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: sliceJPEGQuality) { ctx in
+                ctx.cgContext.setFillColor(CGColor(gray: 1, alpha: 1))
+                ctx.fill(CGRect(origin: .zero, size: target))
+                UIImage(cgImage: cropped).draw(in: CGRect(origin: .zero, size: target))
+            }
+            out.append(bytes)
+        }
+        return out
     }
 }
 

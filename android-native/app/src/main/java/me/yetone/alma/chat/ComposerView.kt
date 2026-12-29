@@ -19,7 +19,10 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.Rect
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -179,6 +182,8 @@ import androidx.compose.ui.input.key.type
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -189,6 +194,7 @@ class ComposerAttachment(
     val dataURL: String,
     val mediaType: String,
     val filename: String,
+    val slices: List<FileAttachment> = emptyList(),
 ) {
     sealed class Kind {
         /** [bitmap] is the small one the chip shows; null while it is being made.
@@ -199,6 +205,9 @@ class ComposerAttachment(
         class File(val bytes: Int) : Kind()
     }
     val id: String = UUID.randomUUID().toString()
+
+    fun outgoingFiles(): List<FileAttachment> =
+        if (slices.isNotEmpty()) slices else listOf(FileAttachment(mediaType, dataURL, filename))
 }
 
 /**
@@ -490,22 +499,38 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
 
     // Shrinks and encodes off the main thread: a full-size photo decoded,
     // redrawn and base64'd on it would freeze the composer.
-    fun addImage(make: () -> ByteArray?) {
+    // Tall scrolling screenshots are split into overlapping slices matching
+    // desktop (`d1_image_slices.go`) while staying one chip here.
+    fun addImage(filename: String? = null, make: () -> List<ByteArray>?) {
         scope.launch {
             val encoded = withContext(Dispatchers.Default) {
-                val jpeg = runCatching { make() }.getOrNull() ?: return@withContext null
-                val preview = AttachmentImage.chip(jpeg) ?: return@withContext null
-                Triple(jpeg, "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP), preview)
+                val parts = runCatching { make() }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@withContext null
+                val preview = AttachmentImage.chip(parts.first()) ?: return@withContext null
+                val urls = parts.map { "data:image/jpeg;base64," + Base64.encodeToString(it, Base64.NO_WRAP) }
+                Triple(parts.sumOf { it.size }, urls, preview)
             }
             if (encoded == null) {
                 attachError = "The photo couldn't be read."
                 return@launch
             }
-            val (jpeg, dataURL, preview) = encoded
-            Log.view.debug("attached photo ${jpeg.size} bytes")
+            val (totalBytes, urls, preview) = encoded
+            Log.view.debug("attached photo ${urls.size} part(s) $totalBytes bytes")
             Haptics.selection()
             val n = attachments.size + 1
-            attachments = attachments + ComposerAttachment(ComposerAttachment.Kind.Image(preview), dataURL, "image/jpeg", "photo-$n.jpg")
+            val baseName = filename ?: "photo-$n.jpg"
+            val slices = if (urls.size > 1) {
+                urls.mapIndexed { i, url ->
+                    FileAttachment("image/jpeg", url, AttachmentImage.sliceName(baseName, i, urls.size))
+                }
+            } else emptyList()
+            val displayName = if (urls.size > 1) baseName else "photo-$n.jpg"
+            attachments = attachments + ComposerAttachment(
+                ComposerAttachment.Kind.Image(preview),
+                urls.first(),
+                "image/jpeg",
+                displayName,
+                slices,
+            )
         }
     }
 
@@ -516,7 +541,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
         }
         val mime = AttachmentImage.mimeType(filename)
         if (mime.startsWith("image/") && AttachmentImage.isDecodable(data)) {
-            addImage { AttachmentImage.jpeg(data) }
+            addImage(filename = filename) { AttachmentImage.jpegs(data) }
             return
         }
         // 20 MB of base64 is long enough to feel on the main thread.
@@ -565,7 +590,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     fun addImageUri(uri: Uri) {
         addImage {
             val data = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@addImage null
-            AttachmentImage.jpeg(data)
+            AttachmentImage.jpegs(data)
         }
     }
 
@@ -592,7 +617,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
             attachError = "This model can't read images."
             return@rememberUpdatedState
         }
-        for (bytes in images) addImage { AttachmentImage.jpeg(bytes) }
+        for (bytes in images) addImage { AttachmentImage.jpegs(bytes) }
     }
     val imageReceiver = remember(context) {
         ClipboardImagePaste.receiveContentListener(context) { images ->
@@ -787,7 +812,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
             val question = if (sideChatDoor != null || model.side != null) SideChat.command(t) else null
             if (question != null) return startSideChat(question)
         }
-        val files = attachments.map { FileAttachment(it.mediaType, it.dataURL, it.filename) }
+        val files = attachments.flatMap { it.outgoingFiles() }
         val wasEditing = model.editing != null
         // Typed words fly to their bubble; the send claims the flight for
         // its row. Read before the field and its tokens clear.
@@ -840,7 +865,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     fun queueDraft() {
         if (!(text.trim().isNotEmpty() || attachments.isNotEmpty())) return
         val t = ComposerReferences.materialize(text.trim(), tokens)
-        val files = attachments.map { FileAttachment(it.mediaType, it.dataURL, it.filename) }
+        val files = attachments.flatMap { it.outgoingFiles() }
         justSent = SentEcho(text.trim(), android.os.SystemClock.uptimeMillis())
         ComposerHistory.alma.add(model.threadId, text.trim())
         promptOptimizer.cancel(clearUndo = true)
@@ -1473,10 +1498,11 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
         }
         // The files are back with the words; a photo's chip is drawn from its
         // data off the main thread and lands in the chip already there.
-        val back = refill.files.map { f ->
-            val kind = if (f.mediaType.startsWith("image/")) ComposerAttachment.Kind.Image(null)
-            else ComposerAttachment.Kind.File(AttachmentImage.bytesIn(f.dataURL))
-            ComposerAttachment(kind, f.dataURL, f.mediaType, f.filename)
+        val back = AttachmentImage.groupSlicedFiles(refill.files).map { group ->
+            val first = group.first()
+            val kind = if (first.mediaType.startsWith("image/")) ComposerAttachment.Kind.Image(null)
+            else ComposerAttachment.Kind.File(AttachmentImage.bytesIn(first.dataURL))
+            ComposerAttachment(kind, first.dataURL, first.mediaType, first.filename, if (group.size > 1) group else emptyList())
         }
         attachments = back + attachments
         // Its own job: the next refill must not leave these chips empty.
@@ -1489,7 +1515,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
                 if (chip != null) kind.bitmap = chip
                 else attachments = attachments.map {
                     if (it !== a) it
-                    else ComposerAttachment(ComposerAttachment.Kind.File(AttachmentImage.bytesIn(a.dataURL)), a.dataURL, a.mediaType, a.filename)
+                    else ComposerAttachment(ComposerAttachment.Kind.File(AttachmentImage.bytesIn(a.dataURL)), a.dataURL, a.mediaType, a.filename, a.slices)
                 }
             }
         }
@@ -2035,7 +2061,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     FullScreenCover(showCamera, onDismiss = { showCamera = false }, darkTop = true) {
         CameraPicker { bmp ->
             showCamera = false
-            if (bmp != null) addImage { AttachmentImage.jpeg(bmp) }
+            if (bmp != null) addImage { AttachmentImage.jpegs(bmp) }
         }
     }
 
@@ -2272,11 +2298,157 @@ private fun AttachmentThumb(attachment: ComposerAttachment, lightbox: Lightbox?,
 }
 
 /**
- * Photos leave the phone at most 1600 px on the long side, as JPEG.
+ * Photos leave the phone at most 1600 px on the long side, as JPEG (q85).
+ * Long scrolling screenshots (aspect ratio > 2.5 and long side > 2048 px,
+ * or > 4000 px when wider than tall) are sliced into up to 8 overlapping
+ * 1024×1536 JPEG (q90) parts matching desktop's `d1_image_slices.go` so
+ * small text stays legible and `gallery/joined.go` stitches them back in chat.
  * Sizes are in pixels.
  */
 object AttachmentImage {
     const val maxPixels = 1600
+    const val sliceBox = 1024
+    const val sliceAspect = 2.5
+    const val sliceLong = 1536
+    const val sliceOver = 64
+    const val sliceMax = 8
+    const val sliceWhole = 2048
+    const val sliceWide = 4000
+    const val jpegQuality = 85
+    const val sliceJPEGQuality = 90
+
+    data class SlicePlan(
+        val sx: Double,
+        val sy: Double,
+        val sw: Double,
+        val sh: Double,
+        val width: Int,
+        val height: Int,
+    )
+
+    data class CropRect(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+    data class ParsedSliceName(val base: String, val index: Int, val count: Int)
+
+    private val sliceNameRegex = Regex("""^(.*) \((\d+) of (\d+)\)\.(?:jpg|png)$""")
+
+    fun jsRound(v: Double): Int = floor(v + 0.5).toInt()
+
+    /**
+     * Port of desktop's `d1PlanImageSlices` (`desktop-native/internal/app/d1_image_slices.go`).
+     * Returns 1 element for normal images (which keep the 1600 px whole-image path)
+     * and 2..8 overlapping slices for tall screenshots or wide panoramas.
+     */
+    fun planSlices(width: Int, height: Int): List<SlicePlan> {
+        val w = width.toDouble()
+        val h = height.toDouble()
+        val long = max(w, h)
+        val short = min(w, h)
+        if (short <= 0.0) return emptyList()
+        val vertical = h >= w
+        fun whole(scale: Double) = listOf(
+            SlicePlan(
+                sx = 0.0,
+                sy = 0.0,
+                sw = w,
+                sh = h,
+                width = max(1, jsRound(w * scale)),
+                height = max(1, jsRound(h * scale)),
+            ),
+        )
+        val most = (if (vertical) sliceWhole else sliceWide).toDouble()
+        val fit = min(1.0, maxPixels.toDouble() / long)
+        if (long / short <= sliceAspect || long <= most) {
+            return whole(fit)
+        }
+        val step = (sliceLong - sliceOver).toDouble()
+        var scale = min(1.0, sliceBox.toDouble() / short)
+        val maxDrawnLong = sliceLong.toDouble() + step * (sliceMax - 1)
+        if (long * scale > maxDrawnLong) {
+            scale = maxDrawnLong / long
+        }
+        val drawnLong = min(maxDrawnLong, long * scale)
+        if (drawnLong <= sliceLong.toDouble()) {
+            return whole(scale)
+        }
+        val count = min(sliceMax, ceil((drawnLong - sliceOver) / step).toInt())
+        val drawnShort = max(1, jsRound(short * scale))
+        val out = ArrayList<SlicePlan>(count)
+        for (i in 0 until count) {
+            val start = i.toDouble() * (drawnLong - sliceLong) / (count - 1).toDouble()
+            val from = start / scale
+            val span = sliceLong.toDouble() / scale
+            if (vertical) {
+                out.add(SlicePlan(0.0, from, w, span, drawnShort, sliceLong))
+            } else {
+                out.add(SlicePlan(from, 0.0, span, h, sliceLong, drawnShort))
+            }
+        }
+        return out
+    }
+
+    fun sliceCropRect(
+        slice: SlicePlan,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        decodedWidth: Int,
+        decodedHeight: Int,
+    ): CropRect {
+        val kx = decodedWidth.toDouble() / sourceWidth.toDouble()
+        val ky = decodedHeight.toDouble() / sourceHeight.toDouble()
+        val x0 = jsRound(slice.sx * kx).coerceIn(0, decodedWidth - 1)
+        val y0 = jsRound(slice.sy * ky).coerceIn(0, decodedHeight - 1)
+        val x1 = (x0 + max(1, jsRound(slice.sw * kx))).coerceAtMost(decodedWidth)
+        val y1 = (y0 + max(1, jsRound(slice.sh * ky))).coerceAtMost(decodedHeight)
+        return CropRect(x0, y0, max(x0 + 1, x1), max(y0 + 1, y1))
+    }
+
+    /** Matches desktop's `d1SliceName`: `"<base> (i of n).jpg"` (or `.png`). */
+    fun sliceName(name: String, index: Int, count: Int, mediaType: String = "image/jpeg"): String {
+        val slash = name.lastIndexOf('/')
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > slash) name.substring(0, dot) else name
+        val stem = if (base.isEmpty()) "image" else base
+        val ext = if (mediaType == "image/png") "png" else "jpg"
+        return "$stem (${index + 1} of $count).$ext"
+    }
+
+    fun parseSliceName(name: String): ParsedSliceName? {
+        val m = sliceNameRegex.find(name) ?: return null
+        val (base, i, n) = m.destructured
+        val index = i.toIntOrNull() ?: return null
+        val count = n.toIntOrNull() ?: return null
+        return ParsedSliceName(base, index, count)
+    }
+
+    /** Groups consecutive `(1 of N)..(N of N)` image slices into one list each; other files stay singletons. */
+    fun groupSlicedFiles(files: List<FileAttachment>): List<List<FileAttachment>> {
+        val out = ArrayList<List<FileAttachment>>(files.size)
+        var i = 0
+        while (i < files.size) {
+            val first = files[i]
+            val parsed = if (first.mediaType.startsWith("image/")) parseSliceName(first.filename) else null
+            if (parsed != null && parsed.index == 1 && parsed.count in 2..sliceMax && i + parsed.count <= files.size) {
+                var complete = true
+                for (j in 1 until parsed.count) {
+                    val f = files[i + j]
+                    val p = if (f.mediaType.startsWith("image/")) parseSliceName(f.filename) else null
+                    if (p == null || p.base != parsed.base || p.index != j + 1 || p.count != parsed.count) {
+                        complete = false
+                        break
+                    }
+                }
+                if (complete) {
+                    out.add(files.subList(i, i + parsed.count))
+                    i += parsed.count
+                    continue
+                }
+            }
+            out.add(listOf(first))
+            i += 1
+        }
+        return out
+    }
 
     private val textExtensions = setOf(
         "txt", "log", "md", "markdown", "mdx", "csv", "json", "yaml", "yml", "toml", "xml", "plist", "lock", "env", "ini", "cfg",
@@ -2336,7 +2508,11 @@ object AttachmentImage {
             val k = min(1.0, maxPixels.toDouble() / max(w, h))
             if (k < 1.0) decoder.setTargetSize(max(1, (w * k).roundToInt()), max(1, (h * k).roundToInt()))
         }
-        compress(bmp)
+        try {
+            compress(bmp, jpegQuality)
+        } finally {
+            bmp.recycle()
+        }
     }.getOrNull()
 
     /** For camera captures, which arrive as a decoded bitmap. */
@@ -2346,12 +2522,82 @@ object AttachmentImage {
         if (width <= 0 || height <= 0) return null
         val k = min(1.0, maxPixels.toDouble() / max(width, height))
         val scaled = if (k < 1.0) Bitmap.createScaledBitmap(image, (width * k).roundToInt(), (height * k).roundToInt(), true) else image
-        return compress(scaled)
+        return try {
+            compress(scaled, jpegQuality)
+        } finally {
+            if (scaled !== image) scaled.recycle()
+        }
     }
 
-    private fun compress(bmp: Bitmap): ByteArray {
+    /**
+     * Encodes a normal photo via the unchanged 1600 px q85 path, or cuts a
+     * tall scrolling screenshot / wide panorama into overlapping 1024×1536
+     * JPEG (q90) slices. Honors EXIF orientation and decodes down to the
+     * planned scale to bound memory on very tall captures.
+     */
+    fun jpegs(data: ByteArray): List<ByteArray>? = runCatching {
+        val source = ImageDecoder.createSource(ByteBuffer.wrap(data))
+        var srcW = 0
+        var srcH = 0
+        var plan: List<SlicePlan> = emptyList()
+        val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            srcW = info.size.width
+            srcH = info.size.height
+            plan = planSlices(srcW, srcH)
+            if (plan.size <= 1) {
+                val k = min(1.0, maxPixels.toDouble() / max(srcW, srcH))
+                if (k < 1.0) decoder.setTargetSize(max(1, (srcW * k).roundToInt()), max(1, (srcH * k).roundToInt()))
+            } else {
+                val vertical = srcH >= srcW
+                val scale = if (vertical) sliceLong.toDouble() / plan[0].sh else sliceLong.toDouble() / plan[0].sw
+                if (scale < 1.0) {
+                    decoder.setTargetSize(max(1, jsRound(srcW * scale)), max(1, jsRound(srcH * scale)))
+                }
+            }
+        }
+        try {
+            if (plan.size <= 1) listOf(compress(bmp, jpegQuality))
+            else encodeSlices(bmp, srcW, srcH, plan)
+        } finally {
+            bmp.recycle()
+        }
+    }.getOrNull()
+
+    /** Encodes a decoded bitmap, slicing tall/wide images the same way as [jpegs] on bytes. */
+    fun jpegs(image: Bitmap): List<ByteArray>? {
+        val width = image.width
+        val height = image.height
+        if (width <= 0 || height <= 0) return null
+        val plan = planSlices(width, height)
+        if (plan.size <= 1) return jpeg(image)?.let { listOf(it) }
+        return encodeSlices(image, width, height, plan)
+    }
+
+    private fun encodeSlices(src: Bitmap, sourceWidth: Int, sourceHeight: Int, plan: List<SlicePlan>): List<ByteArray> {
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        return plan.map { slice ->
+            val crop = sliceCropRect(slice, sourceWidth, sourceHeight, src.width, src.height)
+            val dst = Bitmap.createBitmap(max(1, slice.width), max(1, slice.height), Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(dst)
+                canvas.drawColor(android.graphics.Color.WHITE)
+                canvas.drawBitmap(
+                    src,
+                    Rect(crop.left, crop.top, crop.right, crop.bottom),
+                    Rect(0, 0, dst.width, dst.height),
+                    paint,
+                )
+                compress(dst, sliceJPEGQuality)
+            } finally {
+                dst.recycle()
+            }
+        }
+    }
+
+    private fun compress(bmp: Bitmap, quality: Int = jpegQuality): ByteArray {
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
         return out.toByteArray()
     }
 }
