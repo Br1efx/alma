@@ -128,6 +128,9 @@ export function registerEmailRoutes(app: Application, broadcast: (type: string, 
         delete updates.createdAt;
         delete updates.lastUid;
         delete updates.uidValidity;
+        for (const field of ['name', 'email', 'imapHost', 'smtpHost', 'username'] as const) {
+            if (typeof updates[field] === 'string') updates[field] = updates[field].trim();
+        }
         if (typeof updates.password === 'string' && !updates.password) delete updates.password;
         const account = databaseService.updateEmailAccount(req.params.id, updates);
         if (!account) return res.status(404).json({ error: 'Account not found' });
@@ -147,17 +150,20 @@ export function registerEmailRoutes(app: Application, broadcast: (type: string, 
         // Testing an existing account without retyping the password.
         if (b.accountId && !b.password) {
             const existing = databaseService.getEmailAccountById(b.accountId);
-            if (existing) Object.assign(b, { password: existing.password, username: b.username || existing.username });
+            if (existing) {
+                const trimmedUser = typeof b.username === 'string' ? b.username.trim() : b.username;
+                Object.assign(b, { password: existing.password, username: trimmedUser || existing.username });
+            }
         }
         try {
             const result = await emailChannelManager.testAccount({
-                imapHost: String(b.imapHost || ''),
+                imapHost: String(b.imapHost || '').trim(),
                 imapPort: Number(b.imapPort) || 993,
                 imapSecure: b.imapSecure !== false,
-                smtpHost: String(b.smtpHost || ''),
+                smtpHost: String(b.smtpHost || '').trim(),
                 smtpPort: Number(b.smtpPort) || 465,
                 smtpSecure: b.smtpSecure !== false,
-                username: String(b.username || ''),
+                username: String(b.username || '').trim(),
                 password: String(b.password || ''),
             });
             res.json(result);

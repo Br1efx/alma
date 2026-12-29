@@ -147,3 +147,17 @@ func TestAccountWriteDefers(t *testing.T) {
 		t.Fatalf("row changed: %q %v", name, err)
 	}
 }
+
+func TestAccountUpdateTrimsWhitespace(t *testing.T) {
+	db, reg, _ := setupWrites(t)
+	exec(t, db, `INSERT INTO email_accounts (id, name, email, imap_host, smtp_host, username, password, created_at, updated_at) VALUES ('em_a', 'A', 'a@x', 'i', 's', 'u', 'secret', 'c', 'c')`)
+	u := routetest.Obj(t, reg, "PUT", "/api/email/accounts/em_a", `{"name":"  Work \u00a0","email":"  me@gmail.com  ","imapHost":" imap.gmail.com ","smtpHost":" smtp.gmail.com ","username":" me@gmail.com ","password":"  keep me  "}`, 200)
+	if u.Val("name") != "Work" || u.Val("email") != "me@gmail.com" || u.Val("imapHost") != "imap.gmail.com" ||
+		u.Val("smtpHost") != "smtp.gmail.com" || u.Val("username") != "me@gmail.com" {
+		t.Fatalf("update did not trim fields: %s", marshal(u))
+	}
+	var pw string
+	if err := db.QueryRow(`SELECT password FROM email_accounts WHERE id = 'em_a'`).Scan(&pw); err != nil || pw != "  keep me  " {
+		t.Fatalf("password altered: %q %v", pw, err)
+	}
+}

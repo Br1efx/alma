@@ -72,6 +72,8 @@ func (s *Service) testAccount(w http.ResponseWriter, r *http.Request, body []byt
 			b.Set("password", existing.Val("password"))
 			if !jsonx.Truthy(b.Val("username")) {
 				b.Set("username", existing.Val("username"))
+			} else if u, ok := b.Val("username").(string); ok && jsonx.TrimJS(u) == "" {
+				b.Set("username", existing.Val("username"))
 			}
 		}
 	}
@@ -80,6 +82,9 @@ func (s *Service) testAccount(w http.ResponseWriter, r *http.Request, body []byt
 		v, ok := primitive(b, k)
 		if !ok {
 			return errDefer
+		}
+		if k != "password" {
+			v = jsonx.TrimJS(v)
 		}
 		vals[k] = v
 	}

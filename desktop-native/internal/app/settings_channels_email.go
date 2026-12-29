@@ -29,13 +29,14 @@ type chEmailForm struct {
 // chEmailFill fills username and hosts from the address. A field is
 // filled while it is empty or still holds what the address filled in.
 func (f *chEmailForm) chEmailFill() {
-	at := strings.Index(f.email, "@")
+	email := strings.TrimSpace(f.email)
+	at := strings.Index(email, "@")
 	if at < 0 {
 		return
 	}
-	domain := f.email[at+1:]
+	domain := email[at+1:]
 	if f.username == "" || f.username == f.autoUser {
-		f.username, f.autoUser = f.email, f.email
+		f.username, f.autoUser = email, email
 	}
 	if domain == "" {
 		return
@@ -165,21 +166,24 @@ func (a *App) chEmailLoadDetail(em *chEmailState, id string) {
 
 func (f *chEmailForm) payload() map[string]any {
 	port := func(s string, def int) int {
-		if n, err := strconv.Atoi(s); err == nil && n != 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n != 0 {
 			return n
 		}
 		return def
 	}
+	email := strings.TrimSpace(f.email)
+	name := strings.TrimSpace(f.name)
+	username := strings.TrimSpace(f.username)
 	m := map[string]any{
-		"email": f.email, "imapHost": f.imapHost, "imapPort": port(f.imapPort, 993), "imapSecure": f.imapTLS,
-		"smtpHost": f.smtpHost, "smtpPort": port(f.smtpPort, 465), "smtpSecure": f.smtpTLS, "password": f.password,
+		"email": email, "imapHost": strings.TrimSpace(f.imapHost), "imapPort": port(f.imapPort, 993), "imapSecure": f.imapTLS,
+		"smtpHost": strings.TrimSpace(f.smtpHost), "smtpPort": port(f.smtpPort, 465), "smtpSecure": f.smtpTLS, "password": f.password,
 	}
-	if f.name != "" {
-		m["name"] = f.name
+	if name != "" {
+		m["name"] = name
 	}
-	m["username"] = f.username
-	if f.username == "" {
-		m["username"] = f.email
+	m["username"] = username
+	if username == "" {
+		m["username"] = email
 	}
 	return m
 }
@@ -596,12 +600,13 @@ func (a *App) chEmailForm(c *ui.Context, p *theme.Palette, em *chEmailState) {
 				if sButton(c.Key("cancel"), p, btnGhost, T("common.cancel", "Cancel"), busy).Clicked() {
 					em.form, em.editingID, em.showAdd, em.formError, em.formResult = chNewEmailForm(), "", false, "", ""
 				}
+				emailEmpty := strings.TrimSpace(f.email) == ""
 				if wsButton(c.Key("test"), p, btnOutline, nil, sgTight, T("channels.email.test", "Test"), swControlH,
-					busy || f.email == "" || noPass, em.formBusy == "test").Clicked() {
+					busy || emailEmpty || noPass, em.formBusy == "test").Clicked() {
 					a.chEmailTest(em)
 				}
 				if wsButton(c.Key("save"), p, btnPrimary, nil, sgTight, saveLabel, swControlH,
-					busy || f.email == "" || noPass || f.imapHost == "" || f.smtpHost == "", em.formBusy == "save").Clicked() {
+					busy || emailEmpty || noPass || strings.TrimSpace(f.imapHost) == "" || strings.TrimSpace(f.smtpHost) == "", em.formBusy == "save").Clicked() {
 					a.chEmailSave(em)
 				}
 			})

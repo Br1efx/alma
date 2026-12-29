@@ -158,6 +158,11 @@ func (s *Service) updateAccount(w http.ResponseWriter, r *http.Request, body []b
 	for _, k := range []string{"id", "createdAt", "lastUid", "uidValidity"} {
 		updates.Delete(k)
 	}
+	for _, k := range []string{"name", "email", "imapHost", "smtpHost", "username"} {
+		if s, ok := updates.Val(k).(string); ok {
+			updates.Set(k, jsonx.TrimJS(s))
+		}
+	}
 	if p, ok := updates.Val("password").(string); ok && p == "" {
 		updates.Delete("password")
 	}
