@@ -128,6 +128,8 @@ struct ChatView: View {
     /// button, title and circles followed the page half a beat behind
     /// (Discord: Been, "对话页的顶栏也慢半拍").
     private var headerInPage: Bool { chatHeaderInPage && !personalChat }
+    /// The collaborative Bot Room this thread is bound to, if any.
+    private var botRoom: BotRoom? { personalChat ? nil : app.bots.room(for: model.threadId) }
     /// A bot room or a bot's own chat draws as a messenger (BotIMStream):
     /// plain bubbles, no work log. Every other chat keeps the agent look.
     private var botIM: BotIMKind? { personalChat ? nil : app.bots.imKind(for: model.threadId) }
@@ -193,7 +195,7 @@ struct ChatView: View {
             EmptyView()
         }
         // Hold for the chat itself.
-        .contextMenu { chatMenu(model: true) }
+        .contextMenu { chatMenu(model: botRoom == nil) }
     }
 
     /// The chat's own actions: held on the title, and in the composer's More.
@@ -1131,7 +1133,9 @@ struct ChatView: View {
                 VStack(spacing: 6) {
                     if headerInPage { pageHeader }
                     if let room = app.bots.room(for: model.threadId) {
-                        BotRoomBannerView(room: room)
+                        BotRoomBannerView(room: room) { member in
+                            model.insertMention(slug: member.slug)
+                        }
                     }
                 }
             }

@@ -1671,6 +1671,18 @@ final class ThreadModel {
     private(set) var composeToken = 0
     func focusComposer() { composeToken &+= 1 }
 
+    /// Inserts `@slug ` into the composer (tapping a room member chip).
+    struct MentionInsert: Equatable {
+        let slug: String
+        let token: Int
+    }
+    private(set) var mentionInsert: MentionInsert?
+    func insertMention(slug: String) {
+        let clean = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        mentionInsert = MentionInsert(slug: clean, token: (mentionInsert?.token ?? 0) &+ 1)
+    }
+
     // MARK: Deleting
 
     /// Delete one message, as the Mac's message menu does. Removed from the

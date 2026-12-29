@@ -1578,19 +1578,21 @@ fun ChatView(
                             val thread = model.thread
                             val project = thread?.let { me.yetone.alma.threads.ThreadGrouping.project(it, app.workspaces) }
                             if (project != null) TitleToken(project.name, "folder.fill")
-                            val modelId = thread?.model ?: app.selectedModel
-                            val info = app.models.firstOrNull { it.id == modelId }
-                            // A model that thinks shows its level beside its name, as
-                            // the picker does (Discord: watsonldac).
-                            val effort = if (info?.reasoning == true) thread?.reasoningEffort ?: app.reasoningEffort ?: "medium" else null
-                            TitleToken(listOfNotNull(info?.name ?: L10n.tr("Model"), effort?.let(::effortLabel)).joinToString(" · "), firm = true) { ModelMark(modelId) }
+                            if (botRoom == null) {
+                                val modelId = thread?.model ?: app.selectedModel
+                                val info = app.models.firstOrNull { it.id == modelId }
+                                // A model that thinks shows its level beside its name, as
+                                // the picker does (Discord: watsonldac).
+                                val effort = if (info?.reasoning == true) thread?.reasoningEffort ?: app.reasoningEffort ?: "medium" else null
+                                TitleToken(listOfNotNull(info?.name ?: L10n.tr("Model"), effort?.let(::effortLabel)).joinToString(" · "), firm = true) { ModelMark(modelId) }
+                            }
                             if (thread != null && (thread.sidebarPinSlot != null || thread.isFavoritePinned)) {
                                 Sym("pin.fill", 9.dp, Theme.Text.secondary, contentDescription = "Pinned")
                             }
                         }
                         IosMenu(
                             titleMenu, { titleMenu = false },
-                            chatMenu(showsModel = true),
+                            chatMenu(showsModel = botRoom == null),
                             // iOS hangs it under the lifted title, from the title's leading edge.
                             alignment = Alignment.TopStart,
                             offset = androidx.compose.ui.unit.DpOffset((-32).dp, 66.dp),
@@ -1630,7 +1632,7 @@ fun ChatView(
                         .padding(top = barBottom + 4.dp)
                         .onSizeChanged { roomBannerHeight = it.height.toFloat() },
                 ) {
-                    me.yetone.alma.personal.BotRoomBannerView(app, activeRoom)
+                    me.yetone.alma.personal.BotRoomBannerView(app, activeRoom, onMention = { model.insertMention(it.slug) })
                 }
             }
             ChristmasSnow(model)

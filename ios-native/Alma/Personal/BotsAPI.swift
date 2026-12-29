@@ -223,6 +223,7 @@ struct BotRoomMember: Identifiable, Equatable, Sendable {
     var color: String?
     var role: String
     var muted: Bool
+    var enabled: Bool
 
     var id: String { botId }
 
@@ -240,6 +241,7 @@ struct BotRoomMember: Identifiable, Equatable, Sendable {
         color = j["color"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         role = j["role"]?.string ?? "member"
         muted = j["muted"]?.bool ?? false
+        enabled = j["enabled"]?.bool ?? true
     }
 }
 

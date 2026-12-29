@@ -176,6 +176,7 @@ struct BotRoomBannerView: View {
     @AppEnvironment private var app
     @Environment(\.colorScheme) private var scheme
     let room: BotRoom
+    var onMention: ((BotRoomMember) -> Void)? = nil
     @State private var showGoalBoard = false
     @State private var showMembers = false
     @State private var showNewGoal = false
@@ -263,7 +264,7 @@ struct BotRoomBannerView: View {
                     ForEach(room.members) { member in
                         let isSpeaking = thinking.contains(member.botId)
                         let tint = botReadableTint(member.color, dark: scheme == .dark)
-                        HStack(spacing: 5) {
+                        let chip = HStack(spacing: 5) {
                             BotAvatarCircle(avatar: member.avatar, fallback: member.slug, colorHex: member.color, size: 18, mood: botMemberMood(room: room, member: member, speaking: isSpeaking))
                                 .overlay(alignment: .bottomTrailing) {
                                     if isSpeaking {
@@ -293,6 +294,18 @@ struct BotRoomBannerView: View {
                         .overlay(
                             Capsule().strokeBorder(isSpeaking ? tint.opacity(0.55) : Theme.Surface.separator, lineWidth: isSpeaking ? 1 : 0.5)
                         )
+                        let profileEnabled = app.bots.bot(for: member.botId)?.enabled ?? true
+                        if let onMention, member.enabled, profileEnabled, !member.muted, !member.slug.isEmpty {
+                            Button {
+                                Haptics.selection()
+                                onMention(member)
+                            } label: {
+                                chip
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            chip
+                        }
                     }
                 }
             }

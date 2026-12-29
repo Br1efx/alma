@@ -247,6 +247,7 @@ data class BotRoomMember(
     val avatar: String?,
     val color: String?,
     val role: String,
+    val enabled: Boolean = true,
 ) {
     val badgeText: String
         get() = avatar?.takeIf { it.isNotEmpty() } ?: name.take(1).uppercase().ifEmpty { "B" }
@@ -262,6 +263,7 @@ data class BotRoomMember(
                 avatar = j["avatar"]?.string?.takeIf { it.isNotEmpty() },
                 color = j["color"]?.string?.takeIf { it.isNotEmpty() },
                 role = j["role"]?.string ?: "member",
+                enabled = j["enabled"]?.bool ?: true,
             )
         }
     }

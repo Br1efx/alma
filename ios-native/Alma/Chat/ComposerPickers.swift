@@ -80,10 +80,14 @@ enum ComposerTrigger: Equatable {
     /// picked reference's label is that reference (plus whatever follows it),
     /// not a new search, so text restored for editing, or typed after a pick,
     /// opens no list. Nor is it a closed one: with the label cut short, the
-    /// list is back.
-    static func openAt(_ found: ComposerTrigger?, closedAt: Int?, labels: [String]) -> (trigger: ComposerTrigger?, closedAt: Int?) {
+    /// list is back. Completed `@slug ` room-bot mentions behave the same way
+    /// once followed by a space, while `@slug` without a trailing space keeps
+    /// the list open.
+    static func openAt(_ found: ComposerTrigger?, closedAt: Int?, labels: [String], botSlugs: [String] = []) -> (trigger: ComposerTrigger?, closedAt: Int?) {
         guard case .at(let query, let start) = found else { return (found, nil) }
         if labels.contains(where: { query == $0 || query.hasPrefix($0 + " ") }) { return (nil, nil) }
+        let lower = query.lowercased()
+        if botSlugs.contains(where: { !$0.isEmpty && lower.hasPrefix($0.lowercased() + " ") }) { return (nil, nil) }
         return start == closedAt ? (nil, closedAt) : (found, nil)
     }
 }
@@ -487,6 +491,97 @@ extension PromptInfo {
     }
 }
 
+// MARK: - Room bot mentions
+
+/// Room members listed at the top of the `@` picker in a Bot Room, matching
+/// the desktop's `cmpRefRoomBots`. Picking one writes a plain `@slug ` (no
+/// reference token behind it), which is how a room wakes a bot.
+enum ComposerRoomBots {
+    struct Candidate: Identifiable, Hashable, Sendable {
+        let botId: String
+        let slug: String
+        let name: String
+        let avatar: String?
+        let color: String?
+        let subtitle: String
+
+        var id: String { botId }
+        var title: String { name.isEmpty ? slug : name }
+    }
+
+    static func enabledMembers(in room: BotRoom?, bots: [BotProfile]) -> [BotRoomMember] {
+        guard let room else { return [] }
+        return room.members.filter { m in
+            guard m.enabled, !m.muted, !m.slug.isEmpty else { return false }
+            if let profile = bots.first(where: { $0.id == m.botId }), !profile.enabled { return false }
+            return true
+        }
+    }
+
+    static func slugs(in room: BotRoom?, bots: [BotProfile]) -> [String] {
+        enabledMembers(in: room, bots: bots).map(\.slug)
+    }
+
+    static func matching(
+        query: String,
+        room: BotRoom?,
+        bots: [BotProfile],
+        roomModel: String?,
+        fallbackModel: String?,
+        models: [ModelInfo]
+    ) -> [Candidate] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return enabledMembers(in: room, bots: bots).compactMap { m in
+            if !q.isEmpty,
+               !m.slug.lowercased().contains(q),
+               !m.name.lowercased().contains(q) {
+                return nil
+            }
+            let title = m.name.isEmpty ? m.slug : m.name
+            let botModel = bots.first(where: { $0.id == m.botId })?.model
+            let key = BotRoomModels.key(bot: botModel, room: roomModel, fallback: fallbackModel)
+            let runs = BotRoomModels.runs(bot: title, key: key, in: models)
+            let subtitle = BotRoomModels.caption(slug: m.slug, role: nil, model: runs)
+            return Candidate(botId: m.botId, slug: m.slug, name: title, avatar: m.avatar, color: m.color, subtitle: subtitle)
+        }
+    }
+
+    /// Replaces the active `@query` run (if any) or appends `@slug ` with a
+    /// leading space when needed.
+    static func insert(_ slug: String, into text: String, trigger: ComposerTrigger?) -> (head: String, tail: String) {
+        if let trigger, case .at = trigger {
+            let (base, tail) = trigger.around(text)
+            let sep = base.isEmpty || base.last!.isWhitespace ? "" : " "
+            return (base + sep + "@\(slug) ", tail)
+        }
+        let sep = text.isEmpty || text.last!.isWhitespace ? "" : " "
+        return (text + sep + "@\(slug) ", "")
+    }
+}
+
+private struct RoomBotPickerRow: View {
+    let bot: ComposerRoomBots.Candidate
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                BotAvatarCircle(avatar: bot.avatar, fallback: bot.slug, colorHex: bot.color, size: 22)
+                    .frame(width: 22, height: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(bot.title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.Text.primary).lineLimit(1)
+                    Text(bot.subtitle).font(.caption).foregroundStyle(Theme.Text.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressableRow)
+    }
+}
+
 // MARK: - Reference picker
 
 struct ReferencePanel: View {
@@ -494,10 +589,12 @@ struct ReferencePanel: View {
     let kinds: [ReferenceKindInfo]
     let activeKind: ReferenceKindInfo?
     var matchingKinds: [ReferenceKindInfo] = []
+    var bots: [ComposerRoomBots.Candidate] = []
     let results: [ReferenceCandidate]
     let searching: Bool
     let onKind: (ReferenceKindInfo) -> Void
     let onClearKind: () -> Void
+    var onBot: (ComposerRoomBots.Candidate) -> Void = { _ in }
     let onPick: (ReferenceCandidate) -> Void
 
     private var grouped: Bool { activeKind != nil || query.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -554,7 +651,13 @@ struct ReferencePanel: View {
                         .padding(.top, 10)
                     }
                 }
-                PickerScroll(rows: results.count, most: 320, top: grouped ? 0 : 6) {
+                PickerScroll(rows: bots.count + results.count, most: 320, top: (grouped || !bots.isEmpty) ? 0 : 6) {
+                    if !bots.isEmpty {
+                        PickerSectionHeader(title: String(localized: "Bots"))
+                        ForEach(bots) { bot in
+                            RoomBotPickerRow(bot: bot) { onBot(bot) }
+                        }
+                    }
                     if grouped {
                         ForEach(groups, id: \.kind.kind) { g in
                             // The active kind already names itself in the panel's header.
@@ -570,7 +673,7 @@ struct ReferencePanel: View {
                             PickerRow(symbol: ReferenceKindInfo.symbol(for: c.kind), title: c.title, subtitle: c.subtitle) { onPick(c) }
                         }
                     }
-                    if results.isEmpty && visibleKindPills.isEmpty {
+                    if bots.isEmpty && results.isEmpty && visibleKindPills.isEmpty {
                         if searching {
                             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Searching…") }
                                 .font(.caption).foregroundStyle(Theme.Text.secondary)

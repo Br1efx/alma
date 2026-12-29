@@ -671,6 +671,15 @@ class ThreadModel private constructor(
     var composeToken by mutableIntStateOf(0); private set
     fun focusComposer() { composeToken += 1 }
 
+    /** Inserts `@slug ` into the composer (tapping a room member chip). */
+    data class MentionInsert(val slug: String, val token: Int)
+    var mentionInsert by mutableStateOf<MentionInsert?>(null); private set
+    fun insertMention(slug: String) {
+        val clean = slug.trim()
+        if (clean.isEmpty()) return
+        mentionInsert = MentionInsert(clean, (mentionInsert?.token ?: 0) + 1)
+    }
+
     /** How full the model's context window is (the composer's ring): asked
      *  for when the chat opens, the model changes or a reply ends, and kept
      *  current by `context_usage_update`. */

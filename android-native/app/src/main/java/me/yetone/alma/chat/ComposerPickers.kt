@@ -51,6 +51,11 @@ import me.yetone.alma.design.medium
 import me.yetone.alma.design.pressable
 import me.yetone.alma.design.pressableRow
 import me.yetone.alma.design.semibold
+import me.yetone.alma.personal.BotAvatarCircle
+import me.yetone.alma.personal.BotProfile
+import me.yetone.alma.personal.BotRoom
+import me.yetone.alma.personal.BotRoomMember
+import me.yetone.alma.personal.BotRoomModels
 import java.text.NumberFormat
 
 // MARK: - Trigger detection
@@ -136,10 +141,19 @@ sealed class ComposerTrigger {
          *  picked reference's label is that reference (plus whatever follows
          *  it), not a new search, so text restored for editing, or typed after
          *  a pick, opens no list. Nor is it a closed one: with the label cut
-         *  short, the list is back. */
-        fun openAt(found: ComposerTrigger?, closedAt: Int?, labels: List<String>): Pair<ComposerTrigger?, Int?> {
+         *  short, the list is back. Completed `@slug ` room-bot mentions behave
+         *  the same way once followed by a space, while `@slug` without a
+         *  trailing space keeps the list open. */
+        fun openAt(
+            found: ComposerTrigger?,
+            closedAt: Int?,
+            labels: List<String>,
+            botSlugs: List<String> = emptyList(),
+        ): Pair<ComposerTrigger?, Int?> {
             if (found !is At) return found to null
             if (labels.any { found.query == it || found.query.startsWith("$it ") }) return null to null
+            val lower = found.query.lowercase()
+            if (botSlugs.any { it.isNotEmpty() && lower.startsWith("${it.lowercase()} ") }) return null to null
             return if (found.start == closedAt) null to closedAt else found to null
         }
     }
@@ -372,6 +386,89 @@ fun SlashMenu(
     }
 }
 
+// MARK: - Room bot mentions
+
+/**
+ * Room members listed at the top of the `@` picker in a Bot Room, matching
+ * the desktop's `cmpRefRoomBots`. Picking one writes a plain `@slug ` (no
+ * reference token behind it), which is how a room wakes a bot.
+ */
+object ComposerRoomBots {
+    data class Candidate(
+        val botId: String,
+        val slug: String,
+        val name: String,
+        val avatar: String?,
+        val color: String?,
+        val subtitle: String,
+    ) {
+        val title: String get() = name.ifEmpty { slug }
+    }
+
+    fun enabledMembers(room: BotRoom?, bots: List<BotProfile>): List<BotRoomMember> {
+        room ?: return emptyList()
+        return room.members.filter { m ->
+            if (!m.enabled || m.slug.isEmpty()) return@filter false
+            val profile = bots.firstOrNull { it.id == m.botId }
+            profile == null || profile.enabled
+        }
+    }
+
+    fun slugs(room: BotRoom?, bots: List<BotProfile>): List<String> =
+        enabledMembers(room, bots).map { it.slug }
+
+    fun matching(
+        query: String,
+        room: BotRoom?,
+        bots: List<BotProfile>,
+        roomModel: String?,
+        fallbackModel: String?,
+        models: List<ModelInfo>,
+    ): List<Candidate> {
+        val q = query.trim().lowercase()
+        return enabledMembers(room, bots).mapNotNull { m ->
+            if (q.isNotEmpty() && !m.slug.lowercase().contains(q) && !m.name.lowercase().contains(q)) {
+                return@mapNotNull null
+            }
+            val title = m.name.ifEmpty { m.slug }
+            val botModel = bots.firstOrNull { it.id == m.botId }?.model
+            val key = BotRoomModels.key(botModel, roomModel, fallbackModel)
+            val runs = BotRoomModels.runs(title, key, models)
+            val subtitle = BotRoomModels.caption(m.slug, null, runs)
+            Candidate(m.botId, m.slug, title, m.avatar, m.color, subtitle)
+        }
+    }
+
+    /** Replaces the active `@query` run (if any) or appends `@slug ` with a
+     *  leading space when needed. */
+    fun insert(slug: String, text: String, trigger: ComposerTrigger?): Pair<String, String> {
+        if (trigger is ComposerTrigger.At) {
+            val (base, tail) = trigger.around(text)
+            val sep = if (base.isEmpty() || base.last().isWhitespace()) "" else " "
+            return "$base$sep@$slug " to tail
+        }
+        val sep = if (text.isEmpty() || text.last().isWhitespace()) "" else " "
+        return "$text$sep@$slug " to ""
+    }
+}
+
+@Composable
+private fun RoomBotPickerRow(bot: ComposerRoomBots.Candidate, action: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().pressableRow { action() }.padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+            BotAvatarCircle(avatar = bot.avatar, colorHex = bot.color, size = 22.dp, seed = bot.slug)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            T(bot.title, IosFont.subheadline.medium, Theme.Text.primary, maxLines = 1, align = TextAlign.Start)
+            T(bot.subtitle, IosFont.caption, Theme.Text.secondary, maxLines = 1, align = TextAlign.Start)
+        }
+    }
+}
+
 // MARK: - Reference picker
 
 @Composable
@@ -382,8 +479,10 @@ fun ReferencePanel(
     results: List<ReferenceCandidate>,
     searching: Boolean,
     matchingKinds: List<ReferenceKindInfo> = emptyList(),
+    bots: List<ComposerRoomBots.Candidate> = emptyList(),
     onKind: (ReferenceKindInfo) -> Unit,
     onClearKind: () -> Unit,
+    onBot: (ComposerRoomBots.Candidate) -> Unit = {},
     onPick: (ReferenceCandidate) -> Unit,
 ) {
     val grouped = activeKind != null || query.trim(' ').isEmpty()
@@ -430,7 +529,11 @@ fun ReferencePanel(
                 }
             }
         }
-        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(top = if (grouped) 0.dp else 6.dp, bottom = 6.dp)) {
+        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(top = if (grouped || bots.isNotEmpty()) 0.dp else 6.dp, bottom = 6.dp)) {
+            if (bots.isNotEmpty()) {
+                item { PickerSectionHeader("Bots") }
+                items(bots) { bot -> RoomBotPickerRow(bot) { onBot(bot) } }
+            }
             if (grouped) {
                 groups.forEach { (kind, found) ->
                     // The active kind already names itself in the panel's header.
@@ -438,7 +541,7 @@ fun ReferencePanel(
                     items(found) { c -> PickerRow(kind.symbol, c.title, c.subtitle) { onPick(c) } }
                 }
             } else items(results) { c -> PickerRow(ReferenceKindInfo.symbol(c.kind), c.title, c.subtitle) { onPick(c) } }
-            if (results.isEmpty() && visibleKindPills.isEmpty()) item {
+            if (bots.isEmpty() && results.isEmpty() && visibleKindPills.isEmpty()) item {
                 if (searching) PickerLoading("Searching…")
                 else PickerEmpty(if (query.isEmpty()) "Type to search, or pick a kind" else "Nothing matches “$query”")
             }

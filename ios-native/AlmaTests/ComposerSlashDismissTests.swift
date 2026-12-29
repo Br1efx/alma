@@ -58,4 +58,70 @@ final class ComposerSlashDismissTests: XCTestCase {
         XCTAssertNil(AgentCommand.slashQuery(""))
         XCTAssertNil(AgentCommand.slashQuery("/compact now"))
     }
+
+    func testRoomBotMentionsMatchFilterAndInsert() throws {
+        let roomJSON = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+        {
+          "threadId": "room-1",
+          "title": "Design Room",
+          "members": [
+            {"botId": "b1", "slug": "writer", "name": "Editorial Bot", "role": "member", "enabled": true},
+            {"botId": "b2", "slug": "coder", "name": "Code Buddy", "role": "member", "enabled": true},
+            {"botId": "b3", "slug": "off", "name": "Disabled Bot", "role": "member", "enabled": false},
+            {"botId": "b4", "slug": "quiet", "name": "Muted Bot", "role": "member", "enabled": true, "muted": true},
+            {"botId": "b5", "slug": "paused-profile", "name": "Profile Off", "role": "member"}
+          ]
+        }
+        """#.utf8))
+        let room = try XCTUnwrap(BotRoom(roomJSON))
+        let bots = ([
+            .object(["id": "b1", "slug": "writer", "name": "Editorial Bot", "model": "p1:opus", "enabled": true]),
+            .object(["id": "b5", "slug": "paused-profile", "name": "Profile Off", "enabled": false]),
+        ] as [JSONValue]).compactMap(BotProfile.init)
+        let models = ([
+            .object(["providerId": "p1", "id": "opus", "name": "Claude Opus"]),
+            .object(["providerId": "p2", "id": "gpt", "name": "GPT-5"]),
+        ] as [JSONValue]).compactMap(ModelInfo.init)
+
+        let all = ComposerRoomBots.matching(query: "", room: room, bots: bots, roomModel: nil, fallbackModel: "p2:gpt", models: models)
+        XCTAssertEqual(all.map(\.slug), ["writer", "coder"])
+        XCTAssertEqual(all[0].title, "Editorial Bot")
+        XCTAssertEqual(all[0].subtitle, "@writer · Alma · Claude Opus")
+        XCTAssertEqual(all[1].subtitle, "@coder · Alma · GPT-5")
+
+        let byName = ComposerRoomBots.matching(query: "edit", room: room, bots: bots, roomModel: nil, fallbackModel: nil, models: models)
+        XCTAssertEqual(byName.map(\.slug), ["writer"])
+
+        let bySlug = ComposerRoomBots.matching(query: "COD", room: room, bots: bots, roomModel: nil, fallbackModel: nil, models: models)
+        XCTAssertEqual(bySlug.map(\.slug), ["coder"])
+
+        XCTAssertTrue(ComposerRoomBots.matching(query: "", room: nil, bots: bots, roomModel: nil, fallbackModel: nil, models: models).isEmpty)
+
+        // Replacing an active @query in the middle of a draft keeps surrounding text cleanly joined.
+        let run = ComposerTrigger.at(query: "wr", start: 4)
+        let mid = ComposerRoomBots.insert("writer", into: "ask @wr to check", trigger: run)
+        XCTAssertEqual(mid.head, "ask @writer ")
+        XCTAssertEqual(mid.tail, " to check")
+        XCTAssertEqual(ComposerTrigger.join(mid.head, mid.tail), "ask @writer to check")
+
+        // Inserting from a member chip tap with no active @ trigger adds a space only when needed.
+        XCTAssertEqual(ComposerRoomBots.insert("writer", into: "", trigger: nil).head, "@writer ")
+        XCTAssertEqual(ComposerRoomBots.insert("writer", into: "hi", trigger: nil).head, "hi @writer ")
+        XCTAssertEqual(ComposerRoomBots.insert("writer", into: "hi ", trigger: nil).head, "hi @writer ")
+    }
+
+    func testCompletedRoomBotMentionClosesAtPicker() {
+        let slugs = ["writer", "writer-pro"]
+        func read(_ text: String, _ closed: Int? = nil) -> (trigger: ComposerTrigger?, closedAt: Int?) {
+            ComposerTrigger.openAt(ComposerTrigger.detect(in: text), closedAt: closed, labels: [], botSlugs: slugs)
+        }
+        // Typing the full slug without trailing space keeps the picker open (writer-pro still matches).
+        XCTAssertEqual(read("@writer").trigger, .at(query: "writer", start: 0))
+        // Once followed by a space (picked or typed), the picker closes and stays closed while typing on.
+        XCTAssertNil(read("@writer ").trigger)
+        XCTAssertNil(read("@Writer please review").trigger)
+        // A second @ opens the picker again for another bot.
+        XCTAssertEqual(read("@writer hi @").trigger, .at(query: "", start: 11))
+        XCTAssertEqual(read("@writer hi @wr").trigger, .at(query: "wr", start: 11))
+    }
 }

@@ -201,11 +201,15 @@ struct ComposerView: View {
     }
     private var currentModel: ModelInfo? { app.models.first { $0.id == (model.ownModel ?? app.selectedModel) } }
     private var hasVision: Bool { currentModel?.vision ?? true }
+    /// A collaborative Bot Room: each member runs on its own model and effort,
+    /// so room-level model/effort pickers are hidden and `@` lists room bots.
+    private var botRoom: BotRoom? { personalChat ? nil : app.bots.room(for: model.threadId) }
+    private var isBotRoom: Bool { botRoom != nil }
 
     /// The + menu's rows, the first nearest +.
     private var attachMenuItems: [AttachMenuItem] {
         var items: [AttachMenuItem] = []
-        if personalChat {
+        if personalChat && !isBotRoom {
             // Says what it does, the current model beneath it: a row titled only
             // with the model's name went unnoticed (Discord: ferock).
             // And how full its context is, which the ring says elsewhere (Discord: ian).
@@ -260,20 +264,22 @@ struct ComposerView: View {
             ComposerPermissionButton(mode: permission.mode, items: permission.items, open: $toolMenuOpen)
                 .layoutValue(key: ComposerBarLayout.Leading.self, value: true)
         }
-        if let info = currentModel, info.reasoning {
-            ComposerEffortButton(levels: ModelPickerView.levels(info), selection: effort, open: $toolMenuOpen) { level in
-                app.reasoningEffort = level
-                if let id = model.settingId { Task { await app.setThreadEffort(id, to: level) } } else { model.applyEffort(level) }
+        if !isBotRoom {
+            if let info = currentModel, info.reasoning {
+                ComposerEffortButton(levels: ModelPickerView.levels(info), selection: effort, open: $toolMenuOpen) { level in
+                    app.reasoningEffort = level
+                    if let id = model.settingId { Task { await app.setThreadEffort(id, to: level) } } else { model.applyEffort(level) }
+                }
+                .layoutValue(key: ComposerBarLayout.Leading.self, value: true)
+                .layoutValue(key: ComposerBarLayout.Yields.self, value: true)
+            }
+            let named = currentModel.flatMap { app.modelName($0.id) }
+            ComposerModelButton(modelID: modelID, title: named?.title ?? String(localized: "Model"), detail: named?.detail) {
+                showModelPicker = true
             }
             .layoutValue(key: ComposerBarLayout.Leading.self, value: true)
-            .layoutValue(key: ComposerBarLayout.Yields.self, value: true)
+            .layoutValue(key: ComposerBarLayout.Flexible.self, value: true)
         }
-        let named = currentModel.flatMap { app.modelName($0.id) }
-        ComposerModelButton(modelID: modelID, title: named?.title ?? String(localized: "Model"), detail: named?.detail) {
-            showModelPicker = true
-        }
-        .layoutValue(key: ComposerBarLayout.Leading.self, value: true)
-        .layoutValue(key: ComposerBarLayout.Flexible.self, value: true)
         if let usage = model.contextUsage, model.tail.count > 0 {
             ComposerContextRing(usage: usage)
         }
@@ -492,8 +498,14 @@ struct ComposerView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         case .at(let query, _):
             let scope = ReferenceScope(query: query, kinds: kinds)
-            ReferencePanel(query: scope.text, kinds: kinds, activeKind: scope.kind, matchingKinds: scope.matchingKinds, results: results, searching: searching,
-                           onKind: pickKind, onClearKind: clearKind, onPick: pickReference)
+            let roomBots = scope.kind == nil
+                ? ComposerRoomBots.matching(query: scope.text, room: botRoom, bots: app.bots.bots,
+                                            roomModel: model.thread?.model, fallbackModel: app.settings.defaultModel,
+                                            models: app.models)
+                : []
+            ReferencePanel(query: scope.text, kinds: kinds, activeKind: scope.kind, matchingKinds: scope.matchingKinds,
+                           bots: roomBots, results: results, searching: searching,
+                           onKind: pickKind, onClearKind: clearKind, onBot: pickRoomBot, onPick: pickReference)
                 .padding(.top, 6)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         case nil:
@@ -955,6 +967,10 @@ struct ComposerView: View {
             if model.replying != nil { requestFocus() }
         }
         .onChange(of: model.composeToken) { _, _ in requestFocus() }
+        .onChange(of: model.mentionInsert) { _, insert in
+            guard let insert else { return }
+            insertRoomMention(insert.slug)
+        }
         .onChange(of: editing) { _, now in
             if !now { closeTrigger() }
             if !now, Date() < holdFocusUntil { requestFocus() }
@@ -1757,7 +1773,8 @@ struct ComposerView: View {
         if let s = pickSelection, s.text != new { pickSelection = nil }
         let opened = ComposerTrigger.open(in: head ?? "", closedSlash: dismissedSlashStart)
         dismissedSlashStart = opened.closedSlash
-        let (next, closedAt) = ComposerTrigger.openAt(opened.trigger, closedAt: dismissedAtStart, labels: tokens.map(\.label))
+        let (next, closedAt) = ComposerTrigger.openAt(opened.trigger, closedAt: dismissedAtStart, labels: tokens.map(\.label),
+                                                      botSlugs: ComposerRoomBots.slugs(in: botRoom, bots: app.bots.bots))
         dismissedAtStart = closedAt
         if next != trigger { trigger = next }
         switch next {
@@ -1954,6 +1971,22 @@ struct ComposerView: View {
     private func clearKind() {
         Haptics.selection()
         replaceRun(with: "@")
+    }
+
+    private func pickRoomBot(_ bot: ComposerRoomBots.Candidate) {
+        Haptics.selection()
+        guard let trigger else { return }
+        dismissedAtStart = trigger.start
+        let inserted = ComposerRoomBots.insert(bot.slug, into: text, trigger: trigger)
+        setText(inserted.head, before: inserted.tail)
+    }
+
+    private func insertRoomMention(_ slug: String) {
+        justSent = nil
+        if case .at(_, let start) = trigger { dismissedAtStart = start }
+        let inserted = ComposerRoomBots.insert(slug, into: text, trigger: trigger)
+        setText(inserted.head, before: inserted.tail)
+        requestFocus()
     }
 
     private func pickReference(_ c: ReferenceCandidate) {

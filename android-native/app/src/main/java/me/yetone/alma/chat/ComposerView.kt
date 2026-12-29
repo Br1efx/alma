@@ -324,6 +324,10 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     // with Alma herself there is no Stop: you just keep texting, and what
     // you send joins the turn she is on.
     val personalChat = LocalPersonalChat.current
+    // A collaborative Bot Room: each member runs on its own model and effort,
+    // so room-level model/effort pickers are hidden and `@` lists room bots.
+    val botRoom = if (personalChat) null else app.bots.room(model.threadId)
+    val isBotRoom = botRoom != null
     val showsStop = model.isGenerating && !canSend && !personalChat
     // A conversation (not Alma's own): the field, and under it the tools
     // row, as on the desktop (Discord: Alex): +, More, reasoning effort,
@@ -1209,7 +1213,12 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
         }
         val (opened, closedSlash) = ComposerTrigger.open(head, dismissedSlashStart)
         dismissedSlashStart = closedSlash
-        val (next, closedAt) = ComposerTrigger.openAt(opened, dismissedAtStart, tokens.map { it.label })
+        val (next, closedAt) = ComposerTrigger.openAt(
+            opened,
+            dismissedAtStart,
+            tokens.map { it.label },
+            botSlugs = ComposerRoomBots.slugs(botRoom, app.bots.bots),
+        )
         dismissedAtStart = closedAt
         if (next != trigger) trigger = next
         when (next) {
@@ -1332,6 +1341,23 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     fun clearKind() {
         Haptics.selection()
         replaceRun("@")
+    }
+
+    fun pickRoomBot(bot: ComposerRoomBots.Candidate) {
+        Haptics.selection()
+        val t = trigger ?: return
+        dismissedAtStart = t.start
+        val (head, tail) = ComposerRoomBots.insert(bot.slug, text, t)
+        putBefore(tail, head)
+    }
+
+    fun insertRoomMention(slug: String) {
+        justSent = null
+        (trigger as? ComposerTrigger.At)?.let { dismissedAtStart = it.start }
+        val (head, tail) = ComposerRoomBots.insert(slug, text, trigger)
+        putBefore(tail, head)
+        runCatching { focusRequester.requestFocus() }
+        softKeyboard?.show()
     }
 
     fun pickReference(c: ReferenceCandidate) {
@@ -1509,6 +1535,13 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
         runCatching { focusRequester.requestFocus() }
         softKeyboard?.show()
     }
+    var lastMentionInsert by remember { mutableStateOf(model.mentionInsert) }
+    LaunchedEffect(model.mentionInsert) {
+        val insert = model.mentionInsert ?: return@LaunchedEffect
+        if (insert == lastMentionInsert) return@LaunchedEffect
+        lastMentionInsert = insert
+        insertRoomMention(insert.slug)
+    }
 
     // MARK: layout
 
@@ -1586,11 +1619,17 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
         AnimatedVisibility(tr is ComposerTrigger.At, enter = enterBottom, exit = exitBottom) {
             val q = (tr as? ComposerTrigger.At)?.query ?: ""
             val rs = ReferenceScope(q, kinds)
+            val roomBots = if (rs.kind == null) {
+                ComposerRoomBots.matching(rs.text, botRoom, app.bots.bots, model.thread?.model, app.settings.defaultModel, app.models)
+            } else {
+                emptyList()
+            }
             Box(Modifier.padding(top = 6.dp)) {
                 ReferencePanel(
                     rs.text, kinds, rs.kind, results, searching,
                     matchingKinds = rs.matchingKinds,
-                    onKind = ::pickKind, onClearKind = ::clearKind, onPick = ::pickReference,
+                    bots = roomBots,
+                    onKind = ::pickKind, onClearKind = ::clearKind, onBot = ::pickRoomBot, onPick = ::pickReference,
                 )
             }
         }
@@ -1889,7 +1928,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
                         // The main conversation has no title bar: its model is switched here,
                         // under a name that says so, the current model beneath it (a row
                         // titled only with the model's name went unnoticed; Discord: ferock).
-                        if (personalChat) {
+                        if (personalChat && !isBotRoom) {
                             add(MenuItem.Divider)
                             val current = app.models.firstOrNull { it.id == (model.ownModel ?: app.selectedModel) }
                             // And how full its context is, which the ring says elsewhere (Discord: ian).
@@ -1925,24 +1964,26 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
                     lead,
                 )
                 ComposerPermissionButton(app, model, lead)
-                if (currentModel?.reasoning == true) {
-                    ComposerEffortButton(modelLevels(currentModel), effort, { level ->
-                        app.updateReasoningEffort(level)
-                        val id = model.settingId
-                        if (id != null) app.scope.launch { app.setThreadEffort(id, level) } else model.applyEffort(level)
-                    }, Modifier.layoutId(ComposerBarLayout.YIELDS))
-                }
-                // Under the name only what tells it from another of that name.
-                val named = remember(currentModel, app.models) {
-                    currentModel?.let { m ->
-                        val shared = ModelRowText.sharedNames(app.models)
-                        val text = ModelRowText.of(m, shared)
-                        val twin = app.models.count { ModelRowText.of(it, shared).title == text.title } > 1
-                        text.title to (if (twin) text.detail else null)
+                if (!isBotRoom) {
+                    if (currentModel?.reasoning == true) {
+                        ComposerEffortButton(modelLevels(currentModel), effort, { level ->
+                            app.updateReasoningEffort(level)
+                            val id = model.settingId
+                            if (id != null) app.scope.launch { app.setThreadEffort(id, level) } else model.applyEffort(level)
+                        }, Modifier.layoutId(ComposerBarLayout.YIELDS))
                     }
+                    // Under the name only what tells it from another of that name.
+                    val named = remember(currentModel, app.models) {
+                        currentModel?.let { m ->
+                            val shared = ModelRowText.sharedNames(app.models)
+                            val text = ModelRowText.of(m, shared)
+                            val twin = app.models.count { ModelRowText.of(it, shared).title == text.title } > 1
+                            text.title to (if (twin) text.detail else null)
+                        }
+                    }
+                    ComposerModelButton(modelId, named?.first ?: L10n.tr("Model"), named?.second, { showModelPicker = true },
+                        Modifier.layoutId(ComposerBarLayout.FLEXIBLE))
                 }
-                ComposerModelButton(modelId, named?.first ?: L10n.tr("Model"), named?.second, { showModelPicker = true },
-                    Modifier.layoutId(ComposerBarLayout.FLEXIBLE))
                 val usage = model.contextUsage
                 if (usage != null) ComposerContextRingIfMessages(model, usage)
             }

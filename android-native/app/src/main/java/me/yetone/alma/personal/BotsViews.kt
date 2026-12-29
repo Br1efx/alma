@@ -335,7 +335,12 @@ private fun Modifier.goalTasksRoom(): Modifier {
 }
 
 @Composable
-fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifier) {
+fun BotRoomBannerView(
+    app: AppModel,
+    room: BotRoom,
+    modifier: Modifier = Modifier,
+    onMention: ((BotRoomMember) -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
     var expandedGoal by remember { mutableStateOf(false) }
     var showMembers by remember { mutableStateOf(false) }
@@ -387,6 +392,8 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
                 room.members.forEach { m ->
                     val isSpeaking = m.botId in thinkingIds
                     val tint = botReadableTint(m.color)
+                    val profileEnabled = app.bots.bot(m.botId)?.enabled ?: true
+                    val canMention = onMention != null && m.enabled && profileEnabled && m.slug.isNotEmpty()
                     Row(
                         Modifier
                             .clip(CircleShape)
@@ -395,6 +402,16 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
                                 if (isSpeaking) 1.dp else 0.5.dp,
                                 if (isSpeaking) tint.copy(alpha = 0.55f) else Theme.Palette.border,
                                 CircleShape,
+                            )
+                            .then(
+                                if (canMention) {
+                                    Modifier.clickable {
+                                        Haptics.selection()
+                                        onMention?.invoke(m)
+                                    }
+                                } else {
+                                    Modifier
+                                },
                             )
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
