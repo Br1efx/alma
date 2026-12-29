@@ -887,20 +887,21 @@ func (a *App) hdsList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 	} else {
 		s.accW = parts.acc.of(hdsDayKeyOf(now), func() float32 { return hdsAccWidthGroups(c, nowMs, pinned, list) })
 	}
+	allSpaces := project == nil && len(snap.Workspaces) > 1
 	a.hdsMigrateNote(c, p, sel) // the old herdr's chats can move into Herdr Core
 	if len(pinned) > 0 {
-		a.hdsPinnedSection(c, p, sel, pinned, project == nil, activeTab, nowMs)
+		a.hdsPinnedSection(c, p, sel, pinned, allSpaces, activeTab, nowMs)
 	}
 	if len(urgent) > 0 {
-		a.hdsNeedsYou(c, p, sel, needs, project == nil, activeTab, nowMs)
+		a.hdsNeedsYou(c, p, sel, needs, allSpaces, activeTab, nowMs)
 	}
 	// Put away, last under everything.
 	away := func() {
 		if len(laterRows) > 0 {
-			a.hdsLaterSection(c, p, sel, laterRows, laterMap, project == nil, activeTab, nowMs)
+			a.hdsLaterSection(c, p, sel, laterRows, laterMap, allSpaces, activeTab, nowMs)
 		}
 		if len(doneRows) > 0 {
-			a.hdsDoneSection(c, p, sel, doneRows, project == nil, activeTab, nowMs)
+			a.hdsDoneSection(c, p, sel, doneRows, allSpaces, activeTab, nowMs)
 		}
 	}
 	switch {
@@ -913,7 +914,7 @@ func (a *App) hdsList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 		return
 	case len(list) == 0 && (len(pinned) > 0 || len(snoozed) > 0 || len(laterRows) > 0 || len(doneRows) > 0):
 		if len(snoozed) > 0 {
-			a.hdsSnoozedSection(c, p, sel, snoozed, project == nil, activeTab, nowMs)
+			a.hdsSnoozedSection(c, p, sel, snoozed, allSpaces, activeTab, nowMs)
 		}
 		away()
 		return
@@ -928,7 +929,7 @@ func (a *App) hdsList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 	first := len(urgent) == 0 && len(pinned) == 0 && len(snoozed) == 0 && (len(snap.Workspaces) <= 1 || a.hdsFilterOn())
 	if s.bySmart && !tree {
 		if len(snoozed) > 0 {
-			a.hdsSnoozedSection(c, p, sel, snoozed, project == nil, activeTab, nowMs)
+			a.hdsSnoozedSection(c, p, sel, snoozed, allSpaces, activeTab, nowMs)
 		}
 		a.hdsSmart(c, p, sel, project, shown, activeTab, nowMs)
 		away()
@@ -936,7 +937,7 @@ func (a *App) hdsList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 	}
 	if s.byWorkspace || tree {
 		if len(snoozed) > 0 {
-			a.hdsSnoozedSection(c, p, sel, snoozed, project == nil, activeTab, nowMs)
+			a.hdsSnoozedSection(c, p, sel, snoozed, allSpaces, activeTab, nowMs)
 		}
 		if tree {
 			a.hdsTree(c, p, sel, shown, activeTab, nowMs)
@@ -1556,6 +1557,25 @@ type hdsRowFold struct {
 	hideMark bool
 }
 
+// hdsProjectTag is the workspace's name after a Herdr row's title when
+// conversations from multiple workspaces share one list (All view sorted by
+// status, Pinned, Needs you, Snoozed, Later, Done, Smart, All computers).
+// Matches sbProjectTag (sidebar_projname.go): muted, small, and shrinks before
+// the title on narrow sidebars so trailing status/time/actions stay clear.
+func hdsProjectTag(c *ui.Context, p *theme.Palette, name string, dimOp float32) ui.Element {
+	fg := hdsPick(p.MutedForeground.Alpha(0.6), p.Foreground.Alpha(0.4))
+	floor := float32(36)
+	if w, _ := c.MeasureText(0, ui.Span{Text: name, Size: sbProjSubFs, Weight: 500}); w > 0 && w < floor {
+		floor = w
+	}
+	el := ui.Text(c.Key("hdsWsTag"), name).Shrink(8).MinWidth(floor).MaxWidth(88).MaxLines(1).Ellipsis("…").
+		FontSize(sbProjSubFs).LineHeight(1.429).FontWeight(500).TextColor(fg)
+	if dimOp < 1 {
+		el.Opacity(dimOp)
+	}
+	return el
+}
+
 // hdsRow is ConversationRow.
 func (a *App) hdsRow(c *ui.Context, p *theme.Palette, sel hdsSel, cv herdr.Conversation, space string, showProject, active, muted bool, now int64) ui.Element {
 	return a.hdsRowFoldable(c, p, sel, cv, space, showProject, active, muted, now, nil, false)
@@ -1729,17 +1749,45 @@ func (a *App) hdsRowFoldable(c *ui.Context, p *theme.Palette, sel hdsSel, cv her
 			// does: it says something about the chat, so it needs no column
 			// of its own (one lined up across the list left Working's
 			// spinner rows a time's width of nothing).
+			showWS := showProject && space != ""
 			var t, bell ui.Element
+			titleWeight := 400
+			if cv.Unread {
+				titleWeight = 600
+			}
 			title := func() {
 				t = dimEl(a.hdsTitleFont(ui.Text(c, cv.Title), cv.Title).FontSize(textSm).LineHeight(lhSm).TextAlign(ui.Start).MaxLines(1).Ellipsis("…"))
 			}
-			if muted {
+			switch {
+			case showWS && muted:
+				ui.Row(c.Key("title-line")).FillWidth().Gap(4).AlignItems(ui.Center).MinWidth(0).Children(func() {
+					head := ui.Row(c.Key("title-head")).Grow(1).Shrink(1).MinWidth(0).Gap(4).AlignItems(ui.Center)
+					if w, _ := c.MeasureText(0, ui.Span{Text: cv.Title, Size: textSm, Weight: titleWeight}); w > 0 {
+						head.Basis(w + 15)
+					}
+					head.Children(func() {
+						title()
+						t.Shrink(1).MinWidth(0)
+						bell = dimEl(ui.Icon(c.Key("mute"), hdsIBellOff).Size(11, 11).Shrink(0).TextColor(p.Foreground.Alpha(0.3)).Label(i18n.T("herdr.sidebar.mutedMark", "Muted")))
+					})
+					hdsProjectTag(c, p, space, dimOp)
+				})
+			case showWS:
+				ui.Row(c.Key("title-line")).FillWidth().Gap(4).AlignItems(ui.Center).MinWidth(0).Children(func() {
+					title()
+					t.Grow(1).Shrink(1).MinWidth(0)
+					if w, _ := c.MeasureText(0, ui.Span{Text: cv.Title, Size: textSm, Weight: titleWeight}); w > 0 {
+						t.Basis(w)
+					}
+					hdsProjectTag(c, p, space, dimOp)
+				})
+			case muted:
 				ui.Row(c.Key("title-line")).Gap(4).AlignItems(ui.Center).MinWidth(0).Children(func() {
 					title()
 					t.Shrink(1).MinWidth(0)
 					bell = dimEl(ui.Icon(c.Key("mute"), hdsIBellOff).Size(11, 11).Shrink(0).TextColor(p.Foreground.Alpha(0.3)).Label(i18n.T("herdr.sidebar.mutedMark", "Muted")))
 				})
-			} else {
+			default:
 				title()
 			}
 			switch {

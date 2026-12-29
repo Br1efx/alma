@@ -472,7 +472,7 @@ func (a *App) hdsRenderBlocks(c *ui.Context, p *theme.Palette, sel hdsSel, keyPr
 			id := u.Lead.RowID()
 			space := ""
 			if w := snap.FindWorkspace(u.Lead.Tab.WorkspaceID); w != nil {
-				space = w.Title()
+				space = hdsWsTitle(snap, sel.Host, w)
 			}
 			el := ui.Column(c.Key("row:" + id)).Shrink(0).Radius(7).Transition(hdsItem())
 			if trackRowAt {
@@ -516,7 +516,7 @@ func (a *App) hdsRenderAlmaLegionBlock(c *ui.Context, p *theme.Palette, sel hdsS
 		muted := sel.State.MutedTabs[cv.Tab.ID] || (sel.State.Muted != nil && sel.State.Muted[cv.Tab.WorkspaceID])
 		space := ""
 		if w := snap.FindWorkspace(cv.Tab.WorkspaceID); w != nil {
-			space = w.Title()
+			space = hdsWsTitle(snap, sel.Host, w)
 		}
 		active := cv.RowID() == activeTab
 		return a.hdsRowFoldable(c, p, sel, cv, space, showProject, active, muted, now, &hdsRowFold{hideMark: true}, dim)
@@ -574,7 +574,7 @@ func (a *App) hdsRenderGroupBlock(c *ui.Context, p *theme.Palette, sel hdsSel, k
 				id := u.Lead.RowID()
 				space := ""
 				if w := snap.FindWorkspace(u.Lead.Tab.WorkspaceID); w != nil {
-					space = w.Title()
+					space = hdsWsTitle(snap, sel.Host, w)
 				}
 				topReach := float32(0)
 				if i == 0 {
@@ -650,9 +650,11 @@ func (a *App) hdsGroupHeader(c *ui.Context, p *theme.Palette, sel hdsSel, key st
 	b.Children(func() {
 		sbHeadLeadBare(c, p, !collapsed)
 		sbHeadName(c, p, g.Name).Grow(1)
-		if showSingleWS && singleWS != nil && singleWS.Title() != "" {
-			ui.Text(c, singleWS.Title()).FontSize(hdsSubFs()).LineHeight(1.4).TextColor(mutedFg.Alpha(0.75)).
-				Shrink(1).MaxLines(1).Ellipsis("…")
+		if showSingleWS && singleWS != nil {
+			if wsTitle := hdsWsTitle(sel.State.Snapshot, sel.Host, singleWS); wsTitle != "" {
+				ui.Text(c, wsTitle).FontSize(hdsSubFs()).LineHeight(1.4).TextColor(mutedFg.Alpha(0.75)).
+					Shrink(1).MaxLines(1).Ellipsis("…")
+			}
 		}
 		if collapsed {
 			switch st := hdsGroupStatusWithLeads(units, a.hdsActiveHerdrLeads(hostID)); st {

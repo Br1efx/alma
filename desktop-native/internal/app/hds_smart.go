@@ -250,7 +250,7 @@ func (a *App) hdsSmart(c *ui.Context, p *theme.Palette, sel hdsSel, project *her
 	a.hdsSmartNotice(c, p, sel, sc)
 
 	cats, byCat, uncat := hdsSmartBuckets(sc, units)
-	showProject := project == nil
+	showProject := project == nil && len(sel.State.Snapshot.Workspaces) > 1
 	a.hds.accW = hdsAccWidthUnits(c, units, now)
 
 	renderSection := func(cat herdr.SmartCategory, isUncat bool, secUnits []hdsUnit) {

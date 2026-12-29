@@ -201,21 +201,22 @@ func (a *App) hdsAttention(c *ui.Context, p *theme.Palette, sel hdsSel, project 
 	// kept while the list is the same (hds_listmemo.go).
 	secs := a.hdsSectionUnitsKept(hostID, shown, urgent, activeTab, groups)
 	working, settled := secs.working, secs.settled
+	snap := sel.State.Snapshot
+	showProject := project == nil && len(snap.Workspaces) > 1
 	day := hdsDayKeyOf(time.UnixMilli(now))
 	if len(working) > 0 {
 		a.hdsFoldSection(c, p, "wk", i18n.T("herdr.sidebar.workingSection", "Working"), len(working), false, &s.workingFolded, "alma.herdr.workingFolded", func() {
 			// A section's own width: Working's are spinners, not times.
 			s.accW = secs.acc.of(day, func() float32 { return hdsAccWidthUnits(c, working, now) })
-			a.hdsWorkingUnits(c, p, sel, working, project == nil, activeTab, now)
+			a.hdsWorkingUnits(c, p, sel, working, showProject, activeTab, now)
 		})
 	}
 	if len(snoozed) > 0 {
-		a.hdsSnoozedSection(c, p, sel, snoozed, project == nil, activeTab, now)
+		a.hdsSnoozedSection(c, p, sel, snoozed, showProject, activeTab, now)
 	}
 	if len(settled) == 0 {
 		return
 	}
-	snap := sel.State.Snapshot
 	if !hdsKnowsTimes(snap) {
 		// An older computer doesn't say when chats moved: one Settled
 		// section, by workspace, as before.
@@ -234,7 +235,7 @@ func (a *App) hdsAttention(c *ui.Context, p *theme.Palette, sel hdsSel, project 
 		key, folded, pref := a.hdsTimeFold(sec)
 		a.hdsFoldSection(c, p, key, hdsTimeSectionTitle(sec), len(units), false, folded, pref, func() {
 			s.accW = times.accW(c, sec, now)
-			a.hdsTimeUnits(c, p, sel, key, units, project == nil, activeTab, now)
+			a.hdsTimeUnits(c, p, sel, key, units, showProject, activeTab, now)
 		})
 	}
 }

@@ -313,7 +313,18 @@ func (a *App) hdsSnoozedRow(c *ui.Context, p *theme.Palette, sel hdsSel, u hdsUn
 			hdsAgentMark(c, p, agent, true, true).Margin(4.5, 0, 0, 0)
 		}
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			a.hdsTitleFont(ui.Text(c, cv.Title), cv.Title).FontSize(textSm).LineHeight(lhSm).TextColor(fg).TextAlign(ui.Start).MaxLines(1).Ellipsis("…")
+			if showProject && space != "" {
+				ui.Row(c.Key("title-line")).FillWidth().Gap(4).AlignItems(ui.Center).MinWidth(0).Children(func() {
+					t := a.hdsTitleFont(ui.Text(c, cv.Title), cv.Title).FontSize(textSm).LineHeight(lhSm).TextColor(fg).TextAlign(ui.Start).MaxLines(1).Ellipsis("…").
+						Grow(1).Shrink(1).MinWidth(0)
+					if w, _ := c.MeasureText(0, ui.Span{Text: cv.Title, Size: textSm, Weight: 400}); w > 0 {
+						t.Basis(w)
+					}
+					hdsProjectTag(c, p, space, 1)
+				})
+			} else {
+				a.hdsTitleFont(ui.Text(c, cv.Title), cv.Title).FontSize(textSm).LineHeight(lhSm).TextColor(fg).TextAlign(ui.Start).MaxLines(1).Ellipsis("…")
+			}
 			ui.Text(c, sub).FontSize(11).LineHeight(15.0 / 11.0).FontFeatures("tnum").TextColor(p.MutedForeground).TextAlign(ui.Start).MaxLines(1).Ellipsis("…")
 		})
 		if hov && s.drag == nil {

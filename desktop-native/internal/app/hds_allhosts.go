@@ -281,11 +281,12 @@ func (a *App) hdsAllHost(c *ui.Context, p *theme.Palette, hs hdsSel, rows hdsAll
 		shown++
 		groups[r.rank] = append(groups[r.rank], r.u)
 	}
+	showProject := len(st.Snapshot.Workspaces) > 1
 	s.accW = hdsAccWidth(c, list, now)
 	ui.Column(c.Key("rows")).Shrink(0).FillWidth().Padding(2, 0, 0, 0).Children(func() {
 		for rank, keys := range [3]string{"ny", "wk", "st"} {
 			if len(groups[rank]) > 0 {
-				a.hdsRenderBlocks(c, p, hs, keys, groups[rank], true, activeTab, now, rank == 1, false)
+				a.hdsRenderBlocks(c, p, hs, keys, groups[rank], showProject, activeTab, now, rank == 1, false)
 			}
 		}
 	})

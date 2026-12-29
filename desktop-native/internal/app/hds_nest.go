@@ -520,9 +520,20 @@ func (a *App) hdsUnitRows(c *ui.Context, p *theme.Palette, sel hdsSel, u hdsUnit
 	if sel.Host != nil && sel.Host.ID != "" {
 		hostID = sel.Host.ID
 	}
+	snap := sel.State.Snapshot
 	oneFold := func(cv herdr.Conversation, fold *hdsRowFold) ui.Element {
 		active := cv.RowID() == activeTab
-		return a.hdsRowFoldable(c, p, sel, cv, space, showProject, active, muted, now, fold, dim)
+		rowSpace, rowShow := space, showProject
+		if cv.RowID() != u.Lead.RowID() {
+			if showProject && cv.Tab.WorkspaceID != "" && cv.Tab.WorkspaceID != u.Lead.Tab.WorkspaceID {
+				if w := snap.FindWorkspace(cv.Tab.WorkspaceID); w != nil {
+					rowSpace = hdsWsTitle(snap, sel.Host, w)
+				}
+			} else {
+				rowShow = false
+			}
+		}
+		return a.hdsRowFoldable(c, p, sel, cv, rowSpace, rowShow, active, muted, now, fold, dim)
 	}
 	one := func(cv herdr.Conversation) ui.Element { return oneFold(cv, nil) }
 
