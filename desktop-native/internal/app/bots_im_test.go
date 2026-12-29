@@ -1011,3 +1011,75 @@ func TestBotIMAttemptCompletion(t *testing.T) {
 		t.Errorf("silent sentinel leaked into Bot IM stream: %q", texts)
 	}
 }
+
+// Clicking an image in a Bot DM / room bubble that contains multiple images
+// opens the lightbox with the full message image set positioned at that image,
+// matching regular chat bubbles.
+func TestBotIMMultiImageLightbox(t *testing.T) {
+	a := New()
+	t.Cleanup(a.Close)
+	a.botsEnsureMaps()
+	const thread = "th_room_multi_img"
+	a.bots.bots = []api.BotProfile{{ID: "alma", Slug: "alma", Name: "Alma", Color: "#d97757", DmThreadID: ptr(thread)}}
+
+	const (
+		u1 = "http://127.0.0.1:1/u/b1.png"
+		u2 = "http://127.0.0.1:1/u/b2.png"
+		u3 = "http://127.0.0.1:1/u/b3.png"
+	)
+	bmp := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 120, 80)))
+	a.msgState().media.pics = map[string]*cvTeamPic{
+		u1: {src: bmp},
+		u2: {src: bmp},
+		u3: {src: bmp},
+	}
+
+	base := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	ts := a.state(thread)
+	ts.data = &api.ThreadWithMessages{Thread: api.Thread{ID: thread, Title: "Alma"}}
+	ts.data.Messages = []api.Message{
+		botIMMsgAt(t, "m1", "assistant", base,
+			map[string]any{"type": "text", "text": "three shots"},
+			map[string]any{"type": "file", "mediaType": "image/png", "filename": "b1.png", "url": u1},
+			map[string]any{"type": "file", "mediaType": "application/pdf", "filename": "notes.pdf", "url": "http://127.0.0.1:1/u/notes.pdf"},
+			map[string]any{"type": "file", "mediaType": "image/png", "filename": "b2.png", "url": u2},
+			map[string]any{"type": "file", "mediaType": "image/png", "filename": "b3.png", "url": u3},
+		),
+	}
+
+	p := theme.Light()
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Background(p.Background).Children(func() {
+			a.botIMChat(c, p, ts)
+			a.msgMediaOverlay(c, p)
+		})
+	}, 900, 1000)
+	botIMPump(tt)
+
+	imgs := tt.FindAll("Image")
+	if len(imgs) != 3 {
+		t.Fatalf("expected 3 rendered images in Bot IM bubble, got %d", len(imgs))
+	}
+	// Click the middle image (index 1).
+	r := imgs[1]
+	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	tt.Frame()
+
+	lb := &a.msgState().media.lb
+	if !lb.img.lb.open || len(lb.img.lb.imgs) != 3 || lb.img.lb.idx != 1 || lb.img.lb.counter != "2 / 3" {
+		t.Fatalf("bot IM lightbox = open:%v len:%d idx:%d counter:%q imgs:%+v", lb.img.lb.open, len(lb.img.lb.imgs), lb.img.lb.idx, lb.img.lb.counter, lb.img.lb.imgs)
+	}
+	if lb.img.lb.imgs[0].url != u1 || lb.img.lb.imgs[1].url != u2 || lb.img.lb.imgs[2].url != u3 {
+		t.Fatalf("bot IM lightbox order mismatch: %+v", lb.img.lb.imgs)
+	}
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if lb.img.lb.idx != 2 || lb.img.lb.counter != "3 / 3" {
+		t.Fatalf("after KeyRight: idx:%d counter:%q", lb.img.lb.idx, lb.img.lb.counter)
+	}
+	tt.Key(0, ui.KeyLeft)
+	tt.Frame()
+	if lb.img.lb.idx != 1 || lb.img.lb.counter != "2 / 3" {
+		t.Fatalf("after KeyLeft: idx:%d counter:%q", lb.img.lb.idx, lb.img.lb.counter)
+	}
+}

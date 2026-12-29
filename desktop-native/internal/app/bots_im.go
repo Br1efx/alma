@@ -703,7 +703,7 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 						continue
 					}
 					drawn = true
-					a.msgImageFit(c, p, ts, u, name, imgMaxW, maxH, botIMImgR, false)
+					a.msgImageFit(c, p, ts, u, name, imgMaxW, maxH, botIMImgR, false, a.msgFileImgSet(ts, r.msg, i))
 					continue
 				}
 				drawn = true

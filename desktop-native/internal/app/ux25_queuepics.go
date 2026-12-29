@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
@@ -21,9 +22,36 @@ func ux25AttViewable(at *cmpAtt) bool {
 	return strings.HasPrefix(at.mediaType, "image/") && !at.uploading && at.dataURL != "" && !strings.HasPrefix(at.dataURL, "data:text")
 }
 
-// ux25AttOpen opens at in the lightbox.
-func (a *App) ux25AttOpen(c *ui.Context, key string, at *cmpAtt) {
-	a.msgLightbox(c, at.dataURL, at.name, key, false)
+// ux25AttImgSet collects the viewable images in atts and positions the set at
+// target, or returns an empty set when fewer than two are viewable or target
+// is absent.
+func ux25AttImgSet(atts []*cmpAtt, target *cmpAtt, threadID string) msgImgSet {
+	var imgs []api.GwImage
+	idx := -1
+	for _, x := range atts {
+		if x == nil || !ux25AttViewable(x) {
+			continue
+		}
+		if x == target {
+			idx = len(imgs)
+		}
+		imgs = append(imgs, api.GwImage{
+			ID:        x.dataURL,
+			URL:       x.dataURL,
+			Filename:  x.name,
+			MediaType: x.mediaType,
+			ThreadID:  threadID,
+		})
+	}
+	if len(imgs) < 2 || idx < 0 {
+		return msgImgSet{}
+	}
+	return msgImgSet{imgs: imgs, idx: idx}
+}
+
+// ux25AttOpen opens at in the lightbox alongside its viewable siblings in atts.
+func (a *App) ux25AttOpen(c *ui.Context, key string, atts []*cmpAtt, at *cmpAtt) {
+	a.msgLightboxSet(c, ux25AttImgSet(atts, at, key), at.dataURL, at.name, key, false)
 }
 
 // ux25QueueThumbs is a queued message's images, small, each opening the
@@ -42,7 +70,7 @@ func (a *App) ux25QueueThumbs(c *ui.Context, p *theme.Palette, key string, m *cm
 			ui.Image(c, at.thumb).Size(22.75, 22.75).Radius(radiusXs).Border(1, p.Border.Alpha(0.5))
 		})
 		if b.Clicked() {
-			a.ux25AttOpen(c, key, at)
+			a.ux25AttOpen(c, key, m.atts, at)
 		}
 	}
 }

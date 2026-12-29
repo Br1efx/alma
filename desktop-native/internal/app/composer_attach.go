@@ -487,7 +487,7 @@ func (a *App) cmpAttChip(c *ui.Context, p *theme.Palette, key string, at *cmpAtt
 		chip.Cursor(ui.CursorPointer)
 	}
 	if chip.Clicked() && view {
-		a.ux25AttOpen(c, key, at)
+		a.ux25AttOpen(c, key, a.cmp.atts[key], at)
 	}
 	if chip.Clicked() && preview {
 		// The artifact sidebar's file preview belongs to the side panel; open
