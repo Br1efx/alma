@@ -257,16 +257,25 @@ func (a *App) artTermGrid(c *ui.Context, p *theme.Palette, s *artState, ss *artT
 		cx, cy, _ := vt.Cursor()
 		g.TextCaret(ui.Rect{X: float32(cx) * m.cw, Y: float32(cy) * m.ch, W: m.cw, H: m.ch})
 	}
-	g.HandleInput(func(ev ui.InputEvent) bool { return a.artTermInput(st, ss, m, ev) })
+	services := c.Services()
+	g.HandleInput(func(ev ui.InputEvent) bool { return a.artTermInput(st, ss, m, ev, services.ReadClipboard) })
 	// Ctrl+L clears the shell's screen: the window's Ctrl+L (Focus Input
 	// on Windows and Linux) claims it before HandleInput sees it, so the
 	// focused terminal takes it as its own shortcut, the innermost one.
 	if g.Shortcut(ui.Ctrl, ui.KeyL) {
-		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyL, Mods: ui.Ctrl, Time: c.Now()})
+		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyL, Mods: ui.Ctrl, Time: c.Now()}, services.ReadClipboard)
 	}
 	// F5 likewise, which runs a cut-off turn again (retry_key.go).
 	if k, ok := a.retryTurnFnKey(); ok && g.Shortcut(0, k) {
-		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: k, Time: c.Now()})
+		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: k, Time: c.Now()}, services.ReadClipboard)
+	}
+	// Terminal paste takes priority over window shortcuts such as
+	// toggleWhisper (default Ctrl+Shift+V on Windows and Linux).
+	if hdtCtrlCopies && g.Shortcut(ui.Ctrl|ui.Shift, ui.KeyV) {
+		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyV, Mods: ui.Ctrl | ui.Shift, Time: c.Now()}, services.ReadClipboard)
+	}
+	if hdtCtrlCopies && hdtCtrlVPastes && g.Shortcut(ui.Ctrl, ui.KeyV) {
+		a.artTermInput(st, ss, m, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyV, Mods: ui.Ctrl, Time: c.Now()}, services.ReadClipboard)
 	}
 	a.artTermTabKeys(g, s) // artifacts_term_keys.go
 	g.ContextMenu(func(m *ui.Menu) {
@@ -293,7 +302,6 @@ func (a *App) artTermGrid(c *ui.Context, p *theme.Palette, s *artState, ss *artT
 	if ss.cacheKey != key {
 		ss.cacheKey, ss.rows = key, nil
 	}
-	services := c.Services()
 	g.Draw(func(pt *ui.Painter, r ui.Rect) {
 		if r.W > 0 && r.H > 0 && (math.Abs(float64(r.W-b.W)) > 0.5 || math.Abs(float64(r.H-b.H)) > 0.5) {
 			services.Invalidate()
@@ -736,14 +744,19 @@ func (a *App) artTermSend(ss *artTermSession, data string) {
 
 // artTermInput takes the grid's keys, text, edit commands, pointer and
 // wheel.
-func (a *App) artTermInput(st *artTermState, ss *artTermSession, m *artTermMetrics, ev ui.InputEvent) bool {
+func (a *App) artTermInput(st *artTermState, ss *artTermSession, m *artTermMetrics, ev ui.InputEvent, readClip func() string) bool {
 	vt := ss.vt
 	if vt == nil {
 		return false
 	}
 	switch ev.Kind {
 	case ui.InputKeyDown:
-		if artTermClipKey(st, ss, ev) {
+		if artTermClipKey(st, ss, ev, readClip) {
+			if t := st.pasteText; t != "" {
+				st.pasteText = ""
+				ss.blinkFrom = ev.Time
+				a.artTermPaste(ss, t)
+			}
 			return true
 		}
 		seq, scroll := artTermKey(vt, ev)
@@ -795,10 +808,12 @@ func (a *App) artTermInput(st *artTermState, ss *artTermSession, m *artTermMetri
 // artTermClipKey is the herdr screen's clipKey in this terminal: on
 // Windows and Linux (hdtCtrlCopies) Ctrl+Shift+C copies and Ctrl+Shift+V
 // pastes, as Windows Terminal and the Linux terminals do, and Ctrl+C
-// copies a selection, letting go of it, and is ^C without one. Before,
-// only the Edit menu's Copy and Paste reached it, which the window on
-// Windows and Linux has not got: Ctrl+Shift+V typed ^V (Discord: tangcuyu).
-func artTermClipKey(st *artTermState, ss *artTermSession, ev ui.InputEvent) bool {
+// copies a selection, letting go of it, and is ^C without one. On
+// Windows (hdtCtrlVPastes) Ctrl+V pastes clipboard text when non-empty
+// and falls back to ^V otherwise. Before, only the Edit menu's Copy and
+// Paste reached it, which the window on Windows and Linux has not got:
+// Ctrl+Shift+V typed ^V (Discord: tangcuyu).
+func artTermClipKey(st *artTermState, ss *artTermSession, ev ui.InputEvent, readClip func() string) bool {
 	if !hdtCtrlCopies {
 		return false
 	}
@@ -815,6 +830,14 @@ func artTermClipKey(st *artTermState, ss *artTermSession, ev ui.InputEvent) bool
 	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift:
 		st.pasteReq = true
 		return true
+	case hdtCtrlVPastes && key == ui.KeyV && mods == ui.Ctrl:
+		if readClip != nil {
+			if t := readClip(); t != "" {
+				st.pasteText = t
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }

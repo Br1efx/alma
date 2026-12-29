@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/yetone/alma/desktop-native/internal/herdr"
@@ -289,8 +290,8 @@ func TestE2EHdtScreenEscape(t *testing.T) {
 // Command+C and Command+V are the Edit menu's and Ctrl+C is always ^C.
 // The right-click menu copies and pastes on both.
 func TestE2EHdtScreenClipboard(t *testing.T) {
-	old := hdtCtrlCopies
-	t.Cleanup(func() { hdtCtrlCopies = old })
+	oldCopies, oldVPastes := hdtCtrlCopies, hdtCtrlVPastes
+	t.Cleanup(func() { hdtCtrlCopies, hdtCtrlVPastes = oldCopies, oldVPastes })
 	f := hdtLoadFixtures(t)
 	var mu sync.Mutex
 	var keys, texts []string
@@ -373,7 +374,7 @@ func TestE2EHdtScreenClipboard(t *testing.T) {
 	}
 
 	// Windows and Linux.
-	hdtCtrlCopies = true
+	hdtCtrlCopies, hdtCtrlVPastes = true, true
 	selectWord()
 	reset()
 	tt.SetClipboard("")
@@ -402,6 +403,31 @@ func TestE2EHdtScreenClipboard(t *testing.T) {
 	tt.SetClipboard(pasted)
 	tt.Key(ui.Ctrl|ui.Shift, ui.KeyV)
 	pastedText("Ctrl+Shift+V")
+
+	// Windows Ctrl+V: pastes text when present, falls back to ^V when empty
+	// or image-only.
+	tt.SetClipboard(pasted)
+	tt.Key(ui.Ctrl, ui.KeyV)
+	pastedText("Windows Ctrl+V with text")
+	tt.SetClipboard("")
+	tt.Key(ui.Ctrl, ui.KeyV)
+	p.until(t, "Windows Ctrl+V empty fallback", 5*time.Second, tt, func() bool { k, _ := sent(); return slices.Contains(k, "ctrl+v") })
+	reset()
+	tt.SetClipboard("")
+	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, []byte("fake-png")))))
+	tt.Key(ui.Ctrl, ui.KeyV)
+	p.until(t, "Windows Ctrl+V image-only fallback", 5*time.Second, tt, func() bool { k, _ := sent(); return slices.Contains(k, "ctrl+v") })
+	reset()
+
+	// Linux Ctrl+V: stays ^V even when clipboard has text.
+	hdtCtrlVPastes = false
+	tt.Frame()
+	tt.SetClipboard(pasted)
+	tt.Key(ui.Ctrl, ui.KeyV)
+	p.until(t, "Linux Ctrl+V stays ^V", 5*time.Second, tt, func() bool { k, _ := sent(); return slices.Contains(k, "ctrl+v") })
+	reset()
+	hdtCtrlVPastes = true
+	tt.Frame()
 
 	// The right-click menu: Copy only with a selection, Paste always, and
 	// the opt-in to send right-clicks to a program that takes the mouse.

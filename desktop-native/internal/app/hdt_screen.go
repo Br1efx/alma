@@ -517,6 +517,7 @@ type hdtScreenState struct {
 	copyReq         bool
 	copyClear       bool // let go of the selection once copied (hdtCtrlCopies)
 	pasteReq        bool
+	pasteText       string // clipboard text queued by Windows Ctrl+V (clipKey)
 	sel             hdtSel
 	selMode         hdtSelMode
 	selFrom, selTo  [2]int // the word or line a double or triple click took
@@ -913,6 +914,14 @@ func (a *App) hdtScreenIn(c *ui.Context, p *theme.Palette, pane *hdtPane, inDock
 		if k, ok := a.retryTurnFnKey(); ok && g.Shortcut(0, k) && st.composing == "" {
 			a.hdtScreenInput(st, pane, ui.InputEvent{Kind: ui.InputKeyDown, Key: k, Time: c.Now()})
 		}
+		// Terminal paste takes priority over window shortcuts such as
+		// toggleWhisper (default Ctrl+Shift+V on Windows and Linux).
+		if hdtCtrlCopies && g.Shortcut(ui.Ctrl|ui.Shift, ui.KeyV) && st.composing == "" {
+			a.hdtScreenInput(st, pane, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyV, Mods: ui.Ctrl | ui.Shift, Time: c.Now()})
+		}
+		if hdtCtrlCopies && hdtCtrlVPastes && g.Shortcut(ui.Ctrl, ui.KeyV) && st.composing == "" {
+			a.hdtScreenInput(st, pane, ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyV, Mods: ui.Ctrl, Time: c.Now()})
+		}
 		st.appMouse, st.cellW, st.mouseCols, st.mouseRows = nil, shownSize*cell, columns, fs.Rows
 		if st.history == nil && !(s.mode == "reflow" && windowColumns < columns) {
 			st.appMouse = fs.Mouse
@@ -1086,8 +1095,13 @@ func (st *hdtScreenState) pos(x, y float32) [2]int {
 // Edit menu (InputCommand), and Ctrl+C is always ^C.
 var hdtCtrlCopies = runtime.GOOS != "darwin"
 
+// hdtCtrlVPastes has Ctrl+V paste clipboard text on Windows, falling back
+// to ^V when the clipboard has no text (empty or image-only, so programs
+// that read clipboard images on ^V still receive it).
+var hdtCtrlVPastes = runtime.GOOS == "windows"
+
 // clipKey takes a clipboard key of hdtCtrlCopies.
-func (st *hdtScreenState) clipKey(ev ui.InputEvent) bool {
+func (st *hdtScreenState) clipKey(ev ui.InputEvent, readClip func() string) bool {
 	if !hdtCtrlCopies {
 		return false
 	}
@@ -1104,6 +1118,14 @@ func (st *hdtScreenState) clipKey(ev ui.InputEvent) bool {
 	case key == ui.KeyV && mods == ui.Ctrl|ui.Shift:
 		st.pasteReq = true
 		return true
+	case hdtCtrlVPastes && key == ui.KeyV && mods == ui.Ctrl:
+		if readClip != nil {
+			if t := readClip(); t != "" {
+				st.pasteText = t
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -1133,7 +1155,11 @@ func (a *App) hdtScreenInput(st *hdtScreenState, pane *hdtPane, ev ui.InputEvent
 		if st.composing != "" {
 			return false
 		}
-		if st.clipKey(ev) {
+		if st.clipKey(ev, st.built.services.ReadClipboard) {
+			if t := st.pasteText; t != "" {
+				st.pasteText = ""
+				a.hdtSend(st, herdr.TerminalInput{Text: herdr.PastedText(t)})
+			}
 			return true
 		}
 		if a.n3bPageKey(st, pane, ev) {

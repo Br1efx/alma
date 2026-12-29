@@ -72,6 +72,7 @@ type artTermState struct {
 	copyReq    bool
 	copyClear  bool // let go of the selection once copied (artTermClipKey)
 	pasteReq   bool
+	pasteText  string // clipboard text queued by Windows Ctrl+V (artTermClipKey)
 	// gridFocused: a session's screen has the keyboard, as of the last
 	// frame that built the tab (artTermCloseFocused).
 	gridFocused bool
