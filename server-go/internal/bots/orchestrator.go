@@ -200,10 +200,10 @@ type Orchestrator struct {
 
 	// Concurrent rooms (room_lanes.go).
 	rooms      map[string]*roomLaneState
-	laneOwners map[string]*roomRunner   // lane thread → its runner
-	laneWaits  map[string]chan laneDone // lane thread → the run waiting for its turn to end
-	laneLeft   map[string]bool          // lanes a stopped turn had not left in time
-	laneSeen   map[string]time.Time     // lane thread → its turn's newest sign of life
+	laneOwners map[string]*roomRunner // lane thread → its runner
+	laneWaits  map[string]*laneWait   // lane thread → the run waiting for its turn to end
+	laneLeft   map[string]bool        // lanes a stopped turn had not left in time
+	laneSeen   map[string]time.Time   // lane thread → its turn's newest sign of life
 	bigSem     roomSem
 	triageSem  roomSem
 	pacer      *adaptivePacer
@@ -1102,6 +1102,10 @@ func (o *Orchestrator) ObserveThreadEvent(frame []byte) {
 	typ, _ := top.Val("type").(string)
 	if typ == "thread_updated" {
 		o.observeRename(top)
+		return
+	}
+	if typ == "thread_generating" {
+		o.observeLaneGenerating(top)
 		return
 	}
 	if typ != "generation_completed" && typ != "generation_stopped" && typ != "generation_error" {

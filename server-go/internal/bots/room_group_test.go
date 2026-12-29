@@ -27,8 +27,10 @@ func fastRoomTiming(t *testing.T, o *Orchestrator) {
 	rw, rp, li, fr := roomRestartWithin, roomRoutedPoll, roomLaneIdle, roomFailedRetry
 	roomRoutedPoll, roomFailedRetry = time.Millisecond, 5*time.Millisecond
 	lp, lsa, lag, lse, lr, lrc := roomLanePoll, roomLaneStopAfter, roomLaneStopAgain, roomLaneSettle, roomLaneRetry, roomLaneRetryCap
+	lap, lgog, lgg := roomLaneAlivePoll, roomLaneGenOffGrace, roomLaneGoneGrace
 	roomLanePoll, roomLaneStopAfter, roomLaneStopAgain, roomLaneSettle = 2*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond
 	roomLaneRetry, roomLaneRetryCap = 10*time.Millisecond, 40*time.Millisecond
+	roomLaneAlivePoll, roomLaneGenOffGrace, roomLaneGoneGrace = 10*time.Millisecond, 25*time.Millisecond, 60*time.Millisecond
 	t.Cleanup(func() {
 		// The bots still running read these: stop them and wait until they
 		// are gone before putting the timing back.
@@ -49,6 +51,7 @@ func fastRoomTiming(t *testing.T, o *Orchestrator) {
 		roomSpokenYieldLimit = sl
 		roomRestartWithin, roomRoutedPoll, roomLaneIdle, roomFailedRetry = rw, rp, li, fr
 		roomLanePoll, roomLaneStopAfter, roomLaneStopAgain, roomLaneSettle, roomLaneRetry, roomLaneRetryCap = lp, lsa, lag, lse, lr, lrc
+		roomLaneAlivePoll, roomLaneGenOffGrace, roomLaneGoneGrace = lap, lgog, lgg
 	})
 	o.pacer = newAdaptivePacer(time.Millisecond, 8*time.Millisecond)
 }

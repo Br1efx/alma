@@ -102,6 +102,17 @@ var (
 	roomLaneStopAfter = 400 * time.Millisecond
 	roomLaneStopAgain = 1500 * time.Millisecond
 	roomLaneSettle    = 300 * time.Millisecond
+	// roomLaneAlivePoll checks whether a waited lane is still generating.
+	// When a turn ends without a terminal generation_* frame (for example
+	// an unexpected AbortError or watchdog abort that only broadcasts
+	// thread_generating:false, or a dropped runner/claim), laneEnd waits
+	// roomLaneGenOffGrace after a non-reset thread_generating:false — or
+	// roomLaneGoneGrace of continuous !IsGenerating with no live frames —
+	// so any trailing generation_error/generation_stopped still wins before
+	// the lane is released instead of hanging until roomLaneIdle.
+	roomLaneAlivePoll   = 2 * time.Second
+	roomLaneGenOffGrace = 1500 * time.Millisecond
+	roomLaneGoneGrace   = 5 * time.Second
 	// roomLaneRetry is the wait before a wake whose turn never got into its
 	// lane is tried again; it doubles up to roomLaneRetryCap.
 	roomLaneRetry    = 3 * time.Second
@@ -546,6 +557,11 @@ type laneDone struct {
 	data *jsonx.Object
 }
 
+type laneWait struct {
+	done   chan laneDone
+	genOff chan struct{}
+}
+
 func (o *Orchestrator) laneInitLocked() {
 	if o.rooms == nil {
 		o.rooms = map[string]*roomLaneState{}
@@ -554,7 +570,7 @@ func (o *Orchestrator) laneInitLocked() {
 		o.laneOwners = map[string]*roomRunner{}
 	}
 	if o.laneWaits == nil {
-		o.laneWaits = map[string]chan laneDone{}
+		o.laneWaits = map[string]*laneWait{}
 	}
 	if o.laneLeft == nil {
 		o.laneLeft = map[string]bool{}
@@ -1458,21 +1474,27 @@ func (out laneOutcome) model(asked string) string {
 }
 
 // waitLane registers the wait for the next end of a turn in lane.
-func (o *Orchestrator) waitLane(lane string) chan laneDone {
-	ch := make(chan laneDone, 1)
+func (o *Orchestrator) waitLane(lane string) *laneWait {
+	w := &laneWait{
+		done:   make(chan laneDone, 1),
+		genOff: make(chan struct{}, 1),
+	}
 	o.mu.Lock()
 	o.laneInitLocked()
-	o.laneWaits[lane] = ch
+	o.laneWaits[lane] = w
 	o.mu.Unlock()
-	return ch
+	return w
 }
 
-func (o *Orchestrator) unwaitLane(lane string, ch chan laneDone) {
+func (o *Orchestrator) unwaitLane(lane string, w *laneWait) bool {
 	o.mu.Lock()
-	if o.laneWaits[lane] == ch {
+	defer o.mu.Unlock()
+	if o.laneWaits[lane] == w {
 		delete(o.laneWaits, lane)
+		delete(o.laneSeen, lane)
+		return true
 	}
-	o.mu.Unlock()
+	return false
 }
 
 // laneTurn runs one turn in a lane and waits for it to end. Only this
@@ -1495,12 +1517,12 @@ func (o *Orchestrator) laneTurn(ctx context.Context, host RoomHost, opts StartBo
 		// Each try waits on a channel of its own: a leftover's end must not
 		// be read as this turn's, or its old words are posted as the answer.
 		shown := host.ThreadMessageCount(ctx, lane)
-		ch := o.waitLane(lane)
+		w := o.waitLane(lane)
 		err := host.StartBotTurn(ctx, opts)
 		if err == nil {
-			return o.laneEnd(ctx, host, lane, ch, shown)
+			return o.laneEnd(ctx, host, lane, w, shown)
 		}
-		o.unwaitLane(lane, ch)
+		o.unwaitLane(lane, w)
 		busy := strings.Contains(err.Error(), "busy")
 		switch {
 		case ctx.Err() != nil:
@@ -1514,18 +1536,90 @@ func (o *Orchestrator) laneTurn(ctx context.Context, host RoomHost, opts StartBo
 
 // laneEnd waits for a started turn to end. shown is how many messages the
 // lane had before it.
-func (o *Orchestrator) laneEnd(ctx context.Context, host RoomHost, lane string, ch chan laneDone, shown int) laneOutcome {
+func (o *Orchestrator) laneEnd(ctx context.Context, host RoomHost, lane string, w *laneWait, shown int) laneOutcome {
 	began := time.Now()
 	idle := time.NewTimer(roomLaneIdle)
 	defer idle.Stop()
+	alive := time.NewTicker(roomLaneAlivePoll)
+	defer alive.Stop()
+	var (
+		grace     *time.Timer
+		graceC    <-chan time.Time
+		goneSince time.Time
+	)
+	stopGrace := func() {
+		if grace != nil {
+			grace.Stop()
+			grace = nil
+			graceC = nil
+		}
+	}
+	defer stopGrace()
+
+	finishMissing := func(why string) (laneOutcome, bool) {
+		select {
+		case d := <-w.done:
+			return laneResult(ctx, host, d), true
+		default:
+		}
+		if host.IsGenerating(lane) {
+			return laneOutcome{}, false
+		}
+		if !o.unwaitLane(lane, w) {
+			select {
+			case d := <-w.done:
+				return laneResult(ctx, host, d), true
+			default:
+			}
+		}
+		o.Tokens.RevokeByThread(lane)
+		stdlog.Printf("[Room] lane %s: %s; releasing turn", lane, why)
+		return laneOutcome{
+			cancelled: true,
+			unsent:    host.ThreadMessageCount(context.WithoutCancel(ctx), lane) <= shown,
+		}, true
+	}
+
 	for {
 		select {
-		case d := <-ch:
+		case d := <-w.done:
 			return laneResult(ctx, host, d)
 		case <-ctx.Done():
-			o.stopLane(host, lane, ch)
+			o.stopLane(host, lane, w)
 			// Stopped before its message was stored: the lane never saw it.
 			return laneOutcome{cancelled: true, unsent: host.ThreadMessageCount(context.WithoutCancel(ctx), lane) <= shown}
+		case <-w.genOff:
+			stopGrace()
+			grace = time.NewTimer(roomLaneGenOffGrace)
+			graceC = grace.C
+		case <-graceC:
+			stopGrace()
+			if out, ok := finishMissing("thread_generating became false without a terminal event"); ok {
+				return out
+			}
+		case <-alive.C:
+			if host.IsGenerating(lane) {
+				goneSince = time.Time{}
+				continue
+			}
+			now := time.Now()
+			o.mu.Lock()
+			seen := o.laneSeen[lane]
+			o.mu.Unlock()
+			if !goneSince.IsZero() && seen.After(goneSince) {
+				goneSince = time.Time{}
+				continue
+			}
+			if goneSince.IsZero() {
+				goneSince = now
+				continue
+			}
+			if now.Sub(goneSince) >= roomLaneGoneGrace {
+				if out, ok := finishMissing("lane is no longer generating"); ok {
+					return out
+				}
+				goneSince = time.Time{}
+			}
 		case <-idle.C:
 			o.mu.Lock()
 			seen := o.laneSeen[lane]
@@ -1537,7 +1631,7 @@ func (o *Orchestrator) laneEnd(ctx context.Context, host RoomHost, lane string, 
 				idle.Reset(left)
 				continue
 			}
-			o.stopLane(host, lane, ch)
+			o.stopLane(host, lane, w)
 			return laneOutcome{err: roomLaneSilent}
 		}
 	}
@@ -1568,23 +1662,70 @@ func (o *Orchestrator) laneAlive(frame *jsonx.Object) {
 	o.laneSeen[id] = time.Now()
 }
 
-// stopLane stops the turn whose end ch waits for, and waits until it has
+// observeLaneGenerating watches thread_generating broadcasts for waited lanes.
+// isGenerating:true counts as a sign of life; a non-reset isGenerating:false
+// nudges laneEnd to check for a missing terminal event after a short grace
+// window so trailing generation_error/generation_stopped frames still arrive
+// first. Reset broadcasts (postmortem/012) are ignored.
+func (o *Orchestrator) observeLaneGenerating(frame *jsonx.Object) {
+	data, ok := jsonx.AsObject(frame.Val("data"))
+	if !ok || data == nil {
+		return
+	}
+	id, _ := data.Val("id").(string)
+	if id == "" {
+		id, _ = data.Val("threadId").(string)
+	}
+	if id == "" {
+		return
+	}
+	isGen, ok := data.Val("isGenerating").(bool)
+	if !ok {
+		return
+	}
+	if isGen {
+		o.mu.Lock()
+		if o.laneWaits[id] != nil {
+			if o.laneSeen == nil {
+				o.laneSeen = map[string]time.Time{}
+			}
+			o.laneSeen[id] = time.Now()
+		}
+		o.mu.Unlock()
+		return
+	}
+	if reason, _ := data.Val("reason").(string); reason == "reset" {
+		return
+	}
+	o.mu.Lock()
+	w := o.laneWaits[id]
+	o.mu.Unlock()
+	if w != nil {
+		select {
+		case w.genOff <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// stopLane stops the turn whose end w waits for, and waits until it has
 // ended, asking again while it runs on: a stop that comes before the turn is
 // registered where it runs finds nothing to stop. One that will not end in
 // roomPreemptWait is left behind, for the lane's next turn to clear.
-func (o *Orchestrator) stopLane(host RoomHost, lane string, ch chan laneDone) {
+func (o *Orchestrator) stopLane(host RoomHost, lane string, w *laneWait) {
 	over := time.NewTimer(roomPreemptWait)
 	defer over.Stop()
 	for {
 		host.StopGeneration(lane)
 		select {
-		case <-ch:
+		case <-w.done:
 			return
 		case <-time.After(roomLaneStopAgain):
 		case <-over.C:
 			o.mu.Lock()
-			if o.laneWaits[lane] == ch { // else it ended just now
+			if o.laneWaits[lane] == w { // else it ended just now
 				delete(o.laneWaits, lane)
+				delete(o.laneSeen, lane)
 				o.laneLeft[lane] = true
 			}
 			o.mu.Unlock()
@@ -1596,15 +1737,15 @@ func (o *Orchestrator) stopLane(host RoomHost, lane string, ch chan laneDone) {
 // clearLane waits until the turn that holds lane is gone, stopping it, or
 // until deadline.
 func (o *Orchestrator) clearLane(ctx context.Context, host RoomHost, lane string, deadline time.Time) {
-	ch := o.waitLane(lane)
-	defer o.unwaitLane(lane, ch)
+	w := o.waitLane(lane)
+	defer o.unwaitLane(lane, w)
 	tick := time.NewTicker(roomLanePoll)
 	defer tick.Stop()
 	ask := time.Now().Add(roomLaneStopAfter)
 	var idle time.Time
 	for {
 		select {
-		case <-ch:
+		case <-w.done:
 			return
 		case <-ctx.Done():
 			return
@@ -1657,19 +1798,19 @@ func laneResult(ctx context.Context, host RoomHost, d laneDone) laneOutcome {
 // observeLane hands a lane's end-of-turn frame to the run waiting for it.
 func (o *Orchestrator) observeLane(threadID, typ string, data *jsonx.Object) bool {
 	o.mu.Lock()
-	ch := o.laneWaits[threadID]
-	if ch != nil {
+	w := o.laneWaits[threadID]
+	if w != nil {
 		delete(o.laneWaits, threadID)
+		select {
+		case w.done <- laneDone{typ: typ, data: data}:
+		default:
+		}
 	}
 	delete(o.laneLeft, threadID)
 	delete(o.laneSeen, threadID)
 	_, isLane := o.laneOwners[threadID]
 	o.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- laneDone{typ: typ, data: data}:
-		default:
-		}
+	if w != nil {
 		return true
 	}
 	return isLane
