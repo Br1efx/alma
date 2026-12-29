@@ -121,7 +121,12 @@ func (s *Service) OpenChatStream(pane, from string, send func(*jsonx.Object)) (*
 		queueChecked: -1,
 	}
 	// Open on a client: not idle, so it stays awake (sleep.ts).
-	c.release = r.Use.Viewing(pane)
+	relView := r.Use.Viewing(pane)
+	relKitty := r.kittyTaps.Watch(pane)
+	c.release = func() {
+		relKitty()
+		relView()
+	}
 	s.registerChatStream(c)
 	c.mu.Lock()
 	defer c.mu.Unlock()

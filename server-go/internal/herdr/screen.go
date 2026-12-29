@@ -103,6 +103,9 @@ type ScreenStream struct {
 	watch   screenWatch                      // the one read over now
 	pace    screenPace
 	next    *time.Timer // the next read over watch
+	// images returns the pane's active Kitty virtual placements and their version.
+	images     func() ([]any, uint64)
+	lastImgVer uint64
 }
 
 // NewScreenStream is new HerdrScreenStream(client, pane, send, onEnd,
@@ -306,7 +309,15 @@ func (s *ScreenStream) take(rd any) (changed, sent bool, bytes int) {
 	if ccGet(rd, "alt") == true {
 		key += "alt"
 	}
+	var imgs []any
+	var imgVer uint64
+	if s.images != nil {
+		imgs, imgVer = s.images()
+	}
 	key += "|" + strconv.FormatFloat(s.cols, 'f', -1, 64) + "x" + strconv.FormatFloat(s.rows, 'f', -1, 64)
+	if imgVer != 0 || s.lastImgVer != 0 {
+		key += "|img:" + strconv.FormatUint(imgVer, 36)
+	}
 	if s.lastText != nil && text == *s.lastText && key == s.lastCursor {
 		return false, false, 0
 	}
@@ -318,10 +329,25 @@ func (s *ScreenStream) take(rd any) (changed, sent bool, bytes int) {
 		rows, bytes = screenPatch(*s.lastText, text)
 		rest := jsonx.Assign(was, jsonx.NewObject())
 		rest.Delete("text")
+		rest.Delete("images")
+		if s.images != nil && imgVer != s.lastImgVer {
+			if len(imgs) > 0 {
+				rest.Set("images", imgs)
+			} else {
+				rest.Set("images", []any{})
+			}
+		}
 		msg.Set("base", float64(s.seq))
 		msg.Set("patch", rows)
 		msg.Set("read", rest)
 	} else {
+		if was, ok := rd.(*jsonx.Object); ok && s.images != nil {
+			if len(imgs) > 0 {
+				was.Set("images", imgs)
+			} else if s.lastImgVer != 0 {
+				was.Set("images", []any{})
+			}
+		}
 		msg.Set("read", rd)
 	}
 	if s.cols != 0 {
@@ -338,6 +364,7 @@ func (s *ScreenStream) take(rd any) (changed, sent bool, bytes int) {
 	s.seq++
 	s.lastText = &text
 	s.lastCursor = key
+	s.lastImgVer = imgVer
 	return true, true, bytes
 }
 

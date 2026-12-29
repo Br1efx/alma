@@ -129,6 +129,20 @@ func (r *Runtime) NudgeScreens(pane any) {
 	}
 }
 
+// nudgeScreensNow wakes open screen streams for pane immediately (e.g. when a
+// Kitty graphics virtual placement arrives on the observe tap).
+func (r *Runtime) nudgeScreensNow(pane string) {
+	r.screenMu.Lock()
+	var streams []*ScreenStream
+	for s := range r.screenStreams[pane] {
+		streams = append(streams, s)
+	}
+	r.screenMu.Unlock()
+	for _, s := range streams {
+		s.Nudge([]int{0})
+	}
+}
+
 func (r *Runtime) addScreen(pane string, s *ScreenStream) {
 	r.screenMu.Lock()
 	defer r.screenMu.Unlock()
@@ -195,11 +209,19 @@ func (s *Service) OpenScreen(pane string, patches bool, conn ScreenConn) (*Scree
 		conn.Close(4404, reason)
 	}, 0)
 	v.stream.patches = patches
+	if r.kittyTaps != nil && isCoreID(pane) {
+		v.stream.images = func() ([]any, uint64) { return r.kittyTaps.PlacementsJSON(pane) }
+	}
 	if r.coreWatch != nil && isCoreID(pane) {
 		v.stream.Watch(func(changed func()) screenWatch { return r.coreWatch(fromCoreID(pane), changed) })
 	}
 	v.stream.Start()
-	v.viewing = r.Use.Viewing(pane)
+	relView := r.Use.Viewing(pane)
+	relKitty := r.kittyTaps.Watch(pane)
+	v.viewing = func() {
+		relKitty()
+		relView()
+	}
 	// A desktop's terminal view sends the grid it has room for: a
 	// herdr-core pane is held at that size while the view is open, and
 	// after it closes until another view takes it (hold-park.ts). The phone

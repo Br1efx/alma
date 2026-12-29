@@ -49,6 +49,7 @@ type hdtRun struct {
 // hdtRow is one line of the screen, shaped at one size.
 type hdtRow struct {
 	runs []hdtRun
+	imgs []hdtImgRun
 	w    float32
 	text []rune
 	// xs is where each rune starts; xs[len(text)] is the row's end.
@@ -258,6 +259,7 @@ func (st *hdtScreenState) paintNew() bool {
 		was.lay.mode == "original" && st.contentW != was.contentW {
 		return false
 	}
+	st.imgs.sync(fs.Images, st.backend, st.imgRedraw)
 	// The input method follows the cursor of a screen that has the keys.
 	if cur, at := st.cursorCaret(st.viewH); st.focused && (cur != was.caret || at != was.atCursor) {
 		return false
@@ -287,6 +289,14 @@ func hdtRows(cache map[string]*hdtRow, raw, family string, size float32, frame u
 			kb.WriteByte(st.Bg.R)
 			kb.WriteByte(st.Bg.G)
 			kb.WriteByte(st.Bg.B)
+			if st.FgKitty != 0 || st.UlKitty != 0 {
+				kb.WriteByte(byte(st.FgKitty >> 16))
+				kb.WriteByte(byte(st.FgKitty >> 8))
+				kb.WriteByte(byte(st.FgKitty))
+				kb.WriteByte(byte(st.UlKitty >> 16))
+				kb.WriteByte(byte(st.UlKitty >> 8))
+				kb.WriteByte(byte(st.UlKitty))
+			}
 			var f byte
 			for i, on := range [...]bool{st.Bold, st.Dim, st.Italic, st.Underline, st.Inverse, st.Cursor} {
 				if on {
@@ -313,19 +323,24 @@ func hdtShapeRow(spans []herdr.AnsiSpan, family string, size float32) *hdtRow {
 	rw := &hdtRow{}
 	x := float32(0)
 	cellW := hdtCell(family) * size
+	col := 0
+	var before hdtPlace
+	hasBefore := false
 	for _, s := range spans {
+		disp, nextCol, imgs := hdtExtractPlaceholders(s.Text, s.Style, x, cellW, col, &before, &hasBefore, rw.imgs)
+		col, rw.imgs = nextCol, imgs
 		f := ui.Font{Family: family, Size: size, Italic: s.Style.Italic}
 		if s.Style.Bold {
 			f.Weight = 600
 		}
-		rs := []rune(s.Text)
-		g := ui.Shape(s.Text, f)
+		rs := []rune(disp)
+		g := ui.Shape(disp, f)
 		r0 := len(rw.text)
 		// On the cell grid, a wide character two cells (hdt_screen_sel.go):
 		// at the font's own advances a CJK character or a fallback glyph
 		// is rarely two cells wide, and a TUI's table borders drift row
 		// by row (Discord: sayagoodbyeplz).
-		xs, w := hdtGridSpan(s.Text, g, x, cellW)
+		xs, w := hdtGridSpan(disp, g, x, cellW)
 		rw.xs = append(rw.xs, xs...)
 		rw.text = append(rw.text, rs...)
 		rw.runs = append(rw.runs, hdtRun{glyphs: g, x: x, w: w, style: s.Style, rune0: r0})
@@ -408,12 +423,13 @@ func (s hdtSel) empty() bool { return !s.on || s.a == s.b }
 
 // hdtPaint draws rows from (x, y), the visible ones of clip.
 func hdtPaint(pt *ui.Painter, p *theme.Palette, rows []*hdtRow, m hdtMetrics, x, y float32, clip ui.Rect, sel hdtSel, look n3bLook) {
-	hdtPaintOn(pt, p, p.Foreground, rows, m, x, y, clip, sel, look)
+	hdtPaintOn(pt, p, p.Foreground, rows, m, x, y, clip, sel, look, nil)
 }
 
 // hdtPaintOn is hdtPaint with def the text color a run with none of its
-// own inherits (a painted screen's, herdr.ScreenBackground).
-func hdtPaintOn(pt *ui.Painter, p *theme.Palette, def ui.Color, rows []*hdtRow, m hdtMetrics, x, y float32, clip ui.Rect, sel hdtSel, look n3bLook) {
+// own inherits (a painted screen's, herdr.ScreenBackground), and imgs the
+// pane's Kitty graphics virtual placements (nil for none).
+func hdtPaintOn(pt *ui.Painter, p *theme.Palette, def ui.Color, rows []*hdtRow, m hdtMetrics, x, y float32, clip ui.Rect, sel hdtSel, look n3bLook, imgs *hdtScreenImages) {
 	if sc := pt.Scale(); sc > 0 {
 		x = float32(math.Round(float64(x*sc))) / sc
 		y = float32(math.Round(float64(y*sc))) / sc
@@ -443,6 +459,7 @@ func hdtPaintOn(pt *ui.Painter, p *theme.Palette, def ui.Color, rows []*hdtRow, 
 				pt.Fill(ui.Rect{X: x + ru.x, Y: boxY, W: ru.w, H: boxH}, bg, 0)
 			}
 		}
+		imgs.drawRow(pt, rw, x, top, m)
 		if !sel.empty() && i >= r0 && i <= r1 {
 			from, to := 0, len(rw.text)
 			if i == r0 {
@@ -568,6 +585,8 @@ type hdtScreenState struct {
 	mouseHeld            bool
 	mouseBtn             int
 	mouseAt              [2]int
+	imgs                 hdtScreenImages
+	imgRedraw            func()
 }
 
 // paintColors are the view's painted background (ok false: none) and the
@@ -608,7 +627,7 @@ func (a *App) hdtScreenFor(pane *hdtPane) *hdtScreenState {
 		if st != nil {
 			st.close()
 		}
-		st = &hdtScreenState{backend: pane.Backend, paneID: pane.ID, top: hdtPadTop, pinned: true, keepFromBottom: -1, cache: map[string]*hdtRow{}}
+		st = &hdtScreenState{backend: pane.Backend, paneID: pane.ID, top: hdtPadTop, pinned: true, keepFromBottom: -1, cache: map[string]*hdtRow{}, imgRedraw: a.hdtRedraw}
 		ctx, cancel := context.WithCancel(context.Background())
 		_ = ctx
 		st.cancelHistories = cancel
@@ -819,6 +838,7 @@ func (a *App) hdtScreenIn(c *ui.Context, p *theme.Palette, pane *hdtPane, inDock
 		}
 		lay := hdtLay{mode: s.mode, columns: columns, windowColumns: windowColumns, family: face.family, size: shownSize, dpr: c.DeviceScale()} // ga1
 		st.lay(lay, shown, fs)
+		st.imgs.sync(fs.Images, st.backend, st.imgRedraw)
 		m := st.metrics
 		st.contentH = hdtPadTop + float32(len(st.rows))*m.lh + hdtPadBottom
 		st.top = hdtPadTop
@@ -953,7 +973,7 @@ func (a *App) hdtScreenIn(c *ui.Context, p *theme.Palette, pane *hdtPane, inDock
 				pt.Fill(r, paintBg, 0) // the scroller's own background: under its padding and gutter too
 			}
 			pt.Clip(ui.Rect{X: r.X, Y: r.Y, W: r.W - z6cbGutterW(), H: r.H}, 0, func() { // z6: not under the gutter
-				hdtPaintOn(pt, p, paintFg, st.rows, st.metrics, r.X+hdtPadX-st.scrollX, r.Y+st.top-st.scrollY, r, st.sel, look.at(pt))
+				hdtPaintOn(pt, p, paintFg, st.rows, st.metrics, r.X+hdtPadX-st.scrollX, r.Y+st.top-st.scrollY, r, st.sel, look.at(pt), &st.imgs)
 			})
 			hdtPaintBar(pt, p, st, r)
 		})

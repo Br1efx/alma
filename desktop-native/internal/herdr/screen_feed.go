@@ -15,6 +15,23 @@ import (
 	"github.com/coder/websocket"
 )
 
+// ScreenImage is a Kitty graphics virtual placement (U=1) reported by the
+// server for U+10EEEE Unicode placeholder cells on the pane's screen.
+type ScreenImage struct {
+	ID        uint32
+	Placement uint32
+	URL       string
+	Width     int
+	Height    int
+	Cols      int
+	Rows      int
+}
+
+type screenImagesUpdate struct {
+	set  bool
+	imgs []ScreenImage
+}
+
 // ScreenState is what the feed has: the trimmed ANSI text, the pane's size
 // in cells (0 until known) and the widest line in cells.
 type ScreenState struct {
@@ -30,6 +47,8 @@ type ScreenState struct {
 	// the pane's herdr says (herdr-core; the old herdr reports the
 	// scrollback instead): there is no history above it.
 	Alt bool
+	// Images are the Kitty graphics virtual placements active on the pane.
+	Images []ScreenImage
 	// Version counts changes, for caches.
 	Version uint64
 	// Arrived is true once a screen came, blank or not: a cleared terminal
@@ -103,6 +122,13 @@ func (f *ScreenFeed) apply(raw *string, cols, rows int, cursor ...any) {
 		if alt != f.st.Alt {
 			f.st.Alt, changed = alt, true
 		}
+		if len(cursor) > 3 {
+			if upd, ok := cursor[3].(screenImagesUpdate); ok && upd.set {
+				if !sameScreenImages(f.st.Images, upd.imgs) {
+					f.st.Images, changed = upd.imgs, true
+				}
+			}
+		}
 	}
 	if cols >= 0 && cols != f.st.Cols {
 		f.st.Cols, changed = cols, true
@@ -153,14 +179,14 @@ func (f *ScreenFeed) pollIf(ctx context.Context, size, first bool) bool {
 			f.apply(nil, c, r)
 		}
 	}
-	s, cur, mouse, alt, ok, err := f.b.readScreen(ctx, f.paneID)
+	s, cur, mouse, alt, imgs, ok, err := f.b.readScreen(ctx, f.paneID)
 	if err != nil || !ok {
 		return false
 	}
 	if first && f.hasScreen() {
 		return true
 	}
-	f.apply(&s, -1, -1, cur, mouse, alt)
+	f.apply(&s, -1, -1, cur, mouse, alt, imgs)
 	return true
 }
 
@@ -252,7 +278,9 @@ func (f *ScreenFeed) follow(ctx context.Context) followEnd {
 				continue
 			}
 			text := ""
+			patched := false
 			if patch, ok := j["patch"].([]any); ok {
+				patched = true
 				// Only the rows that changed. One that doesn't follow on
 				// what is here means asking for the whole screen again.
 				base, _ := j["base"].(float64)
@@ -270,7 +298,7 @@ func (f *ScreenFeed) follow(ctx context.Context) followEnd {
 			if v, ok := j["rows"].(float64); ok {
 				rows = int(v)
 			}
-			f.apply(&text, cols, rows, n3bPushCursor(j), pushMouse(j), pushAlt(j))
+			f.apply(&text, cols, rows, n3bPushCursor(j), pushMouse(j), pushAlt(j), pushScreenImages(j, patched))
 		case "closed":
 			return followGone
 		}

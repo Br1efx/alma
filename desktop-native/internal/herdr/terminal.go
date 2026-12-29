@@ -190,6 +190,10 @@ type AnsiStyle struct {
 	Bold, Dim, Italic, Underline, Inverse bool
 	// Cursor: the terminal's cursor is on this cell (n3b: WithCursor).
 	Cursor bool
+	// FgKitty and UlKitty preserve the raw Kitty graphics color IDs (palette
+	// index or 24-bit RGB) from SGR foreground (30-37/90-97/38) and underline
+	// color (58) for U+10EEEE Unicode placeholder cells.
+	FgKitty, UlKitty uint32
 }
 
 // AnsiSpan is a styled run.
@@ -298,7 +302,7 @@ func applySGR(params string, s AnsiStyle) AnsiStyle {
 		sub := strings.Split(x, ":")
 		c0 := jsInt(sub[0])
 		switch {
-		case (c0 == 38 || c0 == 48) && len(sub) >= 2:
+		case (c0 == 38 || c0 == 48 || c0 == 58) && len(sub) >= 2:
 			mode := jsInt(sub[1])
 			if mode == 5 && len(sub) >= 3 {
 				codes = append(codes, c0, 5, jsInt(sub[2]))
@@ -343,10 +347,13 @@ func applySGR(params string, s AnsiStyle) AnsiStyle {
 			out.Inverse = false
 		case c >= 30 && c <= 37:
 			out.Fg = basic(c-30, false)
+			out.FgKitty = uint32(c - 30)
 		case c >= 90 && c <= 97:
 			out.Fg = basic(c-90, true)
+			out.FgKitty = uint32(c - 90 + 8)
 		case c == 39:
 			out.Fg = Color{}
+			out.FgKitty = 0
 		case c >= 40 && c <= 47:
 			out.Bg = basic(c-40, false)
 		case c >= 100 && c <= 107:
@@ -355,18 +362,38 @@ func applySGR(params string, s AnsiStyle) AnsiStyle {
 			out.Bg = Color{}
 		case c == 38 || c == 48:
 			var col Color
+			var kitty uint32
 			if k+2 < len(codes) && codes[k+1] == 5 {
 				col = indexed(codes[k+2])
+				if codes[k+2] >= 0 && codes[k+2] <= 255 {
+					kitty = uint32(codes[k+2])
+				}
 				k += 2
 			} else if k+4 < len(codes) && codes[k+1] == 2 {
-				col = Color{Kind: ColorRGB, R: clampByte(codes[k+2]), G: clampByte(codes[k+3]), B: clampByte(codes[k+4])}
+				r, g, b := clampByte(codes[k+2]), clampByte(codes[k+3]), clampByte(codes[k+4])
+				col = Color{Kind: ColorRGB, R: r, G: g, B: b}
+				kitty = uint32(r)<<16 | uint32(g)<<8 | uint32(b)
 				k += 4
 			}
 			if c == 38 {
 				out.Fg = col
+				out.FgKitty = kitty
 			} else {
 				out.Bg = col
 			}
+		case c == 58:
+			if k+2 < len(codes) && codes[k+1] == 5 {
+				if codes[k+2] >= 0 && codes[k+2] <= 255 {
+					out.UlKitty = uint32(codes[k+2])
+				}
+				k += 2
+			} else if k+4 < len(codes) && codes[k+1] == 2 {
+				r, g, b := clampByte(codes[k+2]), clampByte(codes[k+3]), clampByte(codes[k+4])
+				out.UlKitty = uint32(r)<<16 | uint32(g)<<8 | uint32(b)
+				k += 4
+			}
+		case c == 59:
+			out.UlKitty = 0
 		}
 	}
 	return out

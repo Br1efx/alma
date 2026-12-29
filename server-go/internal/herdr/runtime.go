@@ -201,6 +201,7 @@ type Runtime struct {
 	parkedHolds   *ParkedHolds
 	coreHold      func(terminal string, cols, rows int) ScreenHold
 	coreWatch     func(terminal string, changed func()) screenWatch
+	kittyTaps     *kittyTapHub
 	// coreCLI is Herdr Core's command and the environment that points it at
 	// the core Alma talks to (machines.go); nil without Herdr Core.
 	coreCLI func() (bin string, env []string)
@@ -413,6 +414,15 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 		r.o.ClaudeDirs = r.ClaudeDirs.DirsNow
 	}
 	r.Images = herdrtranscript.NewImageStore(filepath.Join(o.DataDir, "images"))
+	if cb, ok := core.(CoreBackend); ok && cb.Client != nil {
+		r.kittyTaps = newKittyTapHub(cb.Client, r.Images.PutRaw, r.nudgeScreensNow)
+		if r.CoreSource != nil {
+			r.CoreSource.paneImages = func(paneID string) []any {
+				imgs, _ := r.kittyTaps.PlacementsJSON(paneID)
+				return imgs
+			}
+		}
+	}
 	r.Archive = NewHerdrArchive(filepath.Join(o.DataDir, "archived-tabs.json"))
 	r.Transcripts = NewPaneTranscripts(PaneTranscriptsOptions{
 		PaneSession: r.PaneSession,
@@ -598,7 +608,11 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 	// What each snapshot forgets (NoteUse): sleeping chats whose tab is
 	// closed, when closed panes were written, archived chats open again.
 	r.Calls.Forgotten = r.keepLost
-	r.Use.PruneSleep, r.Use.PruneWritten = r.pruneSleep, r.Sources.Active.Prune
+	r.Use.PruneSleep = r.pruneSleep
+	r.Use.PruneWritten = func(ids map[string]bool) {
+		r.Sources.Active.Prune(ids)
+		r.kittyTaps.Prune(ids)
+	}
 	r.Use.Archive, r.Use.ArchiveChanged = r.Archive, r.ArchiveChanged
 	if r.CoreSource != nil && o.Session == "" {
 		// A new tab that finds no free pty archives sleeping chats for one.
@@ -927,6 +941,7 @@ func (r *Runtime) Stop() {
 	if r.SchedSends != nil {
 		r.SchedSends.StopAll()
 	}
+	r.kittyTaps.Close()
 	r.Hub.Stop()
 	r.Listener.Wait()
 	r.keptTurns.Save()

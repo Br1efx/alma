@@ -380,6 +380,11 @@ func (s *CoreSource) paneRead(p *jsonx.Object, pane string, timeout time.Duratio
 		} else {
 			read.Set("text", drawn.Text)
 		}
+		if s.paneImages != nil {
+			if imgs := s.paneImages(CorePrefix + pane); len(imgs) > 0 {
+				read.Set("images", imgs)
+			}
+		}
 		return obj("read", read), nil
 	}
 	r, err := s.client.Call("terminal.read", obj("terminal", pane, "lines", float64(lines)), timeout)
