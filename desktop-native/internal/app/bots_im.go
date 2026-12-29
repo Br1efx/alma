@@ -259,7 +259,7 @@ func botIMHasBubble(m *api.Message) bool {
 	for i := range m.Message.Parts {
 		pt := &m.Message.Parts[i]
 		switch {
-		case pt.Type == "text" && botIMShowsText(pt.Text) && !botIMMarkerComing(m, pt):
+		case pt.Type == "text" && botIMPartShowsText(m, pt.Text) && !botIMMarkerComing(m, pt):
 			return true
 		case pt.Type == "file" && pt.URL != "":
 			return true
@@ -667,12 +667,16 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 			pt := &r.msg.Message.Parts[i]
 			switch {
 			case pt.Type == "text":
-				if !botIMShowsText(pt.Text) || botIMMarkerComing(r.msg, pt) {
+				if !botIMPartShowsText(r.msg, pt.Text) || botIMMarkerComing(r.msg, pt) {
 					continue
 				}
 				seenText.WriteString(pt.Text)
 				seenText.WriteByte('\n')
-				renderWords(i, pt.Text)
+				if r.s.self && botIMHasUserMarkup(pt.Text) {
+					a.botIMUserTextPart(c.Key("im-user-p-"+strconv.Itoa(i)), p, r.msg, i, pt.Text, fg)
+				} else {
+					renderWords(i, pt.Text)
+				}
 			case pt.Type == "file":
 				if pt.URL == "" {
 					continue
@@ -710,6 +714,87 @@ func botIMBubbleAlign(self bool) ui.Align {
 // list hides too (n4IsSilentReply) (Discord: xssuper).
 func botIMShowsText(s string) bool {
 	return strings.TrimSpace(s) != "" && !n4IsWholeNoOutputSentinel(s)
+}
+
+// botIMPartShowsText checks whether a text part has visible content for its
+// sender: user messages first drop hidden <appshot> and <picked-element>
+// blocks so a hidden-only part draws no empty bubble.
+func botIMPartShowsText(m *api.Message, s string) bool {
+	if m != nil && m.Role() == "user" {
+		return botIMShowsText(msgStripHidden(s))
+	}
+	return botIMShowsText(s)
+}
+
+// botIMHasUserMarkup reports whether a user text part carries structured
+// chat markup (quote, hidden context block, or system reminder) that needs
+// the same parsing as mzUserTextPart instead of plain bubble text.
+func botIMHasUserMarkup(s string) bool {
+	return strings.Contains(s, "<system-reminder>") ||
+		strings.HasPrefix(s, "<quote>") ||
+		strings.Contains(s, "<appshot") ||
+		strings.Contains(s, "<picked-element")
+}
+
+// botIMUserTextPart renders a user text part containing quotes, hidden context
+// blocks, or <system-reminder> markers in the IM bubble, reusing the ordinary
+// chat's card and note components while keeping Bot IM's plain text styling
+// (including @mention highlights) for normal text segments.
+func (a *App) botIMUserTextPart(c *ui.Context, p *theme.Palette, m *api.Message, k int, text string, fg ui.Color) {
+	q, rest := msgParseQuote(text)
+	rest = msgStripHidden(rest)
+	if q == nil && strings.TrimSpace(rest) == "" {
+		return
+	}
+	qkey := "uq:" + m.ID
+	if k > 0 {
+		qkey += ":" + strconv.Itoa(k)
+	}
+	segs := []msgSeg{{text: rest}}
+	if strings.Contains(rest, "<system-reminder>") {
+		segs = msgSplitReminders(rest)
+	}
+	var edit *msgImageEditMeta
+	for _, sg := range segs {
+		if sg.reminder {
+			if edit = msgParseImageEdit(sg.text); edit != nil {
+				break
+			}
+		}
+	}
+	ui.Column(c).Children(func() {
+		if q != nil {
+			ui.Column(c.Key("q")).FillWidth().Children(func() { a.msgUserQuoteCard(c, p, qkey, q) })
+		}
+		if edit != nil {
+			title := i18n.T("chat.imageAnnotate.button", "Annotate & Edit")
+			if edit.mermaid {
+				title = i18n.T("chat.mermaidAnnotate.cardTitle", "Diagram edit")
+			}
+			a.msgImageEditCard(c, p, edit, title)
+			return
+		}
+		var mg float32 // r1_reminders.go: collapse adjacent reminder margins
+		for i, sg := range segs {
+			cc := c.Key(m.ID + "seg" + strconv.Itoa(k) + ":" + strconv.Itoa(i))
+			if !sg.reminder {
+				if t := strings.TrimSpace(sg.text); t != "" {
+					ui.Column(cc).Children(func() { a.botIMText(c, p, t, fg, true) })
+					mg = 0
+				}
+				continue
+			}
+			if picked := msgParsePicked(sg.text); picked != nil {
+				ui.Column(cc).Margin(r1RemCollapse(&mg, r1RemPickedMargin), 0, 0, 0).Children(func() { a.msgPickedCard(c, p, picked) })
+				continue
+			}
+			remKey := m.ID + ":" + strconv.Itoa(i)
+			if k > 0 {
+				remKey = m.ID + ":" + strconv.Itoa(k) + ":" + strconv.Itoa(i)
+			}
+			ui.Column(cc).Margin(r1RemCollapse(&mg, r1RemNoteMargin), 0, 0, 0).Children(func() { a.msgReminderNote(c, p, remKey, sg.text) })
+		}
+	})
 }
 
 // botIMMarkerComing: all a bot has written so far is the start of the

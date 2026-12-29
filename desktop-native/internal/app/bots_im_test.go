@@ -976,3 +976,123 @@ func TestBotIMAttemptCompletion(t *testing.T) {
 		t.Errorf("silent sentinel leaked into Bot IM stream: %q", texts)
 	}
 }
+
+// TestBotIMUserSystemReminders checks that user bubbles in a bot DM/room parse
+// <system-reminder> and hidden context blocks instead of rendering raw tags,
+// marker JSON, or internal instructions, while keeping user text and rendering
+// structured image-edit, mermaid-edit, and picked-element cards.
+func TestBotIMUserSystemReminders(t *testing.T) {
+	const thread = "th_bot_reminders"
+	a := New()
+	t.Cleanup(a.Close)
+	a.botsEnsureMaps()
+	a.bots.bots = []api.BotProfile{{ID: "alma", Slug: "alma", Name: "Alma", Color: "#d97757", DmThreadID: ptr(thread)}}
+
+	base := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	mixed := botIMMsgAt(t, "u1", "user", base, map[string]any{
+		"type":  "text",
+		"text":  "Please fix the header.\n<system-reminder>\nWORKSPACE_SECRET_DIR=/tmp/demo\n</system-reminder>\nAlso check the footer.",
+		"state": "done",
+	})
+	imgEdit := botIMMsgAt(t, "u2", "user", base.Add(time.Second), map[string]any{
+		"type":  "text",
+		"text":  gwEditInstruction([]gwRegion{{index: 1, color: "#ef4444", label: "Remove the logo"}}, "Keep the rest.", "/tmp/source.png"),
+		"state": "done",
+	})
+	mermaidEdit := botIMMsgAt(t, "u3", "user", base.Add(2*time.Second), map[string]any{
+		"type":  "text",
+		"text":  gwMermaidInstruction([]gwRegion{{index: 1, color: "#3b82f6", label: "Rename node A"}}, "Left to right.", "graph LR\n  A-->B"),
+		"state": "done",
+	})
+	picked := botIMMsgAt(t, "u4", "user", base.Add(3*time.Second), map[string]any{
+		"type":  "text",
+		"text":  "Update this heading\n<picked-element>\nINTERNAL_PICK_DUMP\n</picked-element>\n\n<system-reminder>alma-picked-elements:{\"els\":[{\"l\":\"h1\",\"src\":\"src/App.tsx:19\",\"n\":\"Make it bolder\"}]}</system-reminder>",
+		"state": "done",
+	})
+	hiddenOnly := botIMMsgAt(t, "u5", "user", base.Add(4*time.Second), map[string]any{
+		"type":  "text",
+		"text":  "<appshot>HIDDEN_APPSHOT_BODY</appshot>",
+		"state": "done",
+	})
+
+	if botIMHasBubble(&hiddenOnly) {
+		t.Error("hidden-only user message should not produce a bubble")
+	}
+
+	if got := botIMCopyText(&mixed); got != "Please fix the header.\n\nAlso check the footer." {
+		t.Errorf("botIMCopyText(mixed) = %q, want clean user text without reminders", got)
+	}
+	if !botIMHasCopyText(&mixed) {
+		t.Error("botIMHasCopyText(mixed) = false, want true")
+	}
+	if got := botIMCopyText(&picked); got != "Update this heading" {
+		t.Errorf("botIMCopyText(picked) = %q, want %q", got, "Update this heading")
+	}
+	if got := botIMCopyText(&hiddenOnly); got != "" {
+		t.Errorf("botIMCopyText(hiddenOnly) = %q, want empty", got)
+	}
+	if botIMHasCopyText(&hiddenOnly) {
+		t.Error("botIMHasCopyText(hiddenOnly) = true, want false")
+	}
+	if got := botIMCopyText(&imgEdit); strings.Contains(got, "<system-reminder>") || strings.Contains(got, "alma-image-edit:") || strings.Contains(got, "/tmp/source.png") {
+		t.Errorf("botIMCopyText(imgEdit) leaked internal reminder data: %q", got)
+	}
+
+	pickedOnly := botIMMsgAt(t, "u6", "user", base.Add(5*time.Second), map[string]any{
+		"type":  "text",
+		"text":  "<picked-element>hidden</picked-element>\n<system-reminder>alma-picked-elements:{\"els\":[{\"l\":\"h1\"}]}</system-reminder>",
+		"state": "done",
+	})
+	if !botIMHasBubble(&pickedOnly) {
+		t.Error("picked-elements user message should still draw a bubble for its card")
+	}
+	if botIMHasCopyText(&pickedOnly) || botIMCopyText(&pickedOnly) != "" {
+		t.Errorf("botIMCopyText(pickedOnly) = %q, want empty", botIMCopyText(&pickedOnly))
+	}
+
+	ts := a.state(thread)
+	ts.data = &api.ThreadWithMessages{Thread: api.Thread{ID: thread, Title: "Alma"}}
+	ts.data.Messages = []api.Message{mixed, imgEdit, mermaidEdit, picked, hiddenOnly}
+
+	tt := botIMTester(t, a, ts, false, false, 760)
+	botIMPump(tt)
+	texts := tt.Texts()
+	joined := strings.Join(texts, "\n")
+
+	for _, want := range []string{
+		"Please fix the header.",
+		"Also check the footer.",
+		"System note",
+		"Annotate & Edit",
+		"Remove the logo",
+		"Keep the rest.",
+		"Diagram edit",
+		"Rename node A",
+		"Left to right.",
+		"Update this heading",
+		"Element edit",
+		"h1",
+		"src/App.tsx:19",
+		"Make it bolder",
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("expected %q in rendered Bot IM stream, got: %q", want, texts)
+		}
+	}
+	for _, hidden := range []string{
+		"<system-reminder>",
+		"</system-reminder>",
+		"WORKSPACE_SECRET_DIR",
+		"alma-image-edit:",
+		"/tmp/source.png",
+		"alma-mermaid-edit:",
+		"graph LR",
+		"alma-picked-elements:",
+		"INTERNAL_PICK_DUMP",
+		"HIDDEN_APPSHOT_BODY",
+	} {
+		if strings.Contains(joined, hidden) {
+			t.Errorf("internal marker %q leaked into Bot IM stream: %q", hidden, texts)
+		}
+	}
+}

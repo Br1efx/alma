@@ -73,10 +73,74 @@ func (a *App) botIMRegenItem(c *ui.Context, p *theme.Palette, ts *threadState, m
 	}
 }
 
+// botIMStripUserCopyPart strips hidden context blocks and <system-reminder>
+// blocks from a user text part so Copy never leaks internal tags or marker
+// JSON.
+func botIMStripUserCopyPart(s string) string {
+	if !strings.Contains(s, "<system-reminder>") && !strings.Contains(s, "<appshot") && !strings.Contains(s, "<picked-element") {
+		return strings.TrimSpace(s)
+	}
+	s = msgStripHidden(s)
+	if strings.Contains(s, "<system-reminder>") {
+		var kept []string
+		for _, sg := range msgSplitReminders(s) {
+			if !sg.reminder {
+				if t := strings.TrimSpace(sg.text); t != "" {
+					kept = append(kept, t)
+				}
+			}
+		}
+		s = strings.Join(kept, "\n\n")
+	}
+	return strings.TrimSpace(s)
+}
+
+// botIMHasCopyText reports whether Copy has visible text for m.
+func botIMHasCopyText(m *api.Message) bool {
+	if m == nil || m.Role() != "user" {
+		return n3aHasText(m)
+	}
+	for i := len(m.Message.Parts) - 1; i >= 0; i-- {
+		pt := &m.Message.Parts[i]
+		if pt.Type != "text" {
+			if strings.TrimSpace(n3aPartText(m, i)) != "" {
+				return true
+			}
+			continue
+		}
+		if botIMStripUserCopyPart(pt.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// botIMCopyText is what Copy writes for a stream bubble, with hidden context
+// and <system-reminder> blocks removed from user messages.
+func botIMCopyText(m *api.Message) string {
+	if m == nil || m.Role() != "user" {
+		return strings.TrimSpace(n3aPlainText(m))
+	}
+	var out []string
+	for i := range m.Message.Parts {
+		pt := &m.Message.Parts[i]
+		var s string
+		if pt.Type == "text" {
+			s = botIMStripUserCopyPart(pt.Text)
+		} else {
+			s = strings.TrimSpace(n3aPartText(m, i))
+		}
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
 // botIMCopy is the toolbar's Copy (w4CopyButton), without the blank lines
 // a reply may end in; no button when there is no text.
 func (a *App) botIMCopy(c *ui.Context, p *theme.Palette, btn ghostIcon, m *api.Message) {
-	if !n3aHasText(m) {
+	if !botIMHasCopyText(m) {
 		return
 	}
 	copied := a.copiedMsg == m.ID && c.Now().Before(a.copiedUntil)
@@ -92,7 +156,7 @@ func (a *App) botIMCopy(c *ui.Context, p *theme.Palette, btn ghostIcon, m *api.M
 		}
 	}
 	if cb.build(c, p, icon, i18n.T("chat.messageMenu.copy", "Copy")).Clicked() {
-		c.WriteClipboard(strings.TrimSpace(n3aPlainText(m)))
+		c.WriteClipboard(botIMCopyText(m))
 		a.copiedMsg, a.copiedUntil = m.ID, c.Now().Add(1500*time.Millisecond)
 	}
 }
@@ -117,7 +181,7 @@ func (a *App) botIMMenu(c *ui.Context, bubble ui.Element, ts *threadState, m *ap
 			mn.EditItems()
 			return
 		}
-		if txt := strings.TrimSpace(n3aPlainText(msg)); txt != "" {
+		if txt := botIMCopyText(msg); txt != "" {
 			if mn.Item(i18n.T("chat.messageMenu.copy", "Copy")).Chosen() {
 				c.WriteClipboard(txt)
 				a.copiedMsg, a.copiedUntil = id, c.Now().Add(1500*time.Millisecond)
