@@ -80,18 +80,43 @@ func (a *App) botTypingBanner(c *ui.Context, p *theme.Palette, ts *threadState) 
 	// AlignSelf(Start): the pill hugs its words instead of spanning the
 	// composer column, the way the phone's capsule does.
 	fill := p.Muted.Alpha(.45)
-	row := ui.Row(c.Key("bot-typing-"+ts.id)).AlignSelf(ui.Start).Margin(0, 0, 6.5, 0).Padding(4, 9.75).Gap(6.5).AlignItems(ui.Center).
-		Radius(radiusMd).Background(fill).Border(1, p.Border.Alpha(.5))
-	row.Children(func() {
-		botCapsuleAvatars(c, p, who, fill.Over(p.Background))
-		label := botThinkingLine(who)
-		if step := a.botTypingStep(ts); step != "" && len(who) == 1 {
-			label = who[0].Name + " · " + step
+	drawSummary := func(marginBottom float32) {
+		row := ui.Row(c.Key("bot-typing-"+ts.id)).AlignSelf(ui.Start).Margin(0, 0, marginBottom, 0).Padding(4, 9.75).Gap(6.5).AlignItems(ui.Center).
+			Radius(radiusMd).Background(fill).Border(1, p.Border.Alpha(.5))
+		row.Children(func() {
+			botCapsuleAvatars(c, p, who, fill.Over(p.Background))
+			label := botThinkingLine(who)
+			if step := a.botTypingStep(ts); step != "" && len(who) == 1 {
+				label = who[0].Name + " · " + step
+			}
+			ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).
+				MaxLines(1).Ellipsis("…").MaxWidth(420).Shrink(1).MinWidth(0).Unselectable()
+			botSpeakingClock(c, p, ts.id)
+			p3ClockSpinner(c)
+			if room != nil && len(who) == 1 && who[0].BotID != "" {
+				a.botMemberStopButton(c.Key("stop-"+who[0].BotID), p, room.ThreadID, who[0].BotID, who[0].Name, 18, 8)
+			}
+		})
+	}
+	if room == nil || len(who) <= 1 {
+		drawSummary(6.5)
+		return
+	}
+	ui.Row(c.Key("bot-typing-wrap-"+ts.id)).Wrap().AlignSelf(ui.Start).Margin(0, 0, 6.5, 0).Gap(6).AlignItems(ui.Center).Children(func() {
+		drawSummary(0)
+		for _, ba := range who {
+			if ba.BotID == "" {
+				continue
+			}
+			pill := ui.Row(c.Key("bot-typing-mem-"+ba.BotID)).Padding(3, 4, 3, 6).Gap(4.5).AlignItems(ui.Center).
+				Radius(radiusMd).Background(p.Muted.Alpha(.35)).Border(1, p.Border.Alpha(.45))
+			pill.Children(func() {
+				botCapsuleFace(c.Key("av"), p, ba, 14)
+				ui.Text(c, ba.Name).FontSize(textXs).LineHeight(lhXs).TextColor(p.Foreground).
+					MaxLines(1).Ellipsis("…").MaxWidth(120).Unselectable()
+				a.botMemberStopButton(c.Key("stop"), p, room.ThreadID, ba.BotID, ba.Name, 18, 8)
+			})
 		}
-		ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).
-			MaxLines(1).Ellipsis("…").MaxWidth(420).Shrink(1).MinWidth(0).Unselectable()
-		botSpeakingClock(c, p, ts.id)
-		p3ClockSpinner(c)
 	})
 }
 

@@ -864,6 +864,15 @@ func Register(reg *router.Registry, deps RoutesDeps) {
 		return nil
 	})
 
+	reg.Handle("POST", "/api/rooms/:threadId/members/:botId/stop", Group, false, func(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+		room, _, err := o.StopMember(r.Context(), router.Param(r, "threadId"), router.Param(r, "botId"))
+		if err != nil {
+			return writeErr(w, r, err)
+		}
+		httpx.JSON(w, r, http.StatusOK, room)
+		return nil
+	})
+
 	reg.Handle("POST", "/api/rooms/:threadId/pause", Group, true, func(w http.ResponseWriter, r *http.Request, body []byte, _ bool) error {
 		m := parseMap(body)
 		_, id := deps.readTurnAuth(r, m)

@@ -271,8 +271,9 @@ func (s *Service) channelMapped(id string) bool {
 type localFrame struct {
 	Type string `json:"type"`
 	Data *struct {
-		ThreadID               any `json:"threadId"`
-		ExpectedCronGeneration any `json:"expectedCronGeneration"`
+		ThreadID               any    `json:"threadId"`
+		BotID                  string `json:"botId"`
+		ExpectedCronGeneration any    `json:"expectedCronGeneration"`
 		// GoesOn: the turn is stopped to go on another way at once (the
 		// answer made again, the waiting messages sent now), not to end
 		// the work.

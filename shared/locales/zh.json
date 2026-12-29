@@ -7948,6 +7948,7 @@
             "members": "成员",
             "addToRoom": "添加到房间",
             "removeMember": "移除 {{name}}",
+            "stopMember": "停止 {{name}}",
             "modelOwn": "{{model}} · 该机器人自己的模型",
             "modelRoom": "{{model}} · 房间的模型",
             "modelDefault": "{{model}} · 默认模型",

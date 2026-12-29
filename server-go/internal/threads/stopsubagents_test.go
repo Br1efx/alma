@@ -15,6 +15,7 @@ func TestStopSubagentsOf(t *testing.T) {
 		`{"type":"stop_generation","data":{"threadId":"t2","expectedCronGeneration":{"jobId":"j"}}}`,
 		`{"type":"generate_response","data":{"threadId":"t3"}}`,
 		`{"type":"stop_generation","data":{"threadId":"t4","goesOn":true}}`,
+		`{"type":"stop_generation","data":{"threadId":"t5","botId":"designer"}}`,
 		`{"type":"stop_generation","data":{"threadId":""}}`,
 		`{"type":"stop_generation"}`,
 		`not json`,

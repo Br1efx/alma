@@ -7922,6 +7922,7 @@
             "members": "メンバー",
             "addToRoom": "ルームに追加",
             "removeMember": "{{name}} を外す",
+            "stopMember": "{{name}} を停止",
             "modelOwn": "{{model}} · このボットの設定",
             "modelRoom": "{{model}} · ルームのモデル",
             "modelDefault": "{{model}} · デフォルトモデル",

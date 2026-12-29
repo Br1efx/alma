@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
@@ -73,4 +74,35 @@ func botSpeakingClock(c *ui.Context, p *theme.Palette, threadID string) {
 	c.After(time.Duration(1000-(now-sinceMs)%1000) * time.Millisecond)
 	ui.Text(c, botRoomClock((now-sinceMs)/1000)).FontSize(textXs).LineHeight(lhXs).
 		FontFeatures("tnum").TextColor(p.MutedForeground).Unselectable()
+}
+
+// botMemberStopButton is a compact, restrained stop button attached to a
+// thinking room member's capsule or status item. Clicking it cancels only
+// that member's turn without interrupting teammates.
+func (a *App) botMemberStopButton(c *ui.Context, p *theme.Palette, threadID, botID, name string, boxSz, iconSz float32) ui.Element {
+	label := i18n.T("bots.room.stopMember", "Stop {{name}}", "name", name)
+	stopping := a.bots.stopping[botSpeakDotKey{thread: threadID, bot: botID}]
+	b := ui.ButtonBase(c).Size(boxSz, boxSz).Radius(radiusSm).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+		Label(label).Description(label)
+	if stopping {
+		b.Disabled(true).Opacity(.45)
+	}
+	fg := p.MutedForeground.Alpha(.75)
+	if !stopping && b.Hovered() {
+		fg = p.Destructive
+		b.Background(p.Destructive.Alpha(.12))
+	}
+	b.Transition(colorFade(hoverDuration))
+	fg = fadeColor(b, fgKey{}, fg, hoverDuration)
+	if !stopping {
+		mgPress(b, .92, b.Pressed())
+		tbTip(c.Key("tip"), p, b, label, "")
+	}
+	b.Children(func() {
+		ui.Icon(c, icSquare).Size(iconSz, iconSz).TextColor(fg)
+	})
+	if !stopping && b.Clicked() {
+		a.botRoomStopMember(threadID, botID)
+	}
+	return b
 }

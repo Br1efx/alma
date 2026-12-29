@@ -26,7 +26,8 @@ const (
 	roomBarFace  = 20
 	roomBarCell  = 26 // a face with the room around it that lights under the pointer
 	roomBarInset = (roomBarCell - roomBarFace) / 2
-	roomBarChipR = 7 // after a name, before the chip ends
+	roomBarChipR = 7  // after a name, before the chip ends
+	roomBarStopW = 20 // compact stop icon beside a thinking named chip
 	roomBarGap   = 2
 	roomBarNames = 4 // more members than this are faces alone: the title names the first ones
 	roomBarSplit = 16
@@ -140,9 +141,16 @@ func (a *App) botRoomBar(c *ui.Context, p *theme.Palette, room *api.BotRoom, col
 		right += textW(budget, 400) + 8
 	}
 
+	thinking := map[string]bool{} // all of them light up: they think at once
+	for _, id := range a.botRoomThinking(room) {
+		thinking[id] = true
+	}
 	nameW := make([]float32, len(room.Members))
 	for i := range room.Members {
 		nameW[i] = textW(room.Members[i].Name+botRoomRoleSuffix(room.Mode, room.Members[i].Role), 400)
+		if thinking[room.Members[i].BotID] {
+			nameW[i] += roomBarStopW
+		}
 	}
 	fit := roomBarFitIn(nameW, colW-right-roomBarSplit)
 	why := botRoomPausedText(room)
@@ -159,10 +167,6 @@ func (a *App) botRoomBar(c *ui.Context, p *theme.Palette, room *api.BotRoom, col
 	overMore := false
 	ui.Row(c.Key("room-row")).FillWidth().Height(roomBarH).AlignItems(ui.Center).Children(func() {
 		ui.Row(c.Key("room-members")).Margin(0, 0, 0, -roomBarInset).Gap(roomBarGap).AlignItems(ui.Center).Shrink(0).Children(func() {
-			thinking := map[string]bool{} // all of them light up: they think at once
-			for _, id := range a.botRoomThinking(room) {
-				thinking[id] = true
-			}
 			for i := range room.Members {
 				if i < fit.faces {
 					a.botRoomMemberChip(c, p, room, &room.Members[i], thinking[room.Members[i].BotID], fit.names)
@@ -255,49 +259,63 @@ func (a *App) botRoomPut(threadID string, room *api.BotRoom) {
 // dim. A click opens the bot in Settings.
 func (a *App) botRoomMemberChip(c *ui.Context, p *theme.Palette, room *api.BotRoom, m *api.BotRoomMember, thinks, named bool) {
 	label := m.Name + botRoomRoleSuffix(room.Mode, m.Role)
-	chip := ui.ButtonBase(c.Key("rm-mem-" + m.BotID)).Height(roomBarCell).Radius(radiusMd).AlignItems(ui.Center).Shrink(0).Label(label)
-	if named {
-		chip.Padding(0, roomBarChipR, 0, roomBarInset).Gap(6)
-	} else {
-		chip.Width(roomBarCell).Justify(ui.Center)
-	}
-	fg := p.MutedForeground
-	if thinks {
-		fg = p.Foreground
-	}
-	if chip.Hovered() {
-		fg = p.Foreground
-		chip.Background(rowHover(p))
-	}
-	chip.Transition(colorFade(hoverDuration))
-	fg = fadeColor(chip, fgKey{}, fg, hoverDuration)
-	mgPress(chip, .97, chip.Pressed())
-	if chip.Clicked() {
-		a.botsOpenEditor(m.BotID) // its model and the rest
-	}
-	tipName := ""
-	if !named {
-		tipName = label
-	}
-	a.botRoomMemberTip(c, p, chip, room, m, tipName)
-	chip.Children(func() {
-		// The turn's clock and spinner live in the capsule above the composer
-		// (botTypingBanner), one per turn.
-		ui.Box(c.Key("mem-av-"+m.BotID)).Size(roomBarFace, roomBarFace).Shrink(0).Children(func() {
-			face := ui.Box(c.Key("face")).Size(roomBarFace, roomBarFace)
-			if !thinks && (room.Paused || !m.Enabled) {
-				face.Opacity(.5)
-			}
-			face.Children(func() {
-				botAvatarLive(c.Key("av"), p, m.Avatar, m.Color, m.Slug, roomBarFace, botMoodIdle, "chip-"+room.ThreadID, false)
-			})
+	drawChip := func() {
+		chip := ui.ButtonBase(c.Key("rm-mem-" + m.BotID)).Height(roomBarCell).Radius(radiusMd).AlignItems(ui.Center).Shrink(0).Label(label)
+		if named {
+			rightPad := float32(roomBarChipR)
 			if thinks {
-				botSpeakingDot(c, room.ThreadID, m.BotID, botReadableAccent(botAccentColor(m.Color, ui.Hex(botAvatarDefaultColor)), p), p.Background)
+				rightPad = 4
+			}
+			chip.Padding(0, rightPad, 0, roomBarInset).Gap(6)
+		} else {
+			chip.Width(roomBarCell).Justify(ui.Center)
+		}
+		fg := p.MutedForeground
+		if thinks {
+			fg = p.Foreground
+		}
+		if chip.Hovered() {
+			fg = p.Foreground
+			chip.Background(rowHover(p))
+		}
+		chip.Transition(colorFade(hoverDuration))
+		fg = fadeColor(chip, fgKey{}, fg, hoverDuration)
+		mgPress(chip, .97, chip.Pressed())
+		if chip.Clicked() {
+			a.botsOpenEditor(m.BotID) // its model and the rest
+		}
+		tipName := ""
+		if !named {
+			tipName = label
+		}
+		a.botRoomMemberTip(c, p, chip, room, m, tipName)
+		chip.Children(func() {
+			// The turn's clock and spinner live in the capsule above the composer
+			// (botTypingBanner), one per turn.
+			ui.Box(c.Key("mem-av-"+m.BotID)).Size(roomBarFace, roomBarFace).Shrink(0).Children(func() {
+				face := ui.Box(c.Key("face")).Size(roomBarFace, roomBarFace)
+				if !thinks && (room.Paused || !m.Enabled) {
+					face.Opacity(.5)
+				}
+				face.Children(func() {
+					botAvatarLive(c.Key("av"), p, m.Avatar, m.Color, m.Slug, roomBarFace, botMoodIdle, "chip-"+room.ThreadID, false)
+				})
+				if thinks {
+					botSpeakingDot(c, room.ThreadID, m.BotID, botReadableAccent(botAccentColor(m.Color, ui.Hex(botAvatarDefaultColor)), p), p.Background)
+				}
+			})
+			if named {
+				ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(fg).MaxLines(1).Unselectable()
 			}
 		})
-		if named {
-			ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(fg).MaxLines(1).Unselectable()
-		}
+	}
+	if !named || !thinks {
+		drawChip()
+		return
+	}
+	ui.Row(c.Key("rm-mem-wrap-" + m.BotID)).Height(roomBarCell).AlignItems(ui.Center).Shrink(0).Children(func() {
+		drawChip()
+		a.botMemberStopButton(c.Key("rm-stop-"+m.BotID), p, room.ThreadID, m.BotID, m.Name, 18, 8).Margin(0, 2, 0, 0)
 	})
 }
 
@@ -401,6 +419,10 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 	for i := range room.Members {
 		inRoom[room.Members[i].BotID] = true
 	}
+	thinking := map[string]bool{}
+	for _, id := range a.botRoomThinking(room) {
+		thinking[id] = true
+	}
 	var others []*api.BotProfile
 	for i := range a.bots.bots {
 		if b := &a.bots.bots[i]; b.Enabled && !inRoom[b.ID] {
@@ -423,8 +445,15 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 					for i := range room.Members {
 						m := &room.Members[i]
 						label := m.Name + botRoomRoleSuffix(room.Mode, m.Role)
-						row, rm := a.botRoomMemberRow(c.Key("rm-row-"+m.BotID), p, m.Avatar, m.Color, m.Slug, label, a.botRoomRuns(room, m),
-							luX, T("bots.room.removeMember", "Remove {{name}}", "name", m.Name), len(room.Members) > 1)
+						var stopBtn func()
+						if thinking[m.BotID] {
+							id, nm := m.BotID, m.Name
+							stopBtn = func() {
+								a.botMemberStopButton(c.Key("stop"), p, tid, id, nm, 24, 9).Margin(0, 2, 0, 0)
+							}
+						}
+						row, rm := a.botRoomMemberRow(c.Key("rm-row-"+m.BotID), p, tid, m.BotID, m.Avatar, m.Color, m.Slug, label, a.botRoomRuns(room, m),
+							thinking[m.BotID], stopBtn, luX, T("bots.room.removeMember", "Remove {{name}}", "name", m.Name), len(room.Members) > 1)
 						switch {
 						case rm:
 							id := m.BotID
@@ -439,8 +468,8 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 					}
 					for _, b := range others {
 						key, _ := a.botRoomModelKey(room, b.ID)
-						row, add := a.botRoomMemberRow(c.Key("rm-add-"+b.ID), p, b.Avatar, b.Color, b.Slug, b.Name, a.botRuns(b.Name, key),
-							sbIPlus, "", true)
+						row, add := a.botRoomMemberRow(c.Key("rm-add-"+b.ID), p, tid, b.ID, b.Avatar, b.Color, b.Slug, b.Name, a.botRuns(b.Name, key),
+							false, nil, sbIPlus, "", true)
 						if row || add {
 							id := b.ID
 							a.botRoomCall(tid, func(cl *api.Client) (*api.BotRoom, error) { return cl.AddRoomMember(a.ctx, tid, id, "member") })
@@ -476,7 +505,7 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 // botRoomMemberRow is a bot in the members popover: its face, its name over
 // what it runs on, and the button at its end (act: remove). With no tip that
 // button is the row's own (add). It reports a click on either.
-func (a *App) botRoomMemberRow(c *ui.Context, p *theme.Palette, avatar *string, color, slug, name, runs string, icon *ui.SVG, tip string, act bool) (row, button bool) {
+func (a *App) botRoomMemberRow(c *ui.Context, p *theme.Palette, threadID, botID string, avatar *string, color, slug, name, runs string, thinks bool, extra func(), icon *ui.SVG, tip string, act bool) (row, button bool) {
 	r := ui.Row(c).FillWidth().Height(42).Radius(radiusMd).AlignItems(ui.Center)
 	over := r.Hovered()
 	if over {
@@ -489,7 +518,12 @@ func (a *App) botRoomMemberRow(c *ui.Context, p *theme.Palette, avatar *string, 
 	r.Children(func() {
 		b := ui.ButtonBase(c.Key("open")).Grow(1).MinWidth(0).FillHeight().Padding(0, 4, 0, 8).Gap(10).AlignItems(ui.Center).Label(name)
 		b.Children(func() {
-			botAvatar(c.Key("av"), p, avatar, color, slug, 24, false)
+			ui.Box(c.Key("av-box")).Size(24, 24).Shrink(0).Children(func() {
+				botAvatar(c.Key("av"), p, avatar, color, slug, 24, false)
+				if thinks {
+					botSpeakingDot(c, threadID, botID, botReadableAccent(botAccentColor(color, ui.Hex(botAvatarDefaultColor)), p), p.Popover)
+				}
+			})
 			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 				ui.Text(c, name).FontSize(textSm).LineHeight(1.3).TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Unselectable()
 				if runs != "" {
@@ -503,6 +537,9 @@ func (a *App) botRoomMemberRow(c *ui.Context, p *theme.Palette, avatar *string, 
 			}
 		})
 		row = b.Clicked()
+		if extra != nil {
+			extra()
+		}
 		if act && tip != "" {
 			button = a.artRailIconIn(c.Key("act"), p, icon, 13, fg, tip, true, nil).Margin(0, 6, 0, 0).Clicked()
 		}

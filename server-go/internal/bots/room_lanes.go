@@ -330,6 +330,10 @@ type roomRunner struct {
 	// putOff: the run at work left its answer to a later try. The try's
 	// timer (retry) can fire before the run has ended, so it is no sign.
 	putOff bool
+	// stoppedByUser: the owner explicitly stopped this member's turn, so an
+	// unsent cancellation does not rewind seen to re-trigger on a teammate's
+	// next post.
+	stoppedByUser bool
 }
 
 // roomLaneState is a room's concurrent floor.
@@ -729,6 +733,7 @@ func (o *Orchestrator) runRunner(roomID, botID string) {
 		r.ranAt = time.Now()
 		r.ownerHeld, r.heldRun = 0, 0
 		r.putOff = false
+		r.stoppedByUser = false
 		o.mu.Unlock()
 
 		o.runLane(ctx, r)
@@ -1118,6 +1123,10 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		delta = roomResumeNote + "\n\n" + delta
 	}
 	o.mu.Lock()
+	if ctx.Err() != nil {
+		o.mu.Unlock()
+		return
+	}
 	prevSeen := r.seen
 	r.seen = max(r.seen, newest)
 	r.fresh = false
@@ -1151,8 +1160,11 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		o.mu.Lock()
 		if out.unsent {
 			// The lane was never given this message: what it said is still
-			// to be read, by the run that comes next (postmortem 494).
-			r.seen = prevSeen
+			// to be read, by the run that comes next (postmortem 494), unless
+			// the owner explicitly stopped this member's turn.
+			if !r.stoppedByUser {
+				r.seen = prevSeen
+			}
 			if first {
 				r.fresh = fresh
 			}
@@ -2541,4 +2553,64 @@ func (o *Orchestrator) StopRoom(roomThreadID string) int {
 		o.emitRoomChanged(context.Background(), roomThreadID)
 	}
 	return n
+}
+
+// stopRunnerLocked cancels one runner's pending wake, retry, or active turn.
+// It reports whether that runner had active work that was stopped. o.mu is held.
+func stopRunnerLocked(r *roomRunner, userStop bool) bool {
+	if r == nil {
+		return false
+	}
+	stopped := false
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+		stopped = true
+	}
+	if r.retry != nil {
+		r.retry.Stop()
+		r.retry = nil
+		stopped = true
+	}
+	r.pending = false
+	r.yieldSince = time.Time{}
+	r.owed, r.owedNext = time.Time{}, time.Time{}
+	r.held = 0
+	r.pausedRoom = false
+	r.resumed = false
+	if userStop {
+		r.stoppedByUser = true
+	}
+	if r.thinking {
+		r.thinking = false
+		stopped = true
+	}
+	r.inCall = false
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+		stopped = true
+	}
+	return stopped
+}
+
+// StopRoomMember stops a single member of a room that is waiting, triaging
+// or thinking without interrupting any other member. It reports whether that
+// member had active work to stop.
+func (o *Orchestrator) StopRoomMember(roomThreadID, botID string) bool {
+	if roomThreadID == "" || botID == "" {
+		return false
+	}
+	o.mu.Lock()
+	var r *roomRunner
+	if st := o.rooms[roomThreadID]; st != nil {
+		r = st.runners[botID]
+	}
+	stopped := stopRunnerLocked(r, true)
+	o.mu.Unlock()
+	o.syncRoomGenerating(roomThreadID)
+	if stopped {
+		o.emitRoomChanged(context.Background(), roomThreadID)
+	}
+	return stopped
 }

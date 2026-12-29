@@ -7972,6 +7972,7 @@
             "members": "Members",
             "addToRoom": "Add to room",
             "removeMember": "Remove {{name}}",
+            "stopMember": "Stop {{name}}",
             "modelOwn": "{{model}} · set on this bot",
             "modelRoom": "{{model}} · the room's model",
             "modelDefault": "{{model}} · default model",

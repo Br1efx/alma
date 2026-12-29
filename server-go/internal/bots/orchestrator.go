@@ -819,6 +819,31 @@ func (o *Orchestrator) RemoveMember(ctx context.Context, threadID, botIDOrSlug s
 	return o.GetRoom(ctx, threadID)
 }
 
+// StopMember stops a single member's active turn in a room (by bot ID or slug)
+// without interrupting other members, and returns the updated room summary.
+func (o *Orchestrator) StopMember(ctx context.Context, threadID, botIDOrSlug string) (*BotRoomSummary, bool, error) {
+	room, err := o.GetRoom(ctx, threadID)
+	if err != nil {
+		return nil, false, err
+	}
+	if room == nil {
+		return nil, false, berr(404, "Bot room not found")
+	}
+	targetID := strings.TrimSpace(botIDOrSlug)
+	if targetID == "" {
+		return nil, false, berr(400, "botId is required")
+	}
+	if b, _ := o.Registry.GetBot(ctx, targetID); b != nil {
+		targetID = b.ID
+	}
+	stopped := o.StopRoomMember(threadID, targetID)
+	fresh, err := o.GetRoom(ctx, threadID)
+	if err != nil {
+		return nil, stopped, err
+	}
+	return fresh, stopped, nil
+}
+
 // PauseRoom pauses floor progression in a room.
 func (o *Orchestrator) PauseRoom(ctx context.Context, threadID, reason string) (*BotRoomSummary, error) {
 	return o.pauseRoom(ctx, threadID, reason, "")

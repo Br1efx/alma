@@ -74,6 +74,17 @@ func TestBotsAndRoomsWireContracts(t *testing.T) {
 			lastGoalStatusMethod = r.Method
 			_ = json.NewDecoder(r.Body).Decode(&lastGoalStatusBody)
 			_, _ = w.Write([]byte(`{"id":"goal_1","status":"done"}`))
+		case r.Method == "POST" && r.URL.Path == "/api/rooms/th_room_1/members/designer/stop":
+			_, _ = w.Write([]byte(`{
+				"threadId": "th_room_1",
+				"title": "Launch Squad",
+				"mode": "group",
+				"members": [
+					{"botId": "alma", "slug": "alma", "name": "Alma", "color": "#6366f1", "role": "member", "enabled": true},
+					{"botId": "designer", "slug": "designer", "name": "Designer", "color": "#ec4899", "role": "member", "enabled": true}
+				],
+				"runtime": {"speakingBotId": "alma", "thinkingBotIds": ["alma"], "speakingBotIds": ["alma"], "queuedBotIds": [], "consecutiveBotTurns": 1}
+			}`))
 		case r.Method == "GET" && r.URL.Path == "/api/groups/targets":
 			_, _ = w.Write([]byte(`{"targets":[{"targetKind":"team_channel","platform":"team","targetId":"th_team","targetName":"#ship"}],"memberships":[]}`))
 		default:
@@ -121,6 +132,14 @@ func TestBotsAndRoomsWireContracts(t *testing.T) {
 	}
 	if lastGoalStatusMethod != "POST" || lastGoalStatusBody["status"] != "done" {
 		t.Fatalf("unexpected goal status call: %s %+v", lastGoalStatusMethod, lastGoalStatusBody)
+	}
+
+	stoppedRoom, err := c.StopRoomMember(ctx, "th_room_1", "designer")
+	if err != nil {
+		t.Fatalf("StopRoomMember: %v", err)
+	}
+	if len(stoppedRoom.Runtime.ThinkingBotIDs) != 1 || stoppedRoom.Runtime.ThinkingBotIDs[0] != "alma" {
+		t.Fatalf("unexpected thinkingBotIds after StopRoomMember: %+v", stoppedRoom.Runtime.ThinkingBotIDs)
 	}
 
 	gt, err := c.ListGroupTargets(ctx)

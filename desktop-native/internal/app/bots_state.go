@@ -42,6 +42,7 @@ type botsState struct {
 	// set.
 	thinking      map[string][]string
 	thinkingAt    map[string]time.Time
+	stopping      map[botSpeakDotKey]bool
 	goalCollapsed map[string]bool
 	// roomMemberAddOpen is the room whose members popover is open, and
 	// roomMembersFor the one it was last opened for, which plays its exit
@@ -71,6 +72,9 @@ func (a *App) botsEnsureMaps() {
 	if a.bots.thinking == nil {
 		a.bots.thinking = map[string][]string{}
 		a.bots.thinkingAt = map[string]time.Time{}
+	}
+	if a.bots.stopping == nil {
+		a.bots.stopping = map[botSpeakDotKey]bool{}
 	}
 	if a.bots.goalCollapsed == nil {
 		a.bots.goalCollapsed = map[string]bool{}
@@ -249,6 +253,37 @@ func (a *App) botsChanged() {
 	a.bots.dirty = true
 	a.bots.changedAt = time.Now()
 	a.botsRefresh()
+}
+
+// botRoomStopMember stops a single thinking member in a Bot Room without
+// interrupting any other member.
+func (a *App) botRoomStopMember(threadID, botID string) {
+	client := a.client
+	if client == nil || threadID == "" || botID == "" {
+		return
+	}
+	a.botsEnsureMaps()
+	key := botSpeakDotKey{thread: threadID, bot: botID}
+	if a.bots.stopping[key] {
+		return
+	}
+	a.bots.stopping[key] = true
+	go func() {
+		room, err := client.StopRoomMember(a.ctx, threadID, botID)
+		a.update(func() {
+			delete(a.bots.stopping, key)
+			if err != nil {
+				a.showError(d6ErrText(err))
+				return
+			}
+			a.botRoomPut(threadID, room)
+			if room != nil && room.Runtime.ThinkingBotIDs != nil {
+				a.bots.thinking[threadID] = append([]string(nil), room.Runtime.ThinkingBotIDs...)
+				a.bots.thinkingAt[threadID] = time.Now()
+			}
+			a.botsChanged()
+		})
+	}()
 }
 
 // botPut shows a bot as the server answered it, without waiting for the list

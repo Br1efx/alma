@@ -798,6 +798,7 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 		Type string `json:"type"`
 		Data struct {
 			ThreadID            string          `json:"threadId"`
+			BotID               string          `json:"botId"`
 			Model               string          `json:"model"`
 			UserMessage         json.RawMessage `json:"userMessage"`
 			UserMessageMetadata json.RawMessage `json:"userMessageMetadata"`
@@ -811,9 +812,25 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 		return false
 	}
 	if f.Type == "stop_generation" {
+		ctx := context.Background()
+		if botRef := strings.TrimSpace(f.Data.BotID); botRef != "" {
+			if s.Bots.IsRoom(ctx, f.Data.ThreadID) {
+				targetID := botRef
+				if b, _ := s.Bots.Registry.GetBot(ctx, botRef); b != nil {
+					targetID = b.ID
+				}
+				if s.Bots.StopRoomMember(f.Data.ThreadID, targetID) {
+					log.Printf("[Room] stop in %s: stopped member %s", f.Data.ThreadID, targetID)
+				}
+				// Targeted member stop only cancels that member's lane; do not
+				// fall through to stop the room thread or reset other members.
+				return true
+			}
+			return false
+		}
 		// Stop in a room stops every member thinking in its lane; the frame
 		// still goes on, for a turn on the room thread itself and the reset.
-		if s.Bots.IsRoom(context.Background(), f.Data.ThreadID) {
+		if s.Bots.IsRoom(ctx, f.Data.ThreadID) {
 			if n := s.Bots.StopRoom(f.Data.ThreadID); n > 0 {
 				log.Printf("[Room] stop in %s: stopped %d thinking bot(s)", f.Data.ThreadID, n)
 			}

@@ -57,6 +57,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -416,7 +417,7 @@ func (s *Service) stopSubagentsOf(msg []byte) {
 		return
 	}
 	var f localFrame
-	if json.Unmarshal(msg, &f) != nil || f.Type != "stop_generation" || f.Data == nil || jsonx.Truthy(f.Data.ExpectedCronGeneration) {
+	if json.Unmarshal(msg, &f) != nil || f.Type != "stop_generation" || f.Data == nil || jsonx.Truthy(f.Data.ExpectedCronGeneration) || strings.TrimSpace(f.Data.BotID) != "" {
 		return
 	}
 	tid, ok := f.Data.ThreadID.(string)

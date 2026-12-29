@@ -423,6 +423,14 @@ func (c *Client) RemoveRoomMember(ctx context.Context, threadID, botID string) (
 	return &out, nil
 }
 
+func (c *Client) StopRoomMember(ctx context.Context, threadID, botID string) (*BotRoom, error) {
+	var out BotRoom
+	if err := c.do(ctx, "POST", "/api/rooms/"+url.PathEscape(threadID)+"/members/"+url.PathEscape(botID)+"/stop", map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *Client) PauseRoom(ctx context.Context, threadID, reason string) (*BotRoom, error) {
 	var out BotRoom
 	if err := c.do(ctx, "POST", "/api/rooms/"+url.PathEscape(threadID)+"/pause", map[string]any{"reason": reason}, &out); err != nil {
