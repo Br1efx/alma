@@ -56,6 +56,12 @@ func (a *App) chatComposerFocus() {
 		return
 	}
 	if sel := a.hdcSelection(); sel != nil {
+		if a.hdcMainShowsScreen(sel) {
+			if tp := a.hdtPaneOf(sel); tp != nil {
+				a.hdtScreenFor(tp).focusReq = true
+			}
+			return
+		}
 		a.hdcSt().draft(sel.HostID + ":" + sel.Pane.ID).focus = true
 		if b := a.bpS(); a.bpFocusActive() { // the filled dock's floating one
 			b.fcExpanded, b.fcHidden = true, false

@@ -122,6 +122,7 @@ type hdcPaneSt struct {
 	modeFade      float32
 	shown         string // the mode on screen, which crossfades to the chosen one
 	screenFocused string // the pane whose screen took the focus on showing (ScreenView autoFocus)
+	screenFrame   uint64 // last frame that mounted the main-pane terminal screen
 	fadeOut       bool
 
 	scroll    ui.ScrollState
@@ -368,6 +369,7 @@ func (a *App) hdcSync(sel *hdcSel) (*hdcState, *hdcPaneSt) {
 		}
 		if old := s.panes[s.key]; old != nil {
 			old.stopEffects()
+			old.screenFocused, old.screenFrame = "", 0
 			old.citeItems, old.citeRects = nil, nil
 			old.imgNow, old.imgList = nil, nil
 		}
@@ -378,6 +380,7 @@ func (a *App) hdcSync(sel *hdcSel) (*hdcState, *hdcPaneSt) {
 		s.store.Start()
 		ps := s.pane(sel)
 		ps.mode, ps.shown, ps.menuOpen = "", "", false
+		ps.screenFocused, ps.screenFrame = "", 0
 		if s.restoreModeKey == key && (s.restoreMode == "chat" || s.restoreMode == "screen") {
 			if s.restoreMode != "screen" || hdcPaneHasLiveTerminal(sel, ps) {
 				ps.mode, ps.shown = s.restoreMode, s.restoreMode
@@ -398,6 +401,7 @@ func (a *App) hdcLeave() {
 	}
 	if old := s.panes[s.key]; old != nil {
 		old.stopEffects()
+		old.screenFocused, old.screenFrame = "", 0
 		old.citeItems, old.citeRects = nil, nil
 		old.imgNow, old.imgList = nil, nil
 	}

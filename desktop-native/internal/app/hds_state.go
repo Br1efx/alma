@@ -729,8 +729,12 @@ func (a *App) hdsShortcuts(c *ui.Context) {
 	if cmdShiftA {
 		if a.hdsMergeHeld() {
 			a.hds.mergeStay = false // Alma's sidebar beside an agent: Herdr's is the other side (hds_merge.go)
+			a.hdcFocusShownScreen()
 		} else if a.hdsSideHold() != hdsHoldNone {
 			a.hds.sideHold = hdsHoldNone // release held sidebar to match the open conversation
+			if agents {
+				a.hdcFocusShownScreen()
+			}
 		} else if agents {
 			a.navigate(a.hdsSidePath(false))
 		} else {

@@ -424,6 +424,7 @@ func (a *App) hdsSegment(c *ui.Context, p *theme.Palette, cur, side int, key, la
 		case side == hdsSideHerdr && (r.hdsMergeHeld() || hold == hdsHoldAlma):
 			r.hds.mergeStay = false // its chat is shown: the sidebar turns to Herdr's (hds_merge.go)
 			r.hds.sideHold = hdsHoldNone
+			r.hdcFocusShownScreen()
 		case side == hdsSideAlma && hold == hdsHoldHerdr:
 			r.hds.sideHold = hdsHoldNone // its chat is shown: the sidebar turns to Alma's
 		case side == hdsSideScreen:

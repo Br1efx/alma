@@ -145,8 +145,21 @@ func (a *App) hdcSetPaneMode(sel *hdcSel, ps *hdcPaneSt, next string, persist bo
 		}
 		ps.screenFocused = sel.Pane.ID
 	} else {
-		ps.screenFocused = ""
+		ps.screenFocused, ps.screenFrame = "", 0
 		ps.focusComposer = true
+	}
+}
+
+// hdcFocusShownScreen requests keyboard focus for the currently shown Herdr
+// main-pane terminal, if any. Used when switching the sidebar onto Herdr while
+// a Terminal pane is already mounted (e.g. releasing a held Alma sidebar).
+func (a *App) hdcFocusShownScreen() {
+	sel := a.hdcSelection()
+	if sel == nil || sel.Backend == nil || !a.hdcMainShowsScreen(sel) {
+		return
+	}
+	if tp := a.hdtPaneOf(sel); tp != nil {
+		a.hdtScreenFor(tp).focusReq = true
 	}
 }
 
@@ -216,15 +229,19 @@ func (a *App) hdcPane(c *ui.Context, p *theme.Palette) {
 					a.n3bTakePaneFocus(c, ps, tp, pane.ID, current) // n3b: a sidebar pick
 					body.Children(func() {
 						if ps.shown == "chat" {
-							ps.screenFocused = ""
+							ps.screenFocused, ps.screenFrame = "", 0
 							a.hdcChatView(c.Key("hdc-chat-"+pane.ID), p, s, ps, restart)
 						} else {
 							// PaneView passes autoFocus to the screen: picking Terminal, or
-							// a pane opening on it, puts the typing there at once.
-							if ps.screenFocused != pane.ID {
+							// a pane opening/remounting on it (e.g. switching back from
+							// Alma or leaving a filled dock), puts the typing there at once.
+							frame := c.Frame()
+							mounted := ps.screenFocused == pane.ID && ps.screenFrame > 0 && (frame == ps.screenFrame || frame == ps.screenFrame+1)
+							if !mounted {
 								ps.screenFocused = pane.ID
 								a.hdtScreenFor(tp).focusReq = true
 							}
+							ps.screenFrame = frame
 							a.hdtScreen(c.Key("hdc-screen-"+pane.ID), p, tp)
 						}
 					})
