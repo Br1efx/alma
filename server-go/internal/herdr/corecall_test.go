@@ -352,3 +352,106 @@ func TestWslOpenShellNoWindowsFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreCallReportAgentSession(t *testing.T) {
+	newSrc := func() (*CoreSource, *ccallHC) {
+		h := &ccallHC{
+			doc:       obj("value", obj("spaces", []any{}), "version", 1.0),
+			terminals: []any{},
+			machines:  []any{},
+		}
+		src := NewCoreSource(h, CoreSourceOptions{
+			Home:       t.TempDir(),
+			AppRunning: func() bool { return true },
+			// Fail if reportAgentSession tries to defer terminal.label asynchronously.
+			Go: func(func()) { t.Fatal("pane.report_agent_session must label synchronously") },
+		})
+		return src, h
+	}
+
+	t.Run("codex sets session and found-by labels synchronously", func(t *testing.T) {
+		src, h := newSrc()
+		res, err := src.Call("pane.report_agent_session", obj(
+			"pane_id", "hc:t1",
+			"source", "herdr:codex",
+			"agent", "codex",
+			"agent_session_id", "fork-1",
+		), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		if o := objOf(res); o == nil || o.Val("ok") != true {
+			t.Fatalf("expected {ok:true}, got %s", jsonx.MarshalString(res))
+		}
+		if len(h.calls) != 1 {
+			t.Fatalf("expected 1 terminal.label call, got %v", h.calls)
+		}
+		got := h.calls[0].([]any)
+		if got[0] != "label" || got[1] != 2000.0 || got[2] != "t1" {
+			t.Fatalf("unexpected call: %v", got)
+		}
+		labels := objOf(got[3])
+		if v, _ := strAt(labels, SessionLabel); v != "codex:id:fork-1" {
+			t.Fatalf("%s = %q, want codex:id:fork-1", SessionLabel, v)
+		}
+		if v, _ := strAt(labels, FoundByLabel); v != FoundBy {
+			t.Fatalf("%s = %q, want %q", FoundByLabel, v, FoundBy)
+		}
+	})
+
+	t.Run("non-codex sets only session label", func(t *testing.T) {
+		src, h := newSrc()
+		res, err := src.Call("pane.report_agent_session", obj(
+			"pane_id", "hc:box/t2",
+			"agent", "pi",
+			"agent_session_id", "pi-fork-1",
+		), 2*time.Second)
+		if err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		if o := objOf(res); o == nil || o.Val("ok") != true {
+			t.Fatalf("expected {ok:true}, got %s", jsonx.MarshalString(res))
+		}
+		if len(h.calls) != 1 {
+			t.Fatalf("expected 1 terminal.label call, got %v", h.calls)
+		}
+		got := h.calls[0].([]any)
+		if got[2] != "box/t2" {
+			t.Fatalf("terminal = %v, want box/t2", got[2])
+		}
+		labels := objOf(got[3])
+		if v, _ := strAt(labels, SessionLabel); v != "pi:id:pi-fork-1" {
+			t.Fatalf("%s = %q, want pi:id:pi-fork-1", SessionLabel, v)
+		}
+		if labels.Has(FoundByLabel) {
+			t.Fatalf("unexpected %s label on non-codex pane: %s", FoundByLabel, jsonx.MarshalString(labels))
+		}
+	})
+
+	t.Run("missing required params return invalid_params", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			params *jsonx.Object
+		}{
+			{"missing agent", obj("pane_id", "hc:t1", "agent_session_id", "fork-1")},
+			{"empty agent", obj("pane_id", "hc:t1", "agent", "", "agent_session_id", "fork-1")},
+			{"missing agent_session_id", obj("pane_id", "hc:t1", "agent", "codex")},
+			{"empty agent_session_id", obj("pane_id", "hc:t1", "agent", "codex", "agent_session_id", "")},
+			{"missing pane_id", obj("agent", "codex", "agent_session_id", "fork-1")},
+			{"empty core pane_id", obj("pane_id", "hc:", "agent", "codex", "agent_session_id", "fork-1")},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				src, h := newSrc()
+				_, err := src.Call("pane.report_agent_session", tc.params, 2*time.Second)
+				re, ok := asRPCError(err)
+				if !ok || re.Code != "invalid_params" {
+					t.Fatalf("expected invalid_params RPCError, got %v", err)
+				}
+				if len(h.calls) != 0 {
+					t.Fatalf("expected no hc calls on invalid_params, got %v", h.calls)
+				}
+			})
+		}
+	})
+}

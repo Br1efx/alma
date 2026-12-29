@@ -973,6 +973,9 @@ func (s *CoreSource) callCore(method string, p *jsonx.Object, timeout time.Durat
 	case "pane.process_info":
 		return s.paneProcessInfo(pane)
 
+	case "pane.report_agent_session":
+		return s.reportAgentSession(pane, p, timeout)
+
 	case "agent.start":
 		return s.startAgent(pane, p)
 
@@ -1224,6 +1227,25 @@ func (s *CoreSource) callCore(method string, p *jsonx.Object, timeout time.Durat
 		return okResult(), nil
 	}
 	return nil, &RPCError{Code: "method_not_found", Message: method + " is not available for Herdr.app panes"}
+}
+
+// reportAgentSession writes the reported session onto the terminal's labels so
+// core panes switch immediately after rewind or branch.
+func (s *CoreSource) reportAgentSession(pane string, p *jsonx.Object, timeout time.Duration) (any, error) {
+	agent := paramStr(p, "agent")
+	sid := paramStr(p, "agent_session_id")
+	if pane == "" || agent == "" || sid == "" {
+		return nil, &RPCError{Code: "invalid_params", Message: "pane_id, agent and agent_session_id are required"}
+	}
+	labels := jsonx.NewRecord(2)
+	labels.Set(SessionLabel, agent+":id:"+sid)
+	if agent == "codex" {
+		labels.Set(FoundByLabel, FoundBy)
+	}
+	if _, err := s.client.Call("terminal.label", obj("terminal", pane, "labels", labels), timeout); err != nil {
+		return nil, err
+	}
+	return okResult(), nil
 }
 
 // orDefault is v ?? d.
