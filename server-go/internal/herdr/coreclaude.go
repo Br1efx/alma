@@ -736,6 +736,81 @@ func (c *CoreClaude) ProcessStart(pid int) (float64, bool) {
 	return p.Start, ok
 }
 
+// ExternalPiStarts returns the start times (0 when unknown) of pi or omp
+// processes in the last process list that are outside the process trees of
+// roots. It reads only already-loaded commands so it never queries unrelated
+// processes on macOS or Windows.
+func (c *CoreClaude) ExternalPiStarts(kind string, roots []int) []float64 {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.procs == nil || len(c.procs.By) == 0 {
+		return nil
+	}
+	owned := make(map[int]bool, len(roots)*2)
+	level := make([]int, 0, len(roots))
+	for _, r := range roots {
+		if r > 0 && !owned[r] {
+			owned[r] = true
+			level = append(level, r)
+		}
+	}
+	for depth := 0; len(level) > 0 && depth < 32; depth++ {
+		var next []int
+		for _, pid := range level {
+			for _, child := range c.children[pid] {
+				if !owned[child] {
+					owned[child] = true
+					next = append(next, child)
+				}
+			}
+		}
+		level = next
+	}
+	var out []float64
+	check := func(pid int, info ProcessInfo) {
+		if owned[pid] || (info.Command == "" && len(info.Argv) == 0) {
+			return
+		}
+		if piKindOfProcess(info) == kind {
+			out = append(out, info.Start)
+		}
+	}
+	if len(c.procs.Order) > 0 {
+		for _, pid := range c.procs.Order {
+			if info, ok := c.procs.By[pid]; ok {
+				check(pid, info)
+			}
+		}
+	} else {
+		for pid, info := range c.procs.By {
+			check(pid, info)
+		}
+	}
+	return out
+}
+
+func piKindOfProcess(info ProcessInfo) string {
+	argv := info.Argv
+	if len(argv) == 0 {
+		trimmed := jsonx.TrimJS(info.Command)
+		if trimmed == "" {
+			return ""
+		}
+		argv = jsSpaces.Split(trimmed, -1)
+	}
+	_, at := piOptionsOf(argv)
+	if at < 0 {
+		return ""
+	}
+	if programName(argv[at]) == "omp" {
+		return "omp"
+	}
+	return "pi"
+}
+
 func (c *CoreClaude) agentOf(t *jsonx.Object) string {
 	known := CoreAgentOf(t)
 	// Another machine's pids are not in this one's process list.

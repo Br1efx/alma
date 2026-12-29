@@ -474,6 +474,8 @@ export class HerdrCoreSource {
      * never a labelled pi's `/new`.
      */
     private piHolders = new Map<string, string>();
+    /** Sessions observed as belonging to an external pi/omp process (`<kind>:<id>`). */
+    private piExternal = new Set<string>();
     /** Claude session files read, by path. */
     private claudeFiles = new Map<string, { mtime: number; session: ClaudeFileSession | null }>();
     /** The job name on each Claude's composer border, read off its screen while the Claude has parked its talk (see claudeShownSession). */
@@ -1588,6 +1590,46 @@ export class HerdrCoreSource {
             }
             this.piPrev.delete(p.pane_id);
         }
+        const externalPiStarts = (kind: 'pi' | 'omp'): number[] => {
+            if (!this.processes.size) return [];
+            const owned = new Set<number>();
+            let level: number[] = [];
+            const addRoot = (r: number | undefined | null) => {
+                if (r && r > 0 && !owned.has(r)) {
+                    owned.add(r);
+                    level.push(r);
+                }
+            };
+            for (const t of live) {
+                addRoot(t.foreground?.pid ?? t.pid);
+                addRoot(t.pid);
+            }
+            for (const p of piPanes) addRoot(p.pid);
+            for (let depth = 0; level.length && depth < 32; depth++) {
+                const next: number[] = [];
+                for (const pid of level) {
+                    for (const child of this.children.get(pid) ?? []) {
+                        if (!owned.has(child)) {
+                            owned.add(child);
+                            next.push(child);
+                        }
+                    }
+                }
+                level = next;
+            }
+            const out: number[] = [];
+            for (const [pid, proc] of this.processes) {
+                if (owned.has(pid) || (!proc.command && !proc.argv?.length)) continue;
+                const argv = proc.argv ?? proc.command.trim().split(/\s+/);
+                const agent = coreAgentOf({ address: '', foreground: { pid, argv } } as CoreTerminal);
+                if (agent === kind) out.push(proc.start ?? 0);
+            }
+            return out;
+        };
+        const extPiStarts: Record<'pi' | 'omp', number[]> = {
+            pi: piPanes.length ? externalPiStarts('pi') : [],
+            omp: piPanes.length ? externalPiStarts('omp') : [],
+        };
         // With two pis in a folder, a session begun as one of them started
         // is that one's: the other, seen first, took it, so one chat showed
         // the other's talk and the other's stayed empty (X: Anthony25794594).
@@ -1602,11 +1644,14 @@ export class HerdrCoreSource {
                 if (sessionId && auth && auth !== sessionId) continue;
                 if (start - PI_START_SLACK_MS <= at && at <= start + PI_BOOT_MS) cands.push({ pane_id: q.pane_id, start });
             }
+            for (const start of extPiStarts[kind === 'omp' ? 'omp' : 'pi']) {
+                if (start && start - PI_START_SLACK_MS <= at && at <= start + PI_BOOT_MS) cands.push({ pane_id: '', start });
+            }
             if (cands.length === 0) return null;
             let best = cands[0];
             for (const c of cands) if (c.start > best.start) best = c;
             if (cands.some(c => c.pane_id !== best.pane_id && best.start - c.start <= PI_START_SLACK_MS)) return null;
-            return best.pane_id;
+            return best.pane_id || null;
         };
         // Whether pane q's pi was running when a session was begun at `at`,
         // so the session may be its `/new`: from its process's start, or a
@@ -1670,7 +1715,9 @@ export class HerdrCoreSource {
                     t.parent === p.pane_id &&
                     (t.foreground?.cwd || t.cwd || null) === p.cwd
             );
-            const alone = peers.length === 1 && !bootingPeer;
+            const extStarts = extPiStarts[kind];
+            const hasExternal = extStarts.length > 0;
+            const alone = peers.length === 1 && !bootingPeer && !hasExternal;
             const childSession = (at: number) =>
                 finishedChildren.some(c => {
                     if (!c.created_ms) return false;
@@ -1787,11 +1834,26 @@ export class HerdrCoreSource {
             // none takes no such session either: the first pi's next one went
             // to an idle second, whose chat showed the first's talk (X: @Orz_C).
             const notOwn = new Set(claimed);
+            const extRanAt = (at: number) => extStarts.some(extStart => !extStart || at >= extStart - PI_START_SLACK_MS);
             if (!aloneForSwitch) {
                 for (const f of piSessionsIn(this.home, p.cwd!, kind)) {
                     const owner = ownerOf(p.cwd!, kind, f.at, f.id);
-                    if ((owner !== null && owner !== p.pane_id) || (had && owner !== p.pane_id)) notOwn.add(f.id);
-                    else if (owner === null && !had && !left && peers.some(q => q.pane_id !== p.pane_id && ranAt(q, f.at))) notOwn.add(f.id);
+                    if ((owner !== null && owner !== p.pane_id) || (had && owner !== p.pane_id)) {
+                        notOwn.add(f.id);
+                        if (hasExternal && owner === null && !claimed.has(f.id) && extRanAt(f.at)) this.piExternal.add(`${kind}:${f.id}`);
+                    } else if (owner === null && !had && !left) {
+                        if (peers.some(q => q.pane_id !== p.pane_id && ranAt(q, f.at))) {
+                            notOwn.add(f.id);
+                        } else if (hasExternal && extRanAt(f.at)) {
+                            notOwn.add(f.id);
+                            this.piExternal.add(`${kind}:${f.id}`);
+                        }
+                    }
+                }
+            }
+            if (this.piExternal.size > 0) {
+                for (const f of piSessionsIn(this.home, p.cwd!, kind)) {
+                    if (this.piExternal.has(`${kind}:${f.id}`)) notOwn.add(f.id);
                 }
             }
             // A pi that has a session, or left one, moves on only to a session
@@ -1811,6 +1873,17 @@ export class HerdrCoreSource {
                     else if (childSession(f.at)) notOwn.add(f.id);
                     else if (hadWritten !== null && f.at < hadWritten - 1_000) notOwn.add(f.id);
                     else if (ownerOf(p.cwd!, kind, f.at, f.id) !== p.pane_id && !piSessionTouchedSince(this.home, p.cwd!, f.id, watched, kind)) notOwn.add(f.id);
+                }
+            }
+            // Without alma-live.ts or a /new seen on this pane's screen, a pane
+            // in the shared default folder only claims a session begun within
+            // its own startup window (and once it already has a session begun
+            // with this process, it does not jump to another file an external
+            // pi in the same folder may have created).
+            if (!left) {
+                const ownHad = !!had && hadBegan !== null && hadBegan >= began - PI_START_SLACK_MS;
+                for (const f of piSessionsIn(this.home, p.cwd!, kind)) {
+                    if (ownHad || f.at > began + PI_BOOT_MS) notOwn.add(f.id);
                 }
             }
             const id =

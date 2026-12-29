@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/herdrtranscript"
 	"github.com/yetone/alma/server-go/internal/jsonx"
@@ -387,4 +388,187 @@ func TestCoreSessionsMirrorsNode(t *testing.T) {
 			t.Errorf("core-source.ts changed: %q gone", want)
 		}
 	}
+}
+
+func TestCoreSessionsNoExtReportDoesNotStealExternalPi(t *testing.T) {
+	base := float64(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixMilli())
+	cwd := "/work/proj"
+	writeSession := func(t *testing.T, home, id string, at, mtime float64) {
+		t.Helper()
+		dir := filepath.Join(home, ".pi", "agent", "sessions", herdrtranscript.PiSessionDirName(cwd))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		name := time.UnixMilli(int64(at)).UTC().Format("2006-01-02T15-04-05-000Z") + "_" + id + ".jsonl"
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(`{"type":"session","id":"`+id+`","cwd":"`+cwd+`"}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mt := time.UnixMilli(int64(mtime))
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("labelled pane does not switch to external session created later", func(t *testing.T) {
+		home := t.TempDir()
+		now := base + 10_000
+		var emitted []string
+		cc := NewCoreClaude(CoreClaudeDeps{Home: home, Now: func() float64 { return now }})
+		procs := &Processes{}
+		procs.set(100, ProcessInfo{PPID: 1, Start: base, Command: "pi", Argv: []string{"pi"}})
+		cc.SetProcesses(procs)
+		s := NewCoreSessions(CoreSessionsDeps{
+			Home:     home,
+			Claude:   cc,
+			PidAlive: func(float64) bool { return true },
+			Label: func(_ string, labels *jsonx.Object) {
+				if v, ok := strAt(labels, SessionLabel); ok {
+					emitted = append(emitted, v)
+				}
+			},
+			Now: func() float64 { return now },
+		})
+
+		writeSession(t, home, "pane-mine", base+1_000, base+5_000)
+		term := obj(
+			"address", "t1", "cwd", cwd, "state", "live",
+			"foreground", obj("pid", 100.0, "name", "pi", "argv", []any{"pi"}, "cwd", cwd),
+		)
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "pi:id:pane-mine" {
+			t.Fatalf("initial session = %q, want pi:id:pane-mine", got)
+		}
+
+		// External pi starts in the same cwd (even without appearing in ps, e.g. Windows/macOS).
+		// Check both inside and outside the 30s boot window.
+		writeSession(t, home, "ext-soon", base+15_000, base+16_000)
+		now = base + 20_000
+		emitted = nil
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "pi:id:pane-mine" {
+			t.Fatalf("stole soon external session: got %q, want pi:id:pane-mine", got)
+		}
+		for _, v := range emitted {
+			if v == "pi:id:ext-soon" {
+				t.Fatalf("unexpectedly emitted external session label %q", v)
+			}
+		}
+
+		writeSession(t, home, "ext-later", base+120_000, base+125_000)
+		now = base + 130_000
+		emitted = nil
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "pi:id:pane-mine" {
+			t.Fatalf("stole later external session: got %q, want pi:id:pane-mine", got)
+		}
+		for _, v := range emitted {
+			if v == "pi:id:ext-later" {
+				t.Fatalf("unexpectedly emitted external session label %q", v)
+			}
+		}
+	})
+
+	t.Run("idle unlabelled pane does not steal external session", func(t *testing.T) {
+		home := t.TempDir()
+		now := base + 10_000
+		var emitted []string
+		cc := NewCoreClaude(CoreClaudeDeps{Home: home, Now: func() float64 { return now }})
+		procs := &Processes{}
+		procs.set(100, ProcessInfo{PPID: 1, Start: base, Command: "pi", Argv: []string{"pi"}})
+		procs.set(900, ProcessInfo{PPID: 1, Start: base + 9_000, Command: "pi", Argv: []string{"pi"}})
+		cc.SetProcesses(procs)
+		s := NewCoreSessions(CoreSessionsDeps{
+			Home:     home,
+			Claude:   cc,
+			PidAlive: func(float64) bool { return true },
+			Label: func(_ string, labels *jsonx.Object) {
+				if v, ok := strAt(labels, SessionLabel); ok {
+					emitted = append(emitted, v)
+				}
+			},
+			Now: func() float64 { return now },
+		})
+
+		// External pi process creates a session within t1's boot window.
+		writeSession(t, home, "ext-proc", base+10_000, base+11_000)
+		term := obj(
+			"address", "t1", "cwd", cwd, "state", "live",
+			"foreground", obj("pid", 100.0, "name", "pi", "argv", []any{"pi"}, "cwd", cwd),
+		)
+		now = base + 12_000
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "" {
+			t.Fatalf("idle pane stole external process session: got %q, want empty", got)
+		}
+
+		// Even after external pi exits from ps, a session created after t1's boot window is not stolen.
+		procsOnly := &Processes{}
+		procsOnly.set(100, ProcessInfo{PPID: 1, Start: base, Command: "pi", Argv: []string{"pi"}})
+		cc.SetProcesses(procsOnly)
+		writeSession(t, home, "ext-after-boot", base+90_000, base+95_000)
+		now = base + 100_000
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "" {
+			t.Fatalf("idle pane stole post-boot external session: got %q, want empty", got)
+		}
+		for _, v := range emitted {
+			if strings.HasPrefix(v, "pi:id:ext-") {
+				t.Fatalf("unexpectedly emitted external session label %q", v)
+			}
+		}
+	})
+
+	t.Run("pane showing /new on screen still moves to its own new session", func(t *testing.T) {
+		home := t.TempDir()
+		now := base + 10_000
+		cc := NewCoreClaude(CoreClaudeDeps{Home: home, Now: func() float64 { return now }})
+		procs := &Processes{}
+		procs.set(100, ProcessInfo{PPID: 1, Start: base, Command: "pi", Argv: []string{"pi"}})
+		cc.SetProcesses(procs)
+		var s *CoreSessions
+		screenText := "pi\n> hello\n"
+		readCount := 0
+		s = NewCoreSessions(CoreSessionsDeps{
+			Home:         home,
+			Claude:       cc,
+			PidAlive:     func(float64) bool { return true },
+			ReadPiScreen: func(string) { readCount++ },
+			Now:          func() float64 { return now },
+		})
+
+		writeSession(t, home, "pane-mine", base+1_000, base+5_000)
+		term := obj(
+			"address", "t1", "cwd", cwd, "state", "live",
+			"foreground", obj("pid", 100.0, "name", "pi", "argv", []any{"pi"}, "cwd", cwd),
+		)
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "pi:id:pane-mine" {
+			t.Fatalf("initial session = %q, want pi:id:pane-mine", got)
+		}
+
+		// Screen shows /new.
+		now = base + 60_000
+		screenText = "pi\n\n New session started\n\n────────────────────────────────────────\n> \n────────────────────────────────────────\n"
+		s.FindSessions([]*jsonx.Object{term})
+		if readCount == 0 {
+			t.Fatal("expected screen read for labelled pi pane")
+		}
+		s.PiScreenRead("t1", screenText)
+
+		// Next tick drops the old session and records piLeft.
+		now = base + 63_000
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "" {
+			t.Fatalf("after /new on screen: got %q, want empty", got)
+		}
+
+		// Pane writes its new session and claims it.
+		writeSession(t, home, "pane-after-new", base+70_000, base+72_000)
+		now = base + 75_000
+		s.FindSessions([]*jsonx.Object{term})
+		if got, _ := labelOf(term, SessionLabel); got != "pi:id:pane-after-new" {
+			t.Fatalf("after writing /new session: got %q, want pi:id:pane-after-new", got)
+		}
+	})
 }

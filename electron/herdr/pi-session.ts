@@ -151,7 +151,16 @@ export function piSessionIn(
     const fits = piSessionFiles(dir)?.filter(f => !claimed.has(f.id));
     if (!fits) return null;
     const begun = fits.filter(f => f.at >= since);
-    if (begun.length === 1) return begun[0].id;
+    if (begun.length === 1) {
+        const b = begun[0];
+        if (alone || b.at >= writtenSince) return b.id;
+        try {
+            if (fs.statSync(path.join(dir, b.name)).mtimeMs >= writtenSince) return b.id;
+        } catch {
+            // Gone since the listing.
+        }
+        return null;
+    }
     if (!alone) return null;
     let latest: { id: string; mtime: number } | null = null;
     for (const f of fits) {

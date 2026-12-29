@@ -131,6 +131,7 @@ type CoreSessions struct {
 	piLaunched      map[string]*piLaunch
 	piWatchFrom     optNum
 	piHolders       map[string]string
+	piExternal      map[string]bool
 	piEnvs          map[float64]piEnvAt
 	// piRead is what each pi process reported, while a snapshot is read
 	// (BeginRead); nil outside one.
@@ -172,6 +173,7 @@ func NewCoreSessions(d CoreSessionsDeps) *CoreSessions {
 		piPrev:          map[string]piPrevAt{},
 		piLaunched:      map[string]*piLaunch{},
 		piHolders:       map[string]string{},
+		piExternal:      map[string]bool{},
 	}
 }
 
@@ -936,6 +938,30 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 		}
 		delete(s.piPrev, p.id)
 	}
+	// External pi/omp processes outside herdr's live terminals (from the last
+	// process list, read-only) share the default sessions folder.
+	herdrRoots := make([]int, 0, len(live)*2+len(piPanes))
+	for _, t := range live {
+		if p := pidOrFg(t); p > 0 {
+			herdrRoots = append(herdrRoots, p)
+		}
+		if p, ok := numAt(t, "pid"); ok && int(p) > 0 {
+			herdrRoots = append(herdrRoots, int(p))
+		}
+	}
+	for _, p := range piPanes {
+		if p.pid > 0 {
+			herdrRoots = append(herdrRoots, int(p.pid))
+		}
+	}
+	extPiStarts := map[string][]float64{}
+	if len(piPanes) > 0 && s.d.Claude != nil {
+		for _, kind := range []string{"pi", "omp"} {
+			if starts := s.d.Claude.ExternalPiStarts(kind, herdrRoots); len(starts) > 0 {
+				extPiStarts[kind] = starts
+			}
+		}
+	}
 	// With two pis in a folder, a session begun as one of them started is
 	// that one's: the other, seen first, took it, so one chat showed the
 	// other's talk and the other's stayed empty (X: Anthony25794594).
@@ -956,6 +982,13 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 			}
 			if start-piStartSlackMs <= at && at <= start+piBootMs {
 				cands = append(cands, cand{q.id, start})
+			}
+		}
+		if folder.Dir == "" {
+			for _, start := range extPiStarts[folder.Agent] {
+				if start != 0 && start-piStartSlackMs <= at && at <= start+piBootMs {
+					cands = append(cands, cand{"", start})
+				}
 			}
 		}
 		if len(cands) == 0 {
@@ -1077,7 +1110,10 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 				finishedChildren = append(finishedChildren, t)
 			}
 		}
-		alone := len(peers) == 1 && !bootingPeer
+		sharedFolder := p.folder.Dir == ""
+		extStarts := extPiStarts[kind]
+		hasExternal := sharedFolder && len(extStarts) > 0
+		alone := len(peers) == 1 && !bootingPeer && !hasExternal
 		childSession := func(at float64) bool {
 			for _, c := range finishedChildren {
 				created, ok := numAt(c, "created_ms")
@@ -1264,11 +1300,22 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 		for k := range claimed {
 			notOwn[k] = true
 		}
+		extRanAt := func(at float64) bool {
+			for _, extStart := range extStarts {
+				if extStart == 0 || at >= extStart-piStartSlackMs {
+					return true
+				}
+			}
+			return false
+		}
 		if !aloneForSwitch {
 			for _, f := range p.folder.Sessions() {
 				owner := ownerOf(p.folder, f.At, f.ID)
 				if (owner != "" && owner != p.id) || (had != "" && owner != p.id) {
 					notOwn[f.ID] = true
+					if hasExternal && owner == "" && !claimed[f.ID] && extRanAt(f.At) {
+						s.piExternal[kind+":"+f.ID] = true
+					}
 				} else if owner == "" && had == "" && !hasLeft {
 					for _, q := range peers {
 						if q.id != p.id && ranAt(q, f.At) {
@@ -1276,6 +1323,17 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 							break
 						}
 					}
+					if hasExternal && !notOwn[f.ID] && extRanAt(f.At) {
+						notOwn[f.ID] = true
+						s.piExternal[kind+":"+f.ID] = true
+					}
+				}
+			}
+		}
+		if len(s.piExternal) > 0 {
+			for _, f := range p.folder.Sessions() {
+				if s.piExternal[kind+":"+f.ID] {
+					notOwn[f.ID] = true
 				}
 			}
 		}
@@ -1298,6 +1356,19 @@ func (s *CoreSessions) FindSessions(terminals []*jsonx.Object) {
 				} else if hasWritten && f.At < hadWritten-1_000 {
 					notOwn[f.ID] = true
 				} else if ownerOf(p.folder, f.At, f.ID) != p.id && !p.folder.TouchedSince(f.ID, watched) {
+					notOwn[f.ID] = true
+				}
+			}
+		}
+		// Without alma-live.ts or a /new seen on this pane's screen, a pane in
+		// the shared default folder only claims a session begun within its own
+		// startup window (and once it already has a session begun with this
+		// process, it does not jump to another file an external pi in the same
+		// folder may have created).
+		if sharedFolder && !hasLeft {
+			ownHad := had != "" && hasBegan && hadBegan >= began-piStartSlackMs
+			for _, f := range p.folder.Sessions() {
+				if ownHad || f.At > began+piBootMs {
 					notOwn[f.ID] = true
 				}
 			}

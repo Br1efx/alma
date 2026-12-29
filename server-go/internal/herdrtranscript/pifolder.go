@@ -96,7 +96,14 @@ func (f PiFolder) SessionIn(since float64, claimed map[string]bool, alone bool, 
 		}
 	}
 	if len(begun) == 1 {
-		return begun[0].ID
+		b := begun[0]
+		if alone || b.At >= writtenSince {
+			return b.ID
+		}
+		if st, err := os.Stat(filepath.Join(dir, b.Name)); err == nil && mtimeMs(st) >= writtenSince {
+			return b.ID
+		}
+		return ""
 	}
 	if !alone {
 		return ""
