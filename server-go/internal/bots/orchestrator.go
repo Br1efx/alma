@@ -35,11 +35,12 @@ type BotRoomMemberView struct {
 // SpeakingBotIDs is the same list, and SpeakingBotID its first entry, for
 // clients from before concurrent rooms. QueuedBotIDs is always empty.
 type BotRoomRuntime struct {
-	SpeakingBotID       *string  `json:"speakingBotId,omitempty"`
-	ThinkingBotIDs      []string `json:"thinkingBotIds"`
-	SpeakingBotIDs      []string `json:"speakingBotIds"`
-	QueuedBotIDs        []string `json:"queuedBotIds"`
-	ConsecutiveBotTurns int      `json:"consecutiveBotTurns"`
+	SpeakingBotID       *string                    `json:"speakingBotId,omitempty"`
+	ThinkingBotIDs      []string                   `json:"thinkingBotIds"`
+	SpeakingBotIDs      []string                   `json:"speakingBotIds"`
+	ThinkingActivities  map[string]BotRoomActivity `json:"thinkingActivities,omitempty"`
+	QueuedBotIDs        []string                   `json:"queuedBotIds"`
+	ConsecutiveBotTurns int                        `json:"consecutiveBotTurns"`
 }
 
 // BotRoomSummary is the wire shape returned by /api/rooms*.
@@ -1106,6 +1107,9 @@ func (o *Orchestrator) ObserveThreadEvent(frame []byte) {
 	}
 	if typ != "generation_completed" && typ != "generation_stopped" && typ != "generation_error" {
 		o.laneAlive(top)
+		if typ == "message_delta" || typ == "message_added" || typ == "message_updated" {
+			o.observeLaneActivity(typ, top)
+		}
 		return
 	}
 	data, ok := jsonx.AsObject(top.Val("data"))

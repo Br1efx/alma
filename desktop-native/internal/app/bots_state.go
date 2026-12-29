@@ -40,9 +40,11 @@ type botsState struct {
 	// room_state_changed said (thinkingAt: when), so they light up at
 	// once and a reread that started before it cannot put back an older
 	// set.
-	thinking      map[string][]string
-	thinkingAt    map[string]time.Time
-	goalCollapsed map[string]bool
+	thinking       map[string][]string
+	thinkingAt     map[string]time.Time
+	roomActivity   map[string]map[string]api.BotRoomActivity
+	roomActivityAt map[string]map[string]time.Time
+	goalCollapsed  map[string]bool
 	// roomMemberAddOpen is the room whose members popover is open, and
 	// roomMembersFor the one it was last opened for, which plays its exit
 	// (bots_room_header.go).
@@ -71,6 +73,10 @@ func (a *App) botsEnsureMaps() {
 	if a.bots.thinking == nil {
 		a.bots.thinking = map[string][]string{}
 		a.bots.thinkingAt = map[string]time.Time{}
+	}
+	if a.bots.roomActivity == nil {
+		a.bots.roomActivity = map[string]map[string]api.BotRoomActivity{}
+		a.bots.roomActivityAt = map[string]map[string]time.Time{}
 	}
 	if a.bots.goalCollapsed == nil {
 		a.bots.goalCollapsed = map[string]bool{}
@@ -129,6 +135,18 @@ func (a *App) botsRefresh() {
 						delete(a.bots.thinkingAt, id)
 					}
 				}
+				for id, botTimes := range a.bots.roomActivityAt {
+					for botID, at := range botTimes {
+						if at.Before(started) {
+							delete(a.bots.roomActivity[id], botID)
+							delete(botTimes, botID)
+						}
+					}
+					if len(botTimes) == 0 {
+						delete(a.bots.roomActivity, id)
+						delete(a.bots.roomActivityAt, id)
+					}
+				}
 			}
 			if templates != nil {
 				a.bots.templates = templates
@@ -182,11 +200,53 @@ func (a *App) botsOnEvent(ev api.Event) {
 		if ev.Type == "room_state_changed" && json.Unmarshal(ev.Data, &d) == nil && d.ThreadID != "" && d.ThinkingBotIDs != nil {
 			a.bots.thinking[d.ThreadID] = *d.ThinkingBotIDs
 			a.bots.thinkingAt[d.ThreadID] = time.Now()
+			if acts := a.bots.roomActivity[d.ThreadID]; len(acts) > 0 {
+				alive := make(map[string]bool, len(*d.ThinkingBotIDs))
+				for _, id := range *d.ThinkingBotIDs {
+					alive[id] = true
+				}
+				for id := range acts {
+					if !alive[id] {
+						delete(acts, id)
+						delete(a.bots.roomActivityAt[d.ThreadID], id)
+					}
+				}
+				if len(acts) == 0 {
+					delete(a.bots.roomActivity, d.ThreadID)
+				}
+				if len(a.bots.roomActivityAt[d.ThreadID]) == 0 {
+					delete(a.bots.roomActivityAt, d.ThreadID)
+				}
+			}
 		}
 		a.bots.dirty = true
 		a.botsRefresh()
 		if st, ok := a.sw.pages["bots"].(*botsSettingsState); ok {
 			st.stale = true
+		}
+	case "room_activity":
+		var d struct {
+			ThreadID string               `json:"threadId"`
+			BotID    string               `json:"botId"`
+			Activity *api.BotRoomActivity `json:"activity"`
+		}
+		if json.Unmarshal(ev.Data, &d) == nil && d.ThreadID != "" && d.BotID != "" {
+			acts := a.bots.roomActivity[d.ThreadID]
+			if d.Activity == nil || d.Activity.Type == "" {
+				delete(acts, d.BotID)
+			} else {
+				if acts == nil {
+					acts = map[string]api.BotRoomActivity{}
+					a.bots.roomActivity[d.ThreadID] = acts
+				}
+				acts[d.BotID] = *d.Activity
+			}
+			times := a.bots.roomActivityAt[d.ThreadID]
+			if times == nil {
+				times = map[string]time.Time{}
+				a.bots.roomActivityAt[d.ThreadID] = times
+			}
+			times[d.BotID] = time.Now()
 		}
 	case "thread_generating":
 		var d struct {
@@ -203,6 +263,8 @@ func (a *App) botsOnEvent(ev api.Event) {
 				if a.botRoomFor(d.ID) != nil {
 					a.bots.thinking[d.ID] = nil
 					a.bots.thinkingAt[d.ID] = time.Now()
+					delete(a.bots.roomActivity, d.ID)
+					delete(a.bots.roomActivityAt, d.ID)
 				}
 			}
 		}

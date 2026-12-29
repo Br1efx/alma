@@ -169,7 +169,14 @@ func (a *App) botRoomModelLine(room *api.BotRoom, botID string) string {
 // row has only its face, who it is, and what it speaks with.
 func (a *App) botRoomMemberTip(c *ui.Context, p *theme.Palette, chip ui.Element, room *api.BotRoom, m *api.BotRoomMember, name string) {
 	model, desc := a.botRoomModelLine(room, m.BotID), strings.TrimSpace(m.Description)
-	if name == "" && model == "" && desc == "" {
+	step := ""
+	for _, id := range a.botRoomThinking(room) {
+		if id == m.BotID {
+			step = a.botRoomMemberStep(room, m.BotID)
+			break
+		}
+	}
+	if name == "" && model == "" && desc == "" && step == "" {
 		return
 	}
 	ui.TooltipBase(c, chip, func(tip ui.Element) {
@@ -177,6 +184,9 @@ func (a *App) botRoomMemberTip(c *ui.Context, p *theme.Palette, chip ui.Element,
 		tip.Children(func() {
 			if name != "" {
 				ui.Text(c, name).FontSize(textXs).LineHeight(lhXs).FontWeight(600).TextColor(p.Foreground)
+			}
+			if step != "" {
+				ui.Text(c, step).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…")
 			}
 			if desc != "" {
 				ui.Text(c, desc).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(3).Ellipsis("…")

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,10 +85,7 @@ func (a *App) botTypingBanner(c *ui.Context, p *theme.Palette, ts *threadState) 
 		Radius(radiusMd).Background(fill).Border(1, p.Border.Alpha(.5))
 	row.Children(func() {
 		botCapsuleAvatars(c, p, who, fill.Over(p.Background))
-		label := botThinkingLine(who)
-		if step := a.botTypingStep(ts); step != "" && len(who) == 1 {
-			label = who[0].Name + " · " + step
-		}
+		label := a.botCapsuleLabel(ts, room, who)
 		ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).
 			MaxLines(1).Ellipsis("…").MaxWidth(420).Shrink(1).MinWidth(0).Unselectable()
 		botSpeakingClock(c, p, ts.id)
@@ -164,6 +162,81 @@ func (a *App) botRoomThinking(room *api.BotRoom) []string {
 	return nil
 }
 
+// botCapsuleLabel renders the capsule's text: for a single thinker (DM or
+// room) it mirrors the DM's live tool step when one is active; for multiple
+// room thinkers it keeps the group thinking line and appends the first active
+// member's live step. Without an active tool it falls back to botThinkingLine.
+func (a *App) botCapsuleLabel(ts *threadState, room *api.BotRoom, who []api.BotAuthorMeta) string {
+	base := botThinkingLine(who)
+	if room == nil {
+		if step := a.botTypingStep(ts); step != "" && len(who) == 1 {
+			return who[0].Name + " · " + step
+		}
+		return base
+	}
+	if len(who) == 1 {
+		if step := a.botRoomMemberStep(room, peerBotID(who[0])); step != "" {
+			return who[0].Name + " · " + step
+		}
+		return base
+	}
+	for _, ba := range who {
+		if step := a.botRoomMemberStep(room, peerBotID(ba)); step != "" {
+			return base + " · " + ba.Name + ": " + step
+		}
+	}
+	return base
+}
+
+// botRoomMemberStep formats a room member's live lane tool step, preferring
+// the newest room_activity event over the last fetched room runtime snapshot.
+func (a *App) botRoomMemberStep(room *api.BotRoom, botID string) string {
+	if room == nil || botID == "" {
+		return ""
+	}
+	if !slices.Contains(a.botRoomThinking(room), botID) {
+		return ""
+	}
+	var (
+		act api.BotRoomActivity
+		ok  bool
+	)
+	if _, seen := a.bots.roomActivityAt[room.ThreadID][botID]; seen {
+		act, ok = a.bots.roomActivity[room.ThreadID][botID]
+	} else {
+		act, ok = room.Runtime.ThinkingActivities[botID]
+	}
+	if !ok || act.Type == "" {
+		return ""
+	}
+	var in []byte
+	if len(act.Input) > 0 && act.Input[0] == '{' {
+		in = act.Input
+	}
+	pt := api.Part{
+		Type:     act.Type,
+		ToolName: act.ToolName,
+		State:    act.State,
+		Input:    in,
+	}
+	if !pt.IsTool() {
+		return ""
+	}
+	m := api.Message{Message: api.UIMessage{Parts: []api.Part{pt}}}
+	return botTypingStepOf(&m, 0, nil)
+}
+
+func botTypingStepOf(m *api.Message, idx int, held func(*api.Part) bool) string {
+	pt := &m.Message.Parts[idx]
+	ph := msgPhase{kind: msgPhaseKind(pt), items: []int{idx}}
+	verb, rest := msgPhaseLabelHeld(m, &ph, true, 0, held)
+	isHeld := held != nil && held(pt)
+	if obj := strings.Join(strings.Fields(msgRowHeld(pt, isHeld).object), " "); obj != "" {
+		rest = obj
+	}
+	return strings.TrimSpace(verb + " " + rest)
+}
+
 // botTypingStep is the step the turn is on, for the capsule: the live tool
 // call's verb and object ("Running git status", "Exploring main.go"), ""
 // while the bot thinks or writes. A bot DM's stream draws no tool rows, so
@@ -192,12 +265,7 @@ func (a *App) botTypingStep(ts *threadState) string {
 			if !pt.IsTool() {
 				return ""
 			}
-			ph := msgPhase{kind: msgPhaseKind(pt), items: []int{j}}
-			verb, rest := msgPhaseLabelHeld(m, &ph, true, 0, a.msgHeld)
-			if obj := strings.Join(strings.Fields(msgRowHeld(pt, a.msgHeld(pt)).object), " "); obj != "" {
-				rest = obj
-			}
-			return strings.TrimSpace(verb + " " + rest)
+			return botTypingStepOf(m, j, a.msgHeld)
 		}
 		return ""
 	}

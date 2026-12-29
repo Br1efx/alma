@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 )
 
@@ -158,6 +159,15 @@ type BotGoal struct {
 	Tasks              []BotGoalTask     `json:"tasks"`
 }
 
+// BotRoomActivity is a thinking member's current live tool call in a room
+// lane, shaped so the UI can format it like a bot DM's typing step.
+type BotRoomActivity struct {
+	Type     string          `json:"type,omitempty"`
+	ToolName string          `json:"toolName,omitempty"`
+	State    string          `json:"state,omitempty"`
+	Input    json.RawMessage `json:"input,omitempty"`
+}
+
 // BotRoom is a multi-bot collaborative room bound 1:1 to a chat thread.
 type BotRoom struct {
 	ThreadID            string          `json:"threadId"`
@@ -178,9 +188,10 @@ type BotRoom struct {
 		// ThinkingBotIDs: every member thinking now, longest first (the
 		// members think at once). nil from a server before concurrent
 		// rooms, which only has SpeakingBotID.
-		ThinkingBotIDs      []string `json:"thinkingBotIds"`
-		SpeakingBotIDs      []string `json:"speakingBotIds"`
-		ConsecutiveBotTurns int      `json:"consecutiveBotTurns"`
+		ThinkingBotIDs      []string                   `json:"thinkingBotIds"`
+		SpeakingBotIDs      []string                   `json:"speakingBotIds"`
+		ThinkingActivities  map[string]BotRoomActivity `json:"thinkingActivities,omitempty"`
+		ConsecutiveBotTurns int                        `json:"consecutiveBotTurns"`
 	} `json:"runtime"`
 }
 

@@ -330,6 +330,14 @@ type roomRunner struct {
 	// putOff: the run at work left its answer to a later try. The try's
 	// timer (retry) can fire before the run has ended, so it is no sign.
 	putOff bool
+
+	// Live tool step activity tracked from the lane's broadcast frames.
+	actMsgID       string
+	actParts       map[int]*roomActPart
+	activity       *BotRoomActivity
+	activitySent   *BotRoomActivity
+	activitySentAt time.Time
+	activityTimer  *time.Timer
 }
 
 // roomLaneState is a room's concurrent floor.
@@ -625,6 +633,12 @@ func (o *Orchestrator) roomRuntime(roomID string) BotRoomRuntime {
 	})
 	for _, r := range thinking {
 		rt.ThinkingBotIDs = append(rt.ThinkingBotIDs, r.botID)
+		if r.activity != nil {
+			if rt.ThinkingActivities == nil {
+				rt.ThinkingActivities = map[string]BotRoomActivity{}
+			}
+			rt.ThinkingActivities[r.botID] = *cloneRoomActivity(r.activity)
+		}
 	}
 	rt.SpeakingBotIDs = append([]string{}, rt.ThinkingBotIDs...)
 	if len(rt.ThinkingBotIDs) > 0 {
@@ -962,6 +976,7 @@ func (o *Orchestrator) dropRoomLanes(ctx context.Context, roomID, botID string) 
 				r.retry.Stop()
 				r.retry = nil
 			}
+			o.clearLaneActivityLocked(r)
 			if r.cancel != nil {
 				r.cancel()
 			}
@@ -1123,13 +1138,18 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	r.fresh = false
 	r.thinking = true
 	r.thinkingAt = time.Now()
+	o.clearLaneActivityLocked(r)
 	o.mu.Unlock()
 	o.syncRoomGenerating(r.room)
 	o.emitRoomChanged(context.WithoutCancel(ctx), r.room)
 	defer func() {
 		o.mu.Lock()
 		r.thinking = false
+		emitClear := o.clearLaneActivityLocked(r)
 		o.mu.Unlock()
+		if emitClear {
+			o.broadcastRoomActivity(r.room, r.botID, nil)
+		}
 		o.syncRoomGenerating(r.room)
 		o.emitRoomChanged(context.Background(), r.room)
 	}()
@@ -1492,6 +1512,22 @@ func (o *Orchestrator) laneTurn(ctx context.Context, host RoomHost, opts StartBo
 				return laneOutcome{cancelled: true, unsent: true}
 			}
 		}
+		// Reset any previous turn's live tool state (e.g. from a HELD rethink).
+		o.mu.Lock()
+		r := o.laneOwners[lane]
+		var (
+			emitClear bool
+			roomID    string
+			botID     string
+		)
+		if r != nil {
+			emitClear = o.clearLaneActivityLocked(r)
+			roomID, botID = r.room, r.botID
+		}
+		o.mu.Unlock()
+		if emitClear {
+			o.broadcastRoomActivity(roomID, botID, nil)
+		}
 		// Each try waits on a channel of its own: a leftover's end must not
 		// be read as this turn's, or its old words are posted as the answer.
 		shown := host.ThreadMessageCount(ctx, lane)
@@ -1663,8 +1699,20 @@ func (o *Orchestrator) observeLane(threadID, typ string, data *jsonx.Object) boo
 	}
 	delete(o.laneLeft, threadID)
 	delete(o.laneSeen, threadID)
-	_, isLane := o.laneOwners[threadID]
+	r, isLane := o.laneOwners[threadID]
+	var (
+		emitClear bool
+		roomID    string
+		botID     string
+	)
+	if r != nil {
+		emitClear = o.clearLaneActivityLocked(r)
+		roomID, botID = r.room, r.botID
+	}
 	o.mu.Unlock()
+	if emitClear {
+		o.broadcastRoomActivity(roomID, botID, nil)
+	}
 	if ch != nil {
 		select {
 		case ch <- laneDone{typ: typ, data: data}:
