@@ -70,7 +70,7 @@ func (s *ChatStore) newUserItems(fresh []ChatItem) []chatArrival {
 	var out []chatArrival
 	for _, it := range fresh {
 		if _, ok := s.index[it.ID]; !ok && it.Kind == KindUser && !it.OnTerminal {
-			out = append(out, chatArrival{it.ID, it.Text})
+			out = append(out, chatArrival{it.ID, chatItemSendKey(it)})
 		}
 	}
 	return out
@@ -145,7 +145,7 @@ func (s *ChatStore) saidLocked(st *ChatState) {
 		key := chatSendKey(it.Text)
 		for i := from; i < len(st.Items); i++ {
 			o := &st.Items[i]
-			if _, other := st.SentAs[o.ID]; !other && !s.redoAway(st.Items, i) && o.Kind == KindUser && chatSendKey(o.Text) == key {
+			if _, other := st.SentAs[o.ID]; !other && !s.redoAway(st.Items, i) && o.Kind == KindUser && chatItemSendKey(*o) == key {
 				sentAsLocked(st, o.ID, it.ID)
 				delete(s.sentAfter, it.ID)
 				return true
@@ -192,6 +192,23 @@ func chatSendKey(text string) string {
 	}
 	text = chatPictureRe.ReplaceAllString(text, " [Image] ")
 	return strings.Join(strings.Fields(text), " ")
+}
+
+// chatItemSendKey is chatSendKey for an item whose pictures may arrive in
+// Images without "[Image #N]" placeholders in Text (such as agy/Codex/Pi).
+func chatItemSendKey(it ChatItem) string {
+	key := chatSendKey(it.Text)
+	if len(it.Images) == 0 || strings.Contains(it.Text, "[Image #") || strings.Contains(it.Text, "uploads") {
+		return key
+	}
+	parts := make([]string, 0, len(it.Images)+1)
+	for range it.Images {
+		parts = append(parts, "[Image]")
+	}
+	if key != "" {
+		parts = append(parts, key)
+	}
+	return strings.Join(parts, " ")
 }
 
 // SendKey is the words of a message as compared between where it waits and

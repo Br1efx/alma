@@ -583,7 +583,7 @@ func (t *Transcript) parseSpan(src *span, tools map[string]*Item, base int64) []
 				t.agyNotePending(base+int64(rel), raw, e, toolItem)
 			}
 		}
-		return parseAgySpan(src, tools, cut, func(e any) any { return agyFullStep(t.Path, e) }, onMiss)
+		return parseAgySpan(src, tools, cut, func(e any) any { return agyFullStep(t.Path, e) }, onMiss, t.Images)
 	case Pi:
 		return t.parsePi(src, tools)
 	case Codex:

@@ -560,7 +560,7 @@ export class HerdrTranscript {
         const first = agyFirstStep(this.path);
         if (first === 0 || first === -2) return [];
         const lines = agyHistoryLines(agyDbOf(this.path), first < 0 ? Infinity : first);
-        return lines.length ? parseAgy(lines, null) : [];
+        return lines.length ? parseAgy(lines, null, undefined, undefined, undefined, this.images) : [];
     }
 
     /** The agy file's step indexes, read once and then as it grows. */
@@ -666,7 +666,7 @@ export class HerdrTranscript {
                 }
                 continue;
             }
-            const items = parseAgy(Buffer.from(JSON.stringify(full) + '\n', 'utf8'), null);
+            const items = parseAgy(Buffer.from(JSON.stringify(full) + '\n', 'utf8'), null, undefined, undefined, undefined, this.images);
             for (const it of items) {
                 if (it.tool && tools) {
                     const prev = tools.get(it.tool.id);
@@ -720,7 +720,8 @@ export class HerdrTranscript {
                 tools,
                 base >= 0 ? this.agyCut(base) : undefined,
                 e => agyFullStep(this.path, e),
-                base >= 0 ? (rel, raw, e, toolItem) => this.agyNotePending(base + rel, raw, e, toolItem) : undefined
+                base >= 0 ? (rel, raw, e, toolItem) => this.agyNotePending(base + rel, raw, e, toolItem) : undefined,
+                this.images
             );
         const out: HerdrChatItem[] = [];
         const local = new Map<string, HerdrChatItem>();
@@ -2618,6 +2619,15 @@ interface PiMessage {
     details?: Record<string, unknown>;
 }
 
+interface AgyStepMedia {
+    mime_type?: string;
+    media_type?: string;
+    mimeType?: string;
+    uri?: string;
+    path?: string;
+    data?: string;
+}
+
 interface AgyStep {
     step_index?: number;
     source?: string;
@@ -2625,6 +2635,7 @@ interface AgyStep {
     status?: string;
     created_at?: string;
     content?: string;
+    media?: AgyStepMedia[];
     thinking?: string;
     error?: string;
     tool_calls?: { name?: string; args?: Record<string, unknown> }[];
@@ -2658,7 +2669,8 @@ export function parseAgy(
     tools: Map<string, HerdrChatItem> | null,
     cut?: (at: number, step: number) => boolean,
     full?: (e: AgyStep) => AgyStep | null,
-    onMiss?: (at: number, raw: Buffer, e: AgyStep, toolItem?: HerdrChatItem) => void
+    onMiss?: (at: number, raw: Buffer, e: AgyStep, toolItem?: HerdrChatItem) => void,
+    images?: HerdrImageStore | null
 ): HerdrChatItem[] {
     const out: HerdrChatItem[] = [];
     const local = new Map<string, HerdrChatItem>();
@@ -2711,7 +2723,12 @@ export function parseAgy(
             case 'USER_INPUT': {
                 if (unresolved && onMiss) onMiss(steps[i].at, line, e);
                 const text = agyUserText(e.content ?? '');
-                if (text) out.push({ id, kind: 'user', time, text });
+                const media = agyStoreMedia(e.media, images ?? null);
+                if (text || media.images.length > 0) {
+                    out.push({ id, kind: 'user', time, text, ...(media.images.length ? { images: media.images } : {}) });
+                } else if (media.count > 0) {
+                    out.push({ id, kind: 'user', time, text: media.placeholders.join(' ') });
+                }
                 break;
             }
             case 'PLANNER_RESPONSE': {
@@ -2868,7 +2885,7 @@ function agyStepTypeKey(step: number, type: string | undefined): string {
 
 function agyMetaHead(head: string): string {
     let cut = head.length;
-    for (const field of ['"content"', '"thinking"', '"tool_calls"', '"error"']) {
+    for (const field of ['"content"', '"media"', '"thinking"', '"tool_calls"', '"error"']) {
         const i = head.indexOf(field);
         if (i >= 0 && i < cut) cut = i;
     }
@@ -3054,6 +3071,97 @@ export function agyUserText(raw: string): string {
     t = t.replace(/<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?(<\/\1>|$)/g, '');
     t = t.replace(/<\/USER_REQUEST>/g, '');
     return t.trim();
+}
+
+function agyNormalizeMime(raw: string): string {
+    const m = raw.trim().toLowerCase();
+    return m === 'image/jpg' ? 'image/jpeg' : m;
+}
+
+function agyInferImageMime(uri: string): string {
+    const clean = uri.split(/[?#]/)[0].toLowerCase();
+    if (clean.endsWith('.png')) return 'image/png';
+    if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+    if (clean.endsWith('.gif')) return 'image/gif';
+    if (clean.endsWith('.webp')) return 'image/webp';
+    return '';
+}
+
+function agyMediaPath(uri: string): string {
+    if (!uri) return '';
+    if (/^file:\/\//i.test(uri)) {
+        let rest = uri.slice(7);
+        if (/^localhost(?=\/)/i.test(rest)) rest = rest.slice(9);
+        else if (!rest.startsWith('/')) return '';
+        const q = rest.search(/[?#]/);
+        if (q >= 0) rest = rest.slice(0, q);
+        try {
+            rest = decodeURIComponent(rest);
+        } catch {
+            // keep raw when percent-encoding is malformed
+        }
+        if (/^\/[A-Za-z]:[\\/]/.test(rest)) rest = rest.slice(1);
+        return rest;
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(uri)) return '';
+    return uri;
+}
+
+function agyStoreMedia(
+    rawMedia: unknown,
+    images: HerdrImageStore | null
+): { images: HerdrChatImage[]; count: number; placeholders: string[] } {
+    if (!Array.isArray(rawMedia)) return { images: [], count: 0, placeholders: [] };
+    const stored: HerdrChatImage[] = [];
+    const placeholders: string[] = [];
+    let count = 0;
+    let imgIdx = 0;
+    let attIdx = 0;
+    for (const item of rawMedia) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const m = item as AgyStepMedia;
+        const rawMime =
+            typeof m.mime_type === 'string' && m.mime_type
+                ? m.mime_type
+                : typeof m.media_type === 'string' && m.media_type
+                  ? m.media_type
+                  : typeof m.mimeType === 'string' && m.mimeType
+                    ? m.mimeType
+                    : '';
+        const uri = typeof m.uri === 'string' && m.uri ? m.uri : typeof m.path === 'string' && m.path ? m.path : '';
+        const data = typeof m.data === 'string' && m.data ? m.data : '';
+        if (!rawMime && !uri && !data) continue;
+        count++;
+        const dataUrl = uri ? /^data:(image\/[a-z+.-]+);base64,(.*)$/s.exec(uri) : null;
+        const mime = dataUrl ? agyNormalizeMime(dataUrl[1]) : agyNormalizeMime(rawMime) || agyInferImageMime(uri);
+        if (!mime || mime.startsWith('image/')) placeholders.push(`[Image #${++imgIdx}]`);
+        else placeholders.push(`[Attachment #${++attIdx}]`);
+        if (!images) continue;
+        if (dataUrl) {
+            const name = images.put(dataUrl[2], mime);
+            if (name) stored.push({ url: HERDR_IMAGE_PREFIX + name, media_type: mime });
+            continue;
+        }
+        if (data && mime && IMAGE_EXT[mime]) {
+            const name = images.put(data, mime);
+            if (name) stored.push({ url: HERDR_IMAGE_PREFIX + name, media_type: mime });
+            continue;
+        }
+        if (uri && mime && IMAGE_EXT[mime]) {
+            const filePath = agyMediaPath(uri);
+            if (!filePath) continue;
+            try {
+                const st = fs.statSync(filePath);
+                if (st.isFile() && st.size > 0 && st.size <= MAX_BLOB_IMAGE_BYTES) {
+                    const name = images.putRaw(fs.readFileSync(filePath), mime);
+                    if (name) stored.push({ url: HERDR_IMAGE_PREFIX + name, media_type: mime });
+                }
+            } catch {
+                // unreadable or missing media file; fallback placeholder covers image-only turns
+            }
+        }
+    }
+    return { images: stored, count, placeholders };
 }
 
 /** A tool result without the "Created At: … / Completed At: …" lines agy puts first. */

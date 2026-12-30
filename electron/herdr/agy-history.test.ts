@@ -178,4 +178,73 @@ describe("agy history from its database (a conversation begun in the Antigravity
         fs.writeFileSync(bad, 'not a database');
         expect(agyHistoryLines(bad).length).toBe(0);
     });
+
+    it('keeps media on pure-image, image+text, and pure-text USER_INPUT protobuf steps (GitHub: #1229)', () => {
+        const imgPath = '/tmp/shot.png';
+        const pureImagePb = pb([[1, 14], [4, 3], at(T0), [19, [[9, [[1, 'image/png'], [5, imgPath], [25, imgPath]]]]]]) as Buffer;
+        const mixedPb = pb([[1, 14], [4, 3], at(T0 + 10), [19, [[2, '看看这张图'], [9, [[1, 'image/png'], [5, imgPath]]]]]]) as Buffer;
+        const pureTextPb = pb([[1, 14], [4, 3], at(T0 + 20), [19, [[2, '纯文字']]]]) as Buffer;
+
+        expect(agyHistoryStep(0, 14, pureImagePb)).toEqual({
+            step_index: 0,
+            status: 'DONE',
+            created_at: '2026-11-25T10:02:20Z',
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            media: [{ mime_type: 'image/png', uri: imgPath }],
+        });
+        expect(agyHistoryStep(1, 14, mixedPb)).toEqual({
+            step_index: 1,
+            status: 'DONE',
+            created_at: '2026-11-25T10:02:30Z',
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            content: '看看这张图',
+            media: [{ mime_type: 'image/png', uri: imgPath }],
+        });
+        expect(agyHistoryStep(2, 14, pureTextPb)).toEqual({
+            step_index: 2,
+            status: 'DONE',
+            created_at: '2026-11-25T10:02:40Z',
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            content: '纯文字',
+        });
+    });
+
+    it('restores earlier pure-image and image+text steps from database into HerdrTranscript (GitHub: #1229)', () => {
+        const root = tmp();
+        const imgPath = path.join(root, 'shot.png');
+        const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+        fs.writeFileSync(imgPath, pngBytes);
+
+        const pureImagePb = pb([[1, 14], [4, 3], at(T0), [19, [[9, [[1, 'image/png'], [5, imgPath], [25, imgPath]]]]]]) as Buffer;
+        const mixedPb = pb([[1, 14], [4, 3], at(T0 + 10), [19, [[2, '看看这张图'], [9, [[1, 'image/png'], [5, imgPath]]]]]]) as Buffer;
+
+        fs.mkdirSync(path.join(root, 'conversations'), { recursive: true });
+        const db = new Database(path.join(root, 'conversations', `${ID}.db`));
+        db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)');
+        const put = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)');
+        put.run(0, 14, pureImagePb);
+        put.run(1, 15, pb([[1, 15], [4, 3], at(T0 + 5), [20, [[1, 'saw image']]]]));
+        put.run(2, 14, mixedPb);
+        put.run(3, 15, pb([[1, 15], [4, 3], at(T0 + 15), [20, [[1, 'saw both']]]]));
+        db.close();
+
+        const logs = path.join(root, 'brain', ID, '.system_generated', 'logs');
+        fs.mkdirSync(logs, { recursive: true });
+        const transcript = path.join(logs, 'transcript.jsonl');
+        fs.writeFileSync(transcript, line(4, 'USER_INPUT', { content: '<USER_REQUEST>\n纯文字\n</USER_REQUEST>' }) + '\n');
+
+        const t = new HerdrTranscript(transcript, new HerdrImageStore(path.join(root, 'img')), false, 'agy');
+        const items = t.readBefore(-1, 50).items;
+        expect(items.map(i => i.kind)).toEqual(['user', 'assistant', 'user', 'assistant', 'user']);
+        expect(items[0].text).toBe('');
+        expect(items[0].images).toHaveLength(1);
+        expect(items[0].images![0].media_type).toBe('image/png');
+        expect(items[2].text).toBe('看看这张图');
+        expect(items[2].images).toHaveLength(1);
+        expect(items[4].text).toBe('纯文字');
+        expect(items[4].images).toBeUndefined();
+    });
 });

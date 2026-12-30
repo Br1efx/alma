@@ -9,6 +9,7 @@ package herdrtranscript
 import (
 	"bytes"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,13 +50,14 @@ var (
 	reAgyHeadAt      = re(`"created_at"\s*:\s*"([^"\\]*)"`)
 	reAgyFirstStep   = re(`^\s*\{\s*"step_index"\s*:\s*(\d+)`)
 	reAgyTruncMarker = lazyre.New(`<truncated \d+ bytes>`)
+	reAgyURIScheme   = lazyre.New(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 )
 
 // ParseAgy is parseAgy without the file: the items of agy's lines, for
 // agy's own history (no cut, no whole copies).
 func ParseAgy(buf []byte, tools map[string]*Item) (items []*Item, err error) {
 	defer guard(&err)
-	return parseAgy(buf, tools, nil, nil, nil), nil
+	return parseAgy(buf, tools, nil, nil, nil, nil), nil
 }
 
 // parseAgy reads agy's steps. The user's turns are USER_INPUT steps, the
@@ -66,14 +68,14 @@ func ParseAgy(buf []byte, tools map[string]*Item) (items []*Item, err error) {
 // compaction summary) are not shown as talk. A line a later line started
 // again from (a rewind) is dropped, and cut knows those the rest of the
 // file left behind; full is the step whole, for one agy cut short.
-func parseAgy(buf []byte, tools map[string]*Item, cut func(at int, step float64) bool, full func(e any) any, onMiss func(at int, raw []byte, e any, toolItem *Item)) []*Item {
-	return parseAgySpan(memSpan(buf), tools, cut, full, onMiss)
+func parseAgy(buf []byte, tools map[string]*Item, cut func(at int, step float64) bool, full func(e any) any, onMiss func(at int, raw []byte, e any, toolItem *Item), images *ImageStore) []*Item {
+	return parseAgySpan(memSpan(buf), tools, cut, full, onMiss, images)
 }
 
 // parseAgySpan is parseAgy of what src reads, in two passes: the steps
 // first, for the lines a later one started again from, then the lines
 // kept. The caller checks src.err.
-func parseAgySpan(src *span, tools map[string]*Item, cut func(at int, step float64) bool, full func(e any) any, onMiss func(at int, raw []byte, e any, toolItem *Item)) []*Item {
+func parseAgySpan(src *span, tools map[string]*Item, cut func(at int, step float64) bool, full func(e any) any, onMiss func(at int, raw []byte, e any, toolItem *Item), images *ImageStore) []*Item {
 	out := []*Item{}
 	local := map[string]*Item{}
 	var order []string
@@ -160,8 +162,16 @@ func parseAgySpan(src *span, tools map[string]*Item, cut func(at int, step float
 			if unresolved && onMiss != nil {
 				onMiss(s.at, rawLine, e, nil)
 			}
-			if text := AgyUserText(nz(get(e, "content"), "")); text != "" {
-				out = append(out, &Item{ID: id, Kind: "user", Time: when, Text: text})
+			text := AgyUserText(nz(get(e, "content"), ""))
+			stored, mediaCount, placeholders := agyStoreMedia(get(e, "media"), images)
+			if text != "" || len(stored) > 0 {
+				it := &Item{ID: id, Kind: "user", Time: when, Text: text}
+				if len(stored) > 0 {
+					it.Images = stored
+				}
+				out = append(out, it)
+			} else if mediaCount > 0 {
+				out = append(out, &Item{ID: id, Kind: "user", Time: when, Text: strings.Join(placeholders, " ")})
 			}
 		case "PLANNER_RESPONSE":
 			if unresolved && onMiss != nil {
@@ -380,7 +390,7 @@ func agyStepTypeKey(step float64, typ any) string {
 // past 512 bytes.
 func agyMetaHead(head string) string {
 	cut := len(head)
-	for _, field := range []string{`"content"`, `"thinking"`, `"tool_calls"`, `"error"`} {
+	for _, field := range []string{`"content"`, `"media"`, `"thinking"`, `"tool_calls"`, `"error"`} {
 		if i := strings.Index(head, field); i >= 0 && i < cut {
 			cut = i
 		}
@@ -821,7 +831,7 @@ func (t *Transcript) AgyUpgradePending(pending []AgyPendingFull, tools map[strin
 			continue
 		}
 		line := []byte(jsonx.MarshalString(full) + "\n")
-		items := parseAgy(line, nil, nil, nil, nil)
+		items := parseAgy(line, nil, nil, nil, nil, t.Images)
 		for _, it := range items {
 			if it.Tool != nil && tools != nil {
 				if prev := tools[it.Tool.ID()]; prev != nil && prev.Tool != nil && prev.Tool.Done() {
@@ -921,6 +931,143 @@ func AgyUserText(raw string) string {
 	t = reAgyMeta.ReplaceAllLiteralString(t, "")
 	t = strings.ReplaceAll(t, "</USER_REQUEST>", "")
 	return trim(stripPlainMark(t))
+}
+
+func agyNormalizeMime(raw string) string {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	if m == "image/jpg" {
+		return "image/jpeg"
+	}
+	return m
+}
+
+func agyInferImageMime(uri string) string {
+	clean := uri
+	if i := strings.IndexAny(clean, "?#"); i >= 0 {
+		clean = clean[:i]
+	}
+	clean = strings.ToLower(clean)
+	switch {
+	case strings.HasSuffix(clean, ".png"):
+		return "image/png"
+	case strings.HasSuffix(clean, ".jpg"), strings.HasSuffix(clean, ".jpeg"):
+		return "image/jpeg"
+	case strings.HasSuffix(clean, ".gif"):
+		return "image/gif"
+	case strings.HasSuffix(clean, ".webp"):
+		return "image/webp"
+	default:
+		return ""
+	}
+}
+
+func agyMediaPath(uri string) string {
+	if uri == "" {
+		return ""
+	}
+	if len(uri) >= 7 && strings.EqualFold(uri[:7], "file://") {
+		rest := uri[7:]
+		if len(rest) >= 10 && strings.EqualFold(rest[:9], "localhost") && rest[9] == '/' {
+			rest = rest[9:]
+		} else if !strings.HasPrefix(rest, "/") {
+			return ""
+		}
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		if dec, err := url.PathUnescape(rest); err == nil {
+			rest = dec
+		}
+		if len(rest) >= 4 && rest[0] == '/' && ((rest[1] >= 'A' && rest[1] <= 'Z') || (rest[1] >= 'a' && rest[1] <= 'z')) && rest[2] == ':' && (rest[3] == '/' || rest[3] == '\\') {
+			rest = rest[1:]
+		}
+		return rest
+	}
+	if reAgyURIScheme.MatchString(uri) {
+		return ""
+	}
+	return uri
+}
+
+func agyFirstStr(v any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := get(v, k).(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func agyStoreMedia(rawMedia any, images *ImageStore) (stored []Image, count int, placeholders []string) {
+	list, ok := rawMedia.([]any)
+	if !ok {
+		return nil, 0, nil
+	}
+	imgIdx, attIdx := 0, 0
+	for _, item := range list {
+		if !isObj(item) {
+			continue
+		}
+		rawMime := agyFirstStr(item, "mime_type", "media_type", "mimeType")
+		uri := agyFirstStr(item, "uri", "path")
+		data := agyFirstStr(item, "data")
+		if rawMime == "" && uri == "" && data == "" {
+			continue
+		}
+		count++
+		var dataMatch []string
+		if uri != "" {
+			dataMatch = reDataURL.FindStringSubmatch(uri)
+		}
+		var mime string
+		if dataMatch != nil {
+			mime = agyNormalizeMime(dataMatch[1])
+		} else {
+			mime = agyNormalizeMime(rawMime)
+			if mime == "" {
+				mime = agyInferImageMime(uri)
+			}
+		}
+		if mime == "" || strings.HasPrefix(mime, "image/") {
+			imgIdx++
+			placeholders = append(placeholders, "[Image #"+strconv.Itoa(imgIdx)+"]")
+		} else {
+			attIdx++
+			placeholders = append(placeholders, "[Attachment #"+strconv.Itoa(attIdx)+"]")
+		}
+		if images == nil {
+			continue
+		}
+		if dataMatch != nil {
+			if im := images.image(dataMatch[2], mime); im != nil {
+				stored = append(stored, *im)
+			}
+			continue
+		}
+		if data != "" && imageExt[mime] != "" {
+			if im := images.image(data, mime); im != nil {
+				stored = append(stored, *im)
+			}
+			continue
+		}
+		if uri != "" && imageExt[mime] != "" {
+			filePath := agyMediaPath(uri)
+			if filePath == "" {
+				continue
+			}
+			st, err := os.Stat(filePath)
+			if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxBlobImageBytes {
+				continue
+			}
+			raw, err := os.ReadFile(filePath)
+			if err == nil && len(raw) > 0 {
+				if im := images.imageRaw(raw, mime); im != nil {
+					stored = append(stored, *im)
+				}
+			}
+		}
+	}
+	return stored, count, placeholders
 }
 
 // agyResult is a tool result without the "Created At: … / Completed At: …"
@@ -1392,7 +1539,7 @@ func (t *Transcript) agyHead() ([]*Item, error) {
 	if len(lines) == 0 {
 		return nil, nil
 	}
-	return parseAgy(lines, nil, nil, nil, nil), nil
+	return parseAgy(lines, nil, nil, nil, nil, t.Images), nil
 }
 
 // agyTrim is the last lines of buf (read from start) that hold at least

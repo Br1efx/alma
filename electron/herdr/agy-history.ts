@@ -15,7 +15,7 @@ import path from 'path';
  * table of protobuf rows. They are read here into the transcript's own line
  * shape, so the transcript parser takes them as it takes the file:
  *
- *   step_type 14  USER_INPUT        19.2 the user's text
+ *   step_type 14  USER_INPUT        19.2 the user's text, 19.9 media (.1 mime_type, .5/.25 uri)
  *   step_type 15  PLANNER_RESPONSE  20.1 text, 20.3 thinking, 20.7 calls (.2 name, .3 JSON args)
  *   step_type 132 GENERIC           140.2.1 a call's result
  *   step_type 17  ERROR_MESSAGE     24.3.1 the error
@@ -25,6 +25,11 @@ import path from 'path';
  * them out of the file.
  */
 
+export interface AgyHistoryMedia {
+    mime_type?: string;
+    uri?: string;
+}
+
 export interface AgyHistoryStep {
     step_index: number;
     source: string;
@@ -32,6 +37,7 @@ export interface AgyHistoryStep {
     status: string;
     created_at?: string;
     content?: string;
+    media?: AgyHistoryMedia[];
     thinking?: string;
     error?: string;
     tool_calls?: { name: string; args: Record<string, string> }[];
@@ -123,7 +129,21 @@ export function agyHistoryStep(index: number, type: number, payload: Buffer): Ag
         case 14: {
             const input = pbMessage(fields, 19);
             const content = pbText(input, 2) || pbText(pbMessage(input, 3), 1);
-            return content ? { ...base, source: 'USER_EXPLICIT', type: 'USER_INPUT', content } : null;
+            const media: AgyHistoryMedia[] = [];
+            for (const raw of input?.get(9) ?? []) {
+                if (!Buffer.isBuffer(raw)) continue;
+                const m = pbFields(raw);
+                if (!m) continue;
+                const mime_type = pbText(m, 1);
+                const uri = pbText(m, 5) || pbText(m, 25);
+                if (!mime_type && !uri) continue;
+                media.push({ ...(mime_type ? { mime_type } : {}), ...(uri ? { uri } : {}) });
+            }
+            if (!content && media.length === 0) return null;
+            const step: AgyHistoryStep = { ...base, source: 'USER_EXPLICIT', type: 'USER_INPUT' };
+            if (content) step.content = content;
+            if (media.length) step.media = media;
+            return step;
         }
         case 15: {
             const res = pbMessage(fields, 20);

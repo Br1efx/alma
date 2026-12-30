@@ -104,6 +104,38 @@ func TestChatSendingFirstMessageReworded(t *testing.T) {
 	}
 }
 
+// An agy/Codex/Pi user message whose images arrive in Images without
+// "[Image #N]" text placeholders replaces the pending uploaded-path send.
+func TestChatSendingMatchesImageOnlyAndMixedMediaItems(t *testing.T) {
+	upload := `"/Users/y/Library/Application Support/alma/herdr/uploads/20261219-122725-bb5f939c.png"`
+	for _, c := range []struct {
+		name string
+		sent string
+		item string
+	}{
+		{
+			name: "pure image",
+			sent: upload,
+			item: `{"id":"agy:2","kind":"user","text":"","images":[{"url":"/api/herdr/image/0123456789abcdef0123456789abcdef.png","media_type":"image/png"}]}`,
+		},
+		{
+			name: "image plus text",
+			sent: upload + " explain this",
+			item: `{"id":"agy:4","kind":"user","text":"explain this","images":[{"url":"/api/herdr/image/0123456789abcdef0123456789abcdef.png","media_type":"image/png"}]}`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, set := sendingMac(t)
+			s.Sent(s.Send(c.sent))
+			set(`{"page":{"start":0,"end":10,"items":[` + c.item + `]}}`)
+			s.loadLatest(context.Background())
+			if st := s.State(); len(st.Items) != 1 || len(st.Sending) != 0 {
+				t.Fatalf("%s shown twice: %+v", c.name, st)
+			}
+		})
+	}
+}
+
 // A whole page without the message just sent: an earlier one of the same
 // words doesn't stand for it, and one item stands for one send.
 func TestChatSendingSameWordsAsBefore(t *testing.T) {

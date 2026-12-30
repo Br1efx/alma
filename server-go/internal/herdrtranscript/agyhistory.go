@@ -10,7 +10,7 @@ package herdrtranscript
 // The whole conversation is in <app data>/conversations/<id>.db, a steps
 // table of protobuf rows, read here into the transcript's own line shape:
 //
-//	step_type 14  USER_INPUT        19.2 the user's text
+//	step_type 14  USER_INPUT        19.2 the user's text, 19.9 media (.1 mime_type, .5/.25 uri)
 //	step_type 15  PLANNER_RESPONSE  20.1 text, 20.3 thinking, 20.7 calls (.2 name, .3 JSON args)
 //	step_type 132 GENERIC           140.2.1 a call's result
 //	step_type 17  ERROR_MESSAGE     24.3.1 the error
@@ -180,10 +180,46 @@ func AgyHistoryStep(index, typ float64, payload []byte) (*jsonx.Object, error) {
 		if content == "" {
 			content = pbText(pbMessage(input, 3), 1)
 		}
-		if content == "" {
+		var media []any
+		if input != nil {
+			for _, raw := range input.Vals[9] {
+				b, ok := raw.([]byte)
+				if !ok {
+					continue
+				}
+				m := ParsePbFields(b)
+				if m == nil {
+					continue
+				}
+				mimeType := pbText(m, 1)
+				uri := pbText(m, 5)
+				if uri == "" {
+					uri = pbText(m, 25)
+				}
+				if mimeType == "" && uri == "" {
+					continue
+				}
+				mo := jsonx.NewObject()
+				if mimeType != "" {
+					mo.Set("mime_type", mimeType)
+				}
+				if uri != "" {
+					mo.Set("uri", uri)
+				}
+				media = append(media, mo)
+			}
+		}
+		if content == "" && len(media) == 0 {
 			return nil, nil
 		}
-		return base("source", "USER_EXPLICIT", "type", "USER_INPUT", "content", content), nil
+		step := base("source", "USER_EXPLICIT", "type", "USER_INPUT")
+		if content != "" {
+			step.Set("content", content)
+		}
+		if len(media) > 0 {
+			step.Set("media", media)
+		}
+		return step, nil
 	case 15:
 		res := pbMessage(fields, 20)
 		if res == nil {

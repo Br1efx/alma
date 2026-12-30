@@ -964,3 +964,80 @@ describe("agy's transcript_full.jsonl truncation recovery", () => {
         expect(toolItem?.tool?.result).toBe('full-tool-stdout-value');
     });
 });
+
+describe('agy user media (GitHub: #1229)', () => {
+    it('preserves pure-image, image+text, and pure-text user messages with media', () => {
+        const dir = tmp();
+        const img1 = path.join(dir, 'uploaded_media_1.png');
+        const img2 = path.join(dir, 'uploaded_media_2.jpg');
+        const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+        const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+        fs.writeFileSync(img1, pngBytes);
+        fs.writeFileSync(img2, jpgBytes);
+        const fileUri2 = 'file:///' + img2.replace(/\\/g, '/').replace(/^\//, '');
+
+        const t = write(
+            dir,
+            step(0, 'USER_INPUT', { content: '<USER_REQUEST>\nhello text\n</USER_REQUEST>' }),
+            step(1, 'PLANNER_RESPONSE', { content: 'first reply' }),
+            // Pure image with omitted content
+            step(2, 'USER_INPUT', { media: [{ mime_type: 'image/png', uri: img1 }] }),
+            step(3, 'PLANNER_RESPONSE', { content: 'second reply' }),
+            // Pure image with empty <USER_REQUEST> wrapper and metadata only
+            step(4, 'USER_INPUT', {
+                content: '<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>',
+                media: [{ mime_type: 'image/jpeg', uri: fileUri2 }],
+            }),
+            step(5, 'PLANNER_RESPONSE', { content: 'third reply' }),
+            // Image + text
+            step(6, 'USER_INPUT', {
+                content: '<USER_REQUEST>\nexplain this\n</USER_REQUEST>',
+                media: [{ mime_type: 'image/png', uri: img1 }],
+            }),
+            step(7, 'PLANNER_RESPONSE', { content: 'fourth reply' }),
+            // Pure image whose backing file is missing falls back to placeholder text
+            step(8, 'USER_INPUT', {
+                content: '<USER_REQUEST>\n\n</USER_REQUEST>',
+                media: [{ mime_type: 'image/png', uri: path.join(dir, 'gone.png') }],
+            }),
+            step(9, 'PLANNER_RESPONSE', { content: 'fifth reply' })
+        );
+
+        const items = t.readBefore(-1, 50).items;
+        expect(items.map(i => i.kind)).toEqual([
+            'user',
+            'assistant',
+            'user',
+            'assistant',
+            'user',
+            'assistant',
+            'user',
+            'assistant',
+            'user',
+            'assistant',
+        ]);
+        // Pure text
+        expect(items[0]).toMatchObject({ id: 'agy:0', kind: 'user', text: 'hello text' });
+        expect(items[0].images).toBeUndefined();
+        // Pure image (omitted content) -> stored image URL, separates replies
+        expect(items[2]).toMatchObject({ id: 'agy:2', kind: 'user', text: '' });
+        expect(items[2].images).toHaveLength(1);
+        expect(items[2].images![0].media_type).toBe('image/png');
+        expect(items[2].images![0].url).toMatch(/^\/api\/herdr\/image\/[0-9a-f]{32}\.png$/);
+        // Pure image (empty <USER_REQUEST> + file:// URI)
+        expect(items[4]).toMatchObject({ id: 'agy:4', kind: 'user', text: '' });
+        expect(items[4].images).toHaveLength(1);
+        expect(items[4].images![0].media_type).toBe('image/jpeg');
+        expect(items[4].images![0].url).toMatch(/^\/api\/herdr\/image\/[0-9a-f]{32}\.jpg$/);
+        // Image + text
+        expect(items[6]).toMatchObject({ id: 'agy:6', kind: 'user', text: 'explain this' });
+        expect(items[6].images).toHaveLength(1);
+        expect(items[6].images![0].media_type).toBe('image/png');
+        // Missing image file fallback placeholder
+        expect(items[8]).toMatchObject({ id: 'agy:8', kind: 'user', text: '[Image #1]' });
+        expect(items[8].images).toBeUndefined();
+
+        // chatTurns also includes pure-image, image+text, and pure-text user turns
+        expect(chatTurns(t).map(turn => turn.id)).toEqual(['agy:0', 'agy:2', 'agy:4', 'agy:6', 'agy:8']);
+    });
+});
