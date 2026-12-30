@@ -119,8 +119,12 @@ type cmpState struct {
 	modelKbd  bool           // the highlight moved by key: scroll it into view
 	modelList ui.ListState   // the picker's rows: only those in view are built
 	modelRows []cmpModelItem // what modelList shows, for its Key
-	effortP   cmpHover
-	effortIn  bool
+	effortP         cmpHover
+	effortIn        bool
+	effortSkipClick bool
+	effortHi        int
+	effortKbd       bool
+	effortFocus     bool
 	capsIn    bool
 	aspectIn  bool
 	capsP     cmpHover

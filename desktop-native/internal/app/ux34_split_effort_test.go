@@ -28,18 +28,15 @@ func TestUx34SplitReasoningCardOpens(t *testing.T) {
 		}
 	}
 	tt.Move(r.X+r.W/2, r.Y+r.H/2)
-	frames(2)
+	frames(12)
 	h := &a.cmp.effortP
-	if h.owner != "side" || !h.want {
-		t.Fatalf("hovering the side chat's trigger: owner %q want %v", h.owner, h.want)
+	if h.open {
+		t.Fatal("hovering the side chat's trigger opened its card")
 	}
-	at := h.at
-	frames(10)
-	if !h.at.Equal(at) || !h.want {
-		t.Fatalf("the hover state flipped while the pointer stayed: since %v→%v want %v", at, h.at, h.want)
-	}
-	if !h.open {
-		t.Fatal("resting on the side chat's trigger did not open its card") // composer_cards.go
+	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	frames(2)
+	if h.owner != "side" || !h.open {
+		t.Fatalf("clicking the side chat's trigger: owner %q open %v", h.owner, h.open)
 	}
 	frames(20)
 	cards := tt.FindAll("Adjust the reasoning effort for models that support extended thinking.")

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -145,7 +146,7 @@ var cmpEffortShort = map[string]string{"off": "Off", "low": "Low", "medium": "Me
 type cmpEffortFg struct{}
 
 // cmpReasoning is ReasoningEffortAction: the lightbulb with the level's
-// short label (and a filled zap when Fast is on), and its hover card.
+// short label (and a filled zap when Fast is on), and its click popover.
 func (a *App) cmpReasoning(c *ui.Context, p *theme.Palette, key string, m *api.CmpModel, disabled bool) {
 	effort := a.cmpEffort(key, m)
 	showFast := a.cmpSupportsFast(m)
@@ -157,9 +158,15 @@ func (a *App) cmpReasoning(c *ui.Context, p *theme.Palette, key string, m *api.C
 		fg = p.Foreground.Alpha(0.85)
 	}
 	label := i18n.T("reasoning.button", "Reasoning")
+	h := &a.cmp.effortP
+	mine := h.owner == key
 	b := cmpAction(c, p, label, disabled)
-	if b.Hovered() && !disabled {
+	a.mrTooltip(c, p, b, "effort|"+key, mrTop, 0, !disabled && !(h.open && mine) && !a.cmpHeld(), func() { mrTipText(c, p, label) })
+	if (b.Hovered() || (h.open && mine)) && !disabled {
 		fg = p.Foreground
+	}
+	if h.open && mine && !disabled {
+		b.Background(rowHover(p))
 	}
 	fg = fadeColor(b, cmpEffortFg{}, fg, hoverDuration)
 	b.Children(func() {
@@ -177,28 +184,69 @@ func (a *App) cmpReasoning(c *ui.Context, p *theme.Palette, key string, m *api.C
 			ui.Icon(c, cmpZapFill).Size(9.75, 9.75).TextColor(fg).Label(i18n.T("reasoning.fast", "Fast"))
 		}
 	})
-	h := &a.cmp.effortP
-	if !h.claim(key, b.Hovered() && !disabled) {
+	opts := append([]string{"off"}, cmpAllowedEfforts(m)...)
+	if b.Clicked() && !disabled {
+		switch {
+		case a.cmp.effortSkipClick && mine:
+			a.cmp.effortSkipClick = false
+		case !mine || !h.open:
+			a.cmp.effortSkipClick = false
+			h.owner = key
+			h.hover = false
+			a.cmp.effortKbd = false
+			a.cmp.effortHi = max(0, slices.Index(opts, effort))
+			a.cmp.cards.show(h)
+		default:
+			h.open = false
+			h.gen++
+		}
+	}
+	if h.owner != key {
 		return
 	}
-	in := (b.Hovered() && !disabled) || (h.open && a.cmp.effortIn)
-	h.track(a, c, b, in, b.Clicked() && !disabled)
+	if disabled {
+		h.open = false
+	}
+	wasOpen := h.open
 	width := float32(208)
 	if showFast && cmpSupportsUltra(m) {
 		width = 224 // the three speeds on one line
 	}
 	panel := a.cmpCard(c, p, b, h, width, 10, func(panel ui.Element) {
+		if !disabled && len(opts) > 0 {
+			if a.cmp.effortHi < 0 || a.cmp.effortHi >= len(opts) {
+				a.cmp.effortHi = max(0, slices.Index(opts, effort))
+			}
+			down := panel.OverlayShortcut(0, ui.KeyDown)
+			up := panel.OverlayShortcut(0, ui.KeyUp)
+			switch {
+			case down:
+				a.cmp.effortHi = (a.cmp.effortHi + 1) % len(opts)
+				a.cmp.effortKbd = true
+				a.cmp.effortFocus = true
+			case up:
+				a.cmp.effortHi = (a.cmp.effortHi - 1 + len(opts)) % len(opts)
+				a.cmp.effortKbd = true
+				a.cmp.effortFocus = true
+			}
+		}
 		panel.Children(func() {
 			ui.Column(c).Padding(9.75, 13).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Text(c, label).FontSize(textSm).FontWeight(500).LineHeight(1.25).TextColor(p.Foreground)
 				ui.Text(c, i18n.T("reasoning.description", "Adjust the reasoning effort for models that support extended thinking.")).
 					FontSize(textXs).LineHeight(1.375).TextColor(p.MutedForeground).Margin(3.25, 0, 0, 0)
 			})
-			opts := append([]string{"off"}, cmpAllowedEfforts(m)...)
 			ui.Scroll(c).Grow(1).Shrink(1).Children(func() {
 				ui.Column(c).Padding(6.5, 13).Gap(6.5).Children(func() {
-					for _, o := range opts {
-						a.cmpEffortRow(c.Key("eff-"+o), p, key, o, o == effort, disabled)
+					for i, o := range opts {
+						focus := a.cmp.effortFocus && i == a.cmp.effortHi
+						if focus {
+							a.cmp.effortFocus = false
+						}
+						if a.cmpEffortRow(c.Key("eff-"+o), p, key, o, o == effort, a.cmp.effortKbd && i == a.cmp.effortHi, focus, disabled) {
+							a.cmp.effortHi = i
+							a.cmp.effortKbd = false
+						}
 					}
 				})
 			})
@@ -236,13 +284,21 @@ func (a *App) cmpReasoning(c *ui.Context, p *theme.Palette, key string, m *api.C
 			}
 		})
 	})
+	if wasOpen && !h.open && b.Hovered() {
+		// the press on the trigger already closed it as an outside press
+		a.cmp.effortSkipClick = true
+	}
 	a.cmp.effortIn = panel.Hovered()
 }
 
-func (a *App) cmpEffortRow(c *ui.Context, p *theme.Palette, key, o string, sel, disabled bool) {
+func (a *App) cmpEffortRow(c *ui.Context, p *theme.Palette, key, o string, sel, hi, focus, disabled bool) bool {
 	row := ui.ButtonBase(c).Margin(0, -6.5).Padding(4.875, 6.5).Gap(9.75).Radius(radiusMd).AlignItems(ui.Start).
 		Label(cmpEffortLabel[o]).Disabled(disabled)
-	if row.Hovered() {
+	if focus {
+		row.FocusFromKeyboard()
+	}
+	hov := row.Hovered()
+	if hov || hi {
 		row.Background(rowHover(p))
 	}
 	row.Transition(colorFade(hoverDuration)).Children(func() {
@@ -269,6 +325,7 @@ func (a *App) cmpEffortRow(c *ui.Context, p *theme.Palette, key, o string, sel, 
 	if row.Clicked() && !disabled && !sel {
 		a.cmpSetEffort(key, o)
 	}
+	return hov
 }
 
 // cmpCheckBox is the Radix Checkbox box (size-4, rounded 4px).

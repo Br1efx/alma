@@ -93,7 +93,7 @@ func TestE2ESzPaEditor(t *testing.T) {
 		if er.W == 0 {
 			t.Fatalf("%s: no effort action beside the tools", scheme)
 		}
-		tt.Move(er.X+er.W/2, er.Y+er.H/2)
+		tt.ClickAt(er.X+er.W/2, er.Y+er.H/2)
 		szPaWaitCard(t, p, tt, "effort card opens", func() bool { caps(); return s.ed.sz.effortP.open })
 		adv(500 * time.Millisecond)
 		sh("s3-effort")
@@ -108,7 +108,7 @@ func TestE2ESzPaEditor(t *testing.T) {
 		if s.ed.effort != "high" {
 			t.Errorf("%s: effort = %q, want high", scheme, s.ed.effort)
 		}
-		tt.Move(5, 5)
+		tt.ClickAt(5, 5)
 		szPaWaitCard(t, p, tt, "effort card closes", func() bool { caps(); return !s.ed.sz.effortP.open })
 		adv(600 * time.Millisecond)
 		sh("s4-effort-set")

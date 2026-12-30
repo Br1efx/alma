@@ -10,9 +10,9 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/api"
 )
 
-// cmpCardsSeed is a composer whose toolbar has four hover cards side by
-// side: Project, Tools & Skills (a tool picked by hand), Reasoning and
-// Aspect ratio.
+// cmpCardsSeed is a composer whose toolbar has three hover cards:
+// Project, Tools & Skills (a tool picked by hand) and Aspect ratio,
+// alongside the click-opened Reasoning picker.
 func cmpCardsSeed(t *testing.T) (*App, *ui.Tester, map[string]ui.Rect, func(time.Duration)) {
 	t.Helper()
 	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "prefs.json"))
@@ -63,7 +63,7 @@ func cmpCardsBuilt(a *App) []string {
 	for _, c := range []struct {
 		name string
 		h    *cmpHover
-	}{{"project", &a.cmpWs().p}, {"tools", &a.cmp.capsP}, {"reasoning", &a.cmp.effortP}, {"aspect", &a.cmp.aspectP}} {
+	}{{"project", &a.cmpWs().p}, {"tools", &a.cmp.capsP}, {"aspect", &a.cmp.aspectP}} {
 		if c.h.pres.was || c.h.pres.leaving {
 			out = append(out, c.name)
 		}
@@ -88,18 +88,18 @@ func TestCmpCardsOneAtATime(t *testing.T) {
 			}
 		}
 	}
-	tt.Move(cmpCardsCenter(trig["Reasoning"]))
-	one("resting on Reasoning", 200*time.Millisecond)
-	if !a.cmp.effortP.open {
-		t.Fatal("resting on Reasoning did not open its card")
+	tt.Move(cmpCardsCenter(trig["Tools & Skills"]))
+	one("resting on Tools & Skills", 200*time.Millisecond)
+	if !a.cmp.capsP.open {
+		t.Fatal("resting on Tools & Skills did not open its card")
 	}
 	tt.Move(cmpCardsCenter(trig["Aspect ratio"]))
 	one("moving to Aspect ratio", 300*time.Millisecond)
-	if !a.cmp.aspectP.open || a.cmp.effortP.open {
-		t.Fatalf("after resting on Aspect ratio: aspect %v, reasoning %v", a.cmp.aspectP.open, a.cmp.effortP.open)
+	if !a.cmp.aspectP.open || a.cmp.capsP.open {
+		t.Fatalf("after resting on Aspect ratio: aspect %v, tools %v", a.cmp.aspectP.open, a.cmp.capsP.open)
 	}
 	// A quick sweep, a trigger every 24ms, back and forth.
-	order := []string{"Reasoning", "Tools & Skills", "Select project", "Tools & Skills", "Reasoning", "Aspect ratio", "Reasoning", "Tools & Skills", "Select project"}
+	order := []string{"Tools & Skills", "Select project", "Tools & Skills", "Aspect ratio", "Tools & Skills", "Select project"}
 	opened := map[string]bool{}
 	for _, l := range order {
 		tt.Move(cmpCardsCenter(trig[l]))
@@ -118,44 +118,40 @@ func TestCmpCardsOneAtATime(t *testing.T) {
 	}
 }
 
-// A click on a trigger opens its card at once and never closes it; Escape
-// does, and it stays closed while the pointer stays.
+// A click on a hover-card trigger opens its card at once and never closes
+// it; Escape does, and it stays closed while the pointer stays.
 func TestCmpCardsClickOpens(t *testing.T) {
 	a, tt, trig, run := cmpCardsSeed(t)
-	for _, l := range []string{"Reasoning", "Tools & Skills"} {
-		h := &a.cmp.effortP
-		if l == "Tools & Skills" {
-			h = &a.cmp.capsP
-		}
-		x, y := cmpCardsCenter(trig[l])
-		tt.Move(x, y)
-		run(16 * time.Millisecond)
-		tt.ClickAt(x, y)
-		run(16 * time.Millisecond)
-		if !h.open {
-			t.Fatalf("%s: a click did not open the card at once", l)
-		}
-		run(200 * time.Millisecond)
-		tt.ClickAt(x, y)
-		run(200 * time.Millisecond)
-		if !h.open || !h.pres.was {
-			t.Fatalf("%s: a second click closed the card", l)
-		}
-		tt.Key(0, ui.KeyEscape)
-		run(400 * time.Millisecond)
-		if h.open {
-			t.Fatalf("%s: Escape left the card open, or it opened again under the pointer", l)
-		}
-		tt.Move(x, y-200)
-		run(200 * time.Millisecond)
-		tt.Move(x, y)
-		run(200 * time.Millisecond)
-		if !h.open {
-			t.Fatalf("%s: the card did not open again once the pointer came back", l)
-		}
-		tt.Move(x, y-400)
-		run(400 * time.Millisecond)
+	l := "Tools & Skills"
+	h := &a.cmp.capsP
+	x, y := cmpCardsCenter(trig[l])
+	tt.Move(x, y)
+	run(16 * time.Millisecond)
+	tt.ClickAt(x, y)
+	run(16 * time.Millisecond)
+	if !h.open {
+		t.Fatalf("%s: a click did not open the card at once", l)
 	}
+	run(200 * time.Millisecond)
+	tt.ClickAt(x, y)
+	run(200 * time.Millisecond)
+	if !h.open || !h.pres.was {
+		t.Fatalf("%s: a second click closed the card", l)
+	}
+	tt.Key(0, ui.KeyEscape)
+	run(400 * time.Millisecond)
+	if h.open {
+		t.Fatalf("%s: Escape left the card open, or it opened again under the pointer", l)
+	}
+	tt.Move(x, y-200)
+	run(200 * time.Millisecond)
+	tt.Move(x, y)
+	run(200 * time.Millisecond)
+	if !h.open {
+		t.Fatalf("%s: the card did not open again once the pointer came back", l)
+	}
+	tt.Move(x, y-400)
+	run(400 * time.Millisecond)
 }
 
 // Heading from the open card's trigger toward the card, across a
@@ -163,35 +159,36 @@ func TestCmpCardsClickOpens(t *testing.T) {
 // rests, cmpCardAimHold at most.
 func TestCmpCardsAimHolds(t *testing.T) {
 	a, tt, trig, run := cmpCardsSeed(t)
-	r, asp := trig["Reasoning"], trig["Aspect ratio"]
+	ws := &a.cmpWs().p
+	r, tools := trig["Select project"], trig["Tools & Skills"]
 	tt.Move(cmpCardsCenter(r))
 	run(200 * time.Millisecond)
-	if !a.cmp.effortP.open {
-		t.Fatal("Reasoning's card did not open")
+	if !ws.open {
+		t.Fatal("Select project card did not open")
 	}
-	card := a.cmp.effortP.rect
-	if card.Y+card.H > r.Y || card.X+card.W < asp.X+asp.W {
-		t.Fatalf("the card %+v is not over its trigger %+v reaching past Aspect ratio %+v", card, r, asp)
+	card := ws.rect
+	if card.Y+card.H > r.Y || card.X+card.W < tools.X+tools.W {
+		t.Fatalf("the card %+v is not over its trigger %+v reaching past Tools & Skills %+v", card, r, tools)
 	}
 	tt.Move(r.X+r.W-2, r.Y+r.H/2)
 	run(16 * time.Millisecond)
-	tt.Move(asp.X+4, asp.Y+2) // up and to the right, toward the card
+	tt.Move(tools.X+4, tools.Y+2) // up and to the right, toward the card
 	run(150 * time.Millisecond)
-	if !a.cmp.effortP.open || a.cmp.aspectP.open {
-		t.Fatalf("aiming at Reasoning's card: reasoning %v, aspect %v", a.cmp.effortP.open, a.cmp.aspectP.open)
+	if !ws.open || a.cmp.capsP.open {
+		t.Fatalf("aiming at Select project card: project %v, tools %v", ws.open, a.cmp.capsP.open)
 	}
 	run(250 * time.Millisecond)
-	if !a.cmp.aspectP.open || a.cmp.effortP.open {
-		t.Fatalf("resting on Aspect ratio: aspect %v, reasoning %v", a.cmp.aspectP.open, a.cmp.effortP.open)
+	if !a.cmp.capsP.open || ws.open {
+		t.Fatalf("resting on Tools & Skills: tools %v, project %v", a.cmp.capsP.open, ws.open)
 	}
 	// Straight across, level with the triggers, is no aim: the sibling
 	// takes over after cmpCardSwitchDelay.
-	tt.Move(asp.X+asp.W/2, asp.Y+asp.H/2)
+	tt.Move(tools.X+tools.W/2, tools.Y+tools.H/2)
 	run(16 * time.Millisecond)
 	tt.Move(r.X+r.W/2, r.Y+r.H/2)
 	run(cmpCardSwitchDelay + 40*time.Millisecond)
-	if !a.cmp.effortP.open || a.cmp.aspectP.open {
-		t.Fatalf("moving straight back to Reasoning: reasoning %v, aspect %v", a.cmp.effortP.open, a.cmp.aspectP.open)
+	if !ws.open || a.cmp.capsP.open {
+		t.Fatalf("moving straight back to Select project: project %v, tools %v", ws.open, a.cmp.capsP.open)
 	}
 }
 
@@ -206,10 +203,10 @@ func TestCmpCardsClickMenuHolds(t *testing.T) {
 	if !a.cmp.moreP.open {
 		t.Fatal("More did not open")
 	}
-	tt.Move(cmpCardsCenter(trig["Reasoning"]))
+	tt.Move(cmpCardsCenter(trig["Tools & Skills"]))
 	run(300 * time.Millisecond)
-	if a.cmp.effortP.open || a.cmp.effortP.pres.was {
-		t.Fatal("Reasoning's card opened over the More menu")
+	if a.cmp.capsP.open || a.cmp.capsP.pres.was {
+		t.Fatal("Tools & Skills card opened over the More menu")
 	}
 }
 

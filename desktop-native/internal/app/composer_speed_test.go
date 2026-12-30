@@ -97,7 +97,7 @@ func TestCmpSpeedRowInTheReasoningCard(t *testing.T) {
 				r = h
 			}
 		}
-		tt.Move(r.X+r.W/2, r.Y+r.H/2)
+		tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 		frames(40)
 		var at [3]float32
 		for i, l := range []string{"Standard", "Fast", "Ultrafast"} {

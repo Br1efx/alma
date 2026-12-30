@@ -174,9 +174,9 @@ func TestE2EComposer(t *testing.T) {
 	popovers := func(scheme string) {
 		p1HomeSettled(a, p, tt) // p1: suggestions fetched, chips row settled (as the ref's 3.5s settle)
 		shot(t, tt, scheme+"-c1-home")
-		// The reasoning hover card and its enter frames.
+		// The reasoning popover and its enter frames.
 		if r, ok := tt.Find("Reasoning"); ok {
-			tt.Move(r.X+r.W/2, r.Y+r.H/2)
+			tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 			p.until(t, "reasoning card", 5*time.Second, tt, func() bool { return a.cmp.effortP.open })
 			tt.Frame()
 			tt.Advance(50 * time.Millisecond)

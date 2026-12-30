@@ -6,9 +6,9 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// The composer toolbar's hover cards (Project, Tools & Skills, Reasoning,
-// Aspect ratio, and the prompt-app editor's Tools and Reasoning) work as
-// one menu bar, the way a Mac's menus do (X: @Xezn_w). Each card used to
+// The composer toolbar's hover cards (Project, Tools & Skills, Aspect ratio,
+// and the prompt-app editor's Tools) work as one menu bar, the way a Mac's
+// menus do (X: @Xezn_w). Each card used to
 // keep its own timers and play its own 220ms exit, so a pointer swept
 // across the row left two or three cards stacked, one fading out over the
 // next; one toggled on a click, one ignored it, one opened at once and
@@ -94,10 +94,10 @@ func (g *cmpCards) show(h *cmpHover) {
 }
 
 // cmpHeld reports whether a click menu holds the composer: More, the model
-// picker, the goal card, the permission modes, or Tools & Skills opened from
-// More.
+// picker, the goal card, the permission modes, the reasoning picker, or Tools
+// & Skills opened from More.
 func (a *App) cmpHeld() bool {
-	return a.cmp.moreP.open || a.cmp.goalP.open || a.cmp.permP.open || a.cmp.modelOpen || (a.cmp.capsP.open && a.cmp.capsPinned)
+	return a.cmp.moreP.open || a.cmp.goalP.open || a.cmp.permP.open || a.cmp.effortP.open || a.cmp.modelOpen || (a.cmp.capsP.open && a.cmp.capsPinned)
 }
 
 // track runs a hover card for this frame: trig is its trigger, in whether

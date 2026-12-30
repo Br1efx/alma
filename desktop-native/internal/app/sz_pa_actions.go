@@ -1,6 +1,8 @@
 package app
 
 import (
+	"slices"
+
 	"github.com/egoist/mygo/ui"
 
 	"github.com/yetone/alma/desktop-native/internal/i18n"
@@ -19,12 +21,16 @@ const szPaToolsKey = "\x00pa-editor"
 
 // szPaEdExtra is the editor state the actions need.
 type szPaEdExtra struct {
-	effortP  cmpHover
-	effortIn bool
-	toolsP   cmpHover
-	toolsIn  bool
-	toolsWas bool
-	mcp      []string // selectedMCPServers (not saved, as in Electron)
+	effortP         cmpHover
+	effortIn        bool
+	effortSkipClick bool
+	effortHi        int
+	effortKbd       bool
+	effortFocus     bool
+	toolsP          cmpHover
+	toolsIn         bool
+	toolsWas        bool
+	mcp             []string // selectedMCPServers (not saved, as in Electron)
 }
 
 type szPaToolsFg struct{}
@@ -97,8 +103,8 @@ func (a *App) szPaTools(c *ui.Context, p *theme.Palette, ed *qwPaEditor) {
 
 // szPaEffort is ReasoningEffortAction as the editor renders it: no
 // availableEfforts (Off + low/medium/high/xhigh) and no Fast row; the
-// lightbulb with the short label, a hover card (80ms in, 120ms out, w-64,
-// sideOffset 10) of checkbox rows.
+// lightbulb with the short label, a click popover (w-64, sideOffset 10)
+// of checkbox rows.
 func (a *App) szPaEffort(c *ui.Context, p *theme.Palette, ed *qwPaEditor) {
 	x := &ed.sz
 	effort := ed.effort
@@ -111,9 +117,14 @@ func (a *App) szPaEffort(c *ui.Context, p *theme.Palette, ed *qwPaEditor) {
 		fg = p.Foreground.Alpha(0.85)
 	}
 	label := i18n.T("reasoning.button", "Reasoning")
+	h := &x.effortP
 	b := cmpAction(c.Key("sz-pa-effort"), p, label, false)
-	if b.Hovered() {
+	a.mrTooltip(c, p, b, "sz-pa-effort", mrTop, 0, !h.open, func() { mrTipText(c, p, label) })
+	if b.Hovered() || h.open {
 		fg = p.Foreground
+	}
+	if h.open {
+		b.Background(rowHover(p))
 	}
 	fg = fadeColor(b, szPaEffortFg{}, fg, hoverDuration)
 	b.Children(func() {
@@ -122,10 +133,37 @@ func (a *App) szPaEffort(c *ui.Context, p *theme.Palette, ed *qwPaEditor) {
 			ui.Text(c, cmpEffortShort[effort]).FontSize(11).FontWeight(500).LineHeight(1).TextColor(fg)
 		}
 	})
-	h := &x.effortP
-	in := b.Hovered() || (h.open && x.effortIn)
-	h.track(a, c, b, in, b.Clicked())
+	opts := []string{"off", "low", "medium", "high", "xhigh"}
+	if b.Clicked() {
+		if x.effortSkipClick {
+			x.effortSkipClick = false
+		} else {
+			h.hover = false
+			h.open = !h.open
+			if h.open {
+				x.effortKbd = false
+				x.effortHi = max(0, slices.Index(opts, effort))
+			}
+			h.gen++
+		}
+	}
+	wasOpen := h.open
 	panel := a.cmpCard(c, p, b, h, 208, 10, func(panel ui.Element) {
+		if x.effortHi < 0 || x.effortHi >= len(opts) {
+			x.effortHi = max(0, slices.Index(opts, effort))
+		}
+		down := panel.OverlayShortcut(0, ui.KeyDown)
+		up := panel.OverlayShortcut(0, ui.KeyUp)
+		switch {
+		case down:
+			x.effortHi = (x.effortHi + 1) % len(opts)
+			x.effortKbd = true
+			x.effortFocus = true
+		case up:
+			x.effortHi = (x.effortHi - 1 + len(opts)) % len(opts)
+			x.effortKbd = true
+			x.effortFocus = true
+		}
 		panel.Children(func() {
 			ui.Column(c).Padding(9.75, 13).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Text(c, label).FontSize(textSm).FontWeight(500).LineHeight(1.25).TextColor(p.Foreground)
@@ -134,24 +172,40 @@ func (a *App) szPaEffort(c *ui.Context, p *theme.Palette, ed *qwPaEditor) {
 			})
 			ui.Scroll(c).Grow(1).Shrink(1).Children(func() {
 				ui.Column(c).Padding(6.5, 13).Gap(6.5).Children(func() {
-					for _, o := range []string{"off", "low", "medium", "high", "xhigh"} {
-						if szPaEffortRow(c.Key("eff-"+o), p, o, o == effort) {
+					for i, o := range opts {
+						focus := x.effortFocus && i == x.effortHi
+						if focus {
+							x.effortFocus = false
+						}
+						picked, hov := szPaEffortRow(c.Key("eff-"+o), p, o, o == effort, x.effortKbd && i == x.effortHi, focus)
+						if picked {
 							ed.effort = o
+						}
+						if hov {
+							x.effortHi = i
+							x.effortKbd = false
 						}
 					}
 				})
 			})
 		})
 	})
+	if wasOpen && !h.open && b.Hovered() {
+		x.effortSkipClick = true
+	}
 	x.effortIn = panel.Hovered()
 }
 
-// szPaEffortRow is cmpEffortRow reporting the pick instead of writing the
-// composer's effort.
-func szPaEffortRow(c *ui.Context, p *theme.Palette, o string, sel bool) bool {
+// szPaEffortRow is cmpEffortRow reporting the pick and hover state instead
+// of writing the composer's effort.
+func szPaEffortRow(c *ui.Context, p *theme.Palette, o string, sel, hi, focus bool) (bool, bool) {
 	row := ui.ButtonBase(c).Margin(0, -6.5).Padding(4.875, 6.5).Gap(9.75).Radius(radiusMd).AlignItems(ui.Start).
 		Label(cmpEffortLabel[o])
-	if row.Hovered() {
+	if focus {
+		row.FocusFromKeyboard()
+	}
+	hov := row.Hovered()
+	if hov || hi {
 		row.Background(rowHover(p))
 	}
 	row.Transition(colorFade(hoverDuration)).Children(func() {
@@ -175,5 +229,5 @@ func szPaEffortRow(c *ui.Context, p *theme.Palette, o string, sel bool) bool {
 			ui.Text(c, i18n.T("reasoning.effortDesc."+o, "")).FontSize(textXs).LineHeight(1.375).TextColor(p.MutedForeground)
 		})
 	})
-	return row.Clicked() && !sel
+	return row.Clicked() && !sel, hov
 }
