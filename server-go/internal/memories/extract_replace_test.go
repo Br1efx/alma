@@ -348,3 +348,104 @@ func TestExtractReplaceDeletesOldWhenSurvivingDuplicateExists(t *testing.T) {
 		t.Fatalf("deletedMemories = %v", got)
 	}
 }
+
+func TestExtractReplaceAbortsOnAmbiguousDuplicateVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dedupReply string
+	}{
+		{
+			name:       "missing duplicateOf",
+			dedupReply: `{"isDuplicate":true}`,
+		},
+		{
+			name:       "out-of-range duplicateOf",
+			dedupReply: `{"isDuplicate":true,"duplicateOf":2}`,
+		},
+		{
+			name:       "non-positive duplicateOf",
+			dedupReply: `{"isDuplicate":true,"duplicateOf":0}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newReplaceEnv(t)
+			e.seed(t, "m-violet", "I prefer violet folders.", `{"durability":"permanent"}`, "[1,0,0,0]")
+			// Unrelated surviving candidate with cosine similarity 0.8: ranked #2
+			// behind m-violet for delete search and above 0.3 for dedup.
+			e.seed(t, "m-notebook", "I prefer dot-grid notebooks.", `{"durability":"permanent"}`, "[0.8,0.6,0,0]")
+			e.llm.SetDefault(mockllm.Reply{Text: `[]`})
+			e.llm.Enqueue(
+				mockllm.Reply{Text: `[{"operation":"replace","replaces":"violet folders","content":"I prefer green folders.","durability":"permanent"}]`},
+				mockllm.Reply{Text: `[1]`}, // selects m-violet
+				mockllm.Reply{Text: tc.dedupReply},
+			)
+
+			patch := e.runTurn(t, "Actually I prefer green folders instead of violet folders.")
+			want := []string{"I prefer dot-grid notebooks.", "I prefer violet folders."}
+			if got := e.memoryContents(t); !slices.Equal(got, want) {
+				t.Fatalf("memories = %v, want %v", got, want)
+			}
+			if n := e.count(t, "memory_embeddings"); n != 2 {
+				t.Fatalf("memory_embeddings count = %d, want 2", n)
+			}
+			var violetVecs int
+			if err := e.db.QueryRow(`SELECT COUNT(*) FROM memory_embeddings WHERE memory_id = 'm-violet'`).Scan(&violetVecs); err != nil {
+				t.Fatal(err)
+			}
+			if violetVecs != 1 {
+				t.Fatalf("m-violet embedding count = %d, want 1", violetVecs)
+			}
+			if n := e.count(t, "memory_archive"); n != 0 {
+				t.Fatalf("memory_archive count = %d, want 0", n)
+			}
+			if got := patchContents(patch, "createdMemories"); len(got) != 0 {
+				t.Fatalf("createdMemories = %v, want empty", got)
+			}
+			if got := patchContents(patch, "deletedMemories"); len(got) != 0 {
+				t.Fatalf("deletedMemories = %v, want empty", got)
+			}
+		})
+	}
+}
+
+func TestExtractReplaceAbortsWhenDuplicateTargetDisappears(t *testing.T) {
+	e := newReplaceEnv(t)
+	e.seed(t, "m-violet", "I prefer violet folders.", `{"durability":"temporary"}`, "[1,0,0,0]")
+	e.seed(t, "m-green", "I prefer green folders.", `{"durability":"permanent"}`, "[0.8,0.6,0,0]")
+	// Even if same-turn temporary cleanup asks to delete m-violet, aborting
+	// the replacement marks it preserved.
+	e.llm.SetDefault(mockllm.Reply{Text: `["m-violet"]`})
+	e.llm.Once(func(req *mockllm.Request) bool {
+		if !strings.Contains(req.LastUserText(), "Is the new memory essentially a duplicate") {
+			return false
+		}
+		exec(t, e.db, `DELETE FROM memory_embeddings WHERE memory_id = 'm-green'`)
+		exec(t, e.db, `DELETE FROM memories WHERE id = 'm-green'`)
+		return true
+	}, mockllm.Reply{Text: `{"isDuplicate":true,"duplicateOf":1,"reason":"already stored"}`})
+	e.llm.Enqueue(
+		mockllm.Reply{Text: `[{"operation":"replace","replaces":"violet folders","content":"I prefer green folders.","durability":"temporary"}]`},
+		mockllm.Reply{Text: `[1]`}, // selects m-violet
+	)
+
+	patch := e.runTurn(t, "Actually I prefer green folders instead of violet folders.")
+	if got := e.memoryContents(t); !slices.Equal(got, []string{"I prefer violet folders."}) {
+		t.Fatalf("memories = %v, want original preserved", got)
+	}
+	var violetVecs int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM memory_embeddings WHERE memory_id = 'm-violet'`).Scan(&violetVecs); err != nil {
+		t.Fatal(err)
+	}
+	if violetVecs != 1 {
+		t.Fatalf("m-violet embedding count = %d, want 1", violetVecs)
+	}
+	if n := e.count(t, "memory_archive"); n != 0 {
+		t.Fatalf("memory_archive count = %d, want 0", n)
+	}
+	if got := patchContents(patch, "createdMemories"); len(got) != 0 {
+		t.Fatalf("createdMemories = %v, want empty", got)
+	}
+	if got := patchContents(patch, "deletedMemories"); len(got) != 0 {
+		t.Fatalf("deletedMemories = %v, want empty", got)
+	}
+}

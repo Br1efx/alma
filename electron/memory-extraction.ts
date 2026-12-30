@@ -85,11 +85,13 @@ export function parseMemoryResponse(text: string): ParsedMemory[] {
                 continue;
             }
 
-            const replaces = replacementTarget(obj, false);
-            if (replaces) {
-                if (content.trim().length === 0) continue;
-                out.push({ content, durability, operation: 'replace', replaces });
-                continue;
+            if (obj.operation === undefined || obj.operation === null || obj.operation === '' || obj.operation === 'add') {
+                const replaces = replacementTarget(obj, false);
+                if (replaces) {
+                    if (content.trim().length === 0) continue;
+                    out.push({ content, durability, operation: 'replace', replaces });
+                    continue;
+                }
             }
 
             out.push({ content, durability, operation: 'add' });
@@ -294,6 +296,11 @@ export async function applyMemoryOperations(opts: ApplyMemoryOperationsOptions):
                 if (target) {
                     deleted.push(target);
                     console.log(`[Memory] Deleted replaced memory: "${target.content.substring(0, 50)}..."`);
+                }
+            }
+            if (result.skipped && result.deletedIds.length === 0) {
+                for (const target of targets) {
+                    preservedIds.add(target.id);
                 }
             }
         } catch (error) {

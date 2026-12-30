@@ -537,7 +537,7 @@ func parseMemoryResponse(text string) []memoryOp {
 					op.operation = "replace"
 					op.replaces = replaces
 				}
-			default:
+			case nil, "", "add":
 				if replaces := replacementTarget(m, false); replaces != "" {
 					if jsonx.TrimJS(content) == "" {
 						continue
@@ -882,10 +882,9 @@ func memoryAnchors(msgs []TurnMessage) []any {
 var objectSpan = lazyre.New(`\{[\s\S]*\}`)
 
 type dedupDecision struct {
-	emb          *nodebridge.MemoryEmbedding
-	isDuplicate  bool
-	dupID        string
-	survivingIDs []string
+	emb         *nodebridge.MemoryEmbedding
+	isDuplicate bool
+	dupID       string
 }
 
 func (r *memoryRun) checkAddDedup(ctx context.Context, trimmed string, meta *jsonx.Object, exclude map[string]struct{}) (dedupDecision, error) {
@@ -911,14 +910,12 @@ func (r *memoryRun) checkAddDedup(ctx context.Context, trimmed string, meta *jso
 		return dec, nil
 	}
 	lines := make([]string, len(candidates))
-	dec.survivingIDs = make([]string, len(candidates))
 	for i, m := range candidates {
 		tag, err := durabilityTag(m)
 		if err != nil {
 			return dedupDecision{}, err
 		}
 		lines[i] = strconv.Itoa(i+1) + ". " + tag + " " + m.content + " " + memoryTemporalContext(m)
-		dec.survivingIDs[i] = m.id
 	}
 	self := &sleepMemory{createdAt: dbrow.Now(), metadata: meta}
 	prompt := memoryTimeRules + "\n\nNew memory to add: \"" + trimmed + "\" " + memoryTemporalContext(self) + "\n\nExisting memories in the database:\n" + strings.Join(lines, "\n") + dedupTail
@@ -994,29 +991,32 @@ func (r *memoryRun) replaceOp(ctx context.Context, op memoryOp, anchors []any) e
 		r.markPreserved(targets)
 		return err
 	}
+	if dec.isDuplicate && dec.dupID == "" {
+		log.Print("[Memory] Ambiguous duplicate verdict without valid duplicateOf; aborting replacement to preserve existing memory")
+		r.markPreserved(targets)
+		return nil
+	}
 	var row *jsonx.Object
 	var removed []extracted
+	var aborted bool
 	var why error
 	err = writeTx(ctx, r.db, func(tx *sql.Tx) (err error) {
 		defer func() { why = err }()
 		row = nil
 		removed = removed[:0]
+		aborted = false
 		skipInsert := false
 		if dec.isDuplicate {
-			checkIDs := dec.survivingIDs
-			if dec.dupID != "" {
-				checkIDs = []string{dec.dupID}
+			exists, err := memoryExistsTx(tx, dec.dupID)
+			if err != nil {
+				return err
 			}
-			for _, id := range checkIDs {
-				exists, err := memoryExistsTx(tx, id)
-				if err != nil {
-					return err
-				}
-				if exists {
-					skipInsert = true
-					break
-				}
+			if !exists {
+				log.Printf("[Memory] Duplicate target %s no longer exists; aborting replacement to preserve existing memory", dec.dupID)
+				aborted = true
+				return nil
 			}
+			skipInsert = true
 		}
 		if !skipInsert {
 			if r.botID != "" {
@@ -1041,6 +1041,10 @@ func (r *memoryRun) replaceOp(ctx context.Context, op memoryOp, anchors []any) e
 	if err != nil {
 		r.markPreserved(targets)
 		return cmp.Or(why, err)
+	}
+	if aborted {
+		r.markPreserved(targets)
+		return nil
 	}
 	if row != nil {
 		id, _ := row.Val("id").(string)

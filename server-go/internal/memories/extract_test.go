@@ -23,9 +23,12 @@ func TestParseMemoryResponse(t *testing.T) {
 			{content: "old job", durability: "permanent", operation: "delete"},
 			{content: "x", durability: "permanent", operation: "add"},
 		}},
-		{`[{"operation": "replace", "replaces": "violet folders", "content": "I prefer green folders.", "durability": "permanent"}, {"operation": "add", "replaces": "old desk", "content": "new desk", "durability": "temporary"}, {"operation": "replace", "oldContent": "old city", "content": "new city"}, {"operation": "replace", "content": "just add"}, {"operation": "replace", "replaces": "keep me", "content": "   "}, {"operation": "replace", "replaces": "keep me", "content": "NO_MEMORY"}]`, []memoryOp{
+		{`[{"operation": "replace", "replaces": "violet folders", "content": "I prefer green folders.", "durability": "permanent"}, {"operation": "add", "replaces": "old desk", "content": "new desk", "durability": "temporary"}, {"replaces": "old lamp", "content": "new lamp"}, {"operation": "", "replaces": "old mug", "content": "new mug"}, {"operation": "skip", "replaces": "violet folders", "content": "green folders"}, {"operation": "replace", "oldContent": "old city", "content": "new city"}, {"operation": "replace", "content": "just add"}, {"operation": "replace", "replaces": "keep me", "content": "   "}, {"operation": "replace", "replaces": "keep me", "content": "NO_MEMORY"}]`, []memoryOp{
 			{content: "I prefer green folders.", durability: "permanent", operation: "replace", replaces: "violet folders"},
 			{content: "new desk", durability: "temporary", operation: "replace", replaces: "old desk"},
+			{content: "new lamp", durability: "permanent", operation: "replace", replaces: "old lamp"},
+			{content: "new mug", durability: "permanent", operation: "replace", replaces: "old mug"},
+			{content: "green folders", durability: "permanent", operation: "add"},
 			{content: "new city", durability: "permanent", operation: "replace", replaces: "old city"},
 			{content: "just add", durability: "permanent", operation: "add"},
 		}},

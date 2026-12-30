@@ -745,7 +745,6 @@ export class MemoryService {
         skipped: boolean;
         reason?: string;
         duplicateOf?: { id: string; content: string; score: number };
-        survivingCandidateIds: string[];
     }> {
         const excludeSet = new Set(options?.excludeIds ?? []);
         const candidateLimit = options?.candidateLimit ?? 5;
@@ -757,7 +756,7 @@ export class MemoryService {
         const candidates = rawCandidates.filter(m => !excludeSet.has(m.id)).slice(0, candidateLimit);
 
         if (candidates.length === 0) {
-            return { skipped: false, survivingCandidateIds: [] };
+            return { skipped: false };
         }
 
         console.log(`[Memory] Dedup: ${candidates.length} similar candidate(s)`);
@@ -791,8 +790,6 @@ Respond with ONLY a JSON object:
 
 Prefer keeping the store clean: when the new memory adds no genuinely new information, mark it a duplicate.`;
 
-        const survivingCandidateIds = candidates.map(c => c.id);
-
         try {
             const dedupResult = await generateText({
                 model: llmModel,
@@ -805,15 +802,14 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                 try {
                     const parsed = JSON.parse(jsonMatch[0]) as { isDuplicate?: boolean; reason?: string; duplicateOf?: number };
                     if (parsed.isDuplicate === true) {
-                        const idx = typeof parsed.duplicateOf === 'number' ? parsed.duplicateOf - 1 : -1;
-                        const dup = idx >= 0 ? candidates[idx] : undefined;
+                        const idx = typeof parsed.duplicateOf === 'number' && Number.isInteger(parsed.duplicateOf) ? parsed.duplicateOf - 1 : -1;
+                        const dup = idx >= 0 && idx < candidates.length ? candidates[idx] : undefined;
                         const reason = parsed.reason || (dup ? `duplicate of #${idx + 1}` : 'LLM marked as duplicate');
                         console.log(`[Memory] Skipping duplicate — ${reason}`);
                         return {
                             skipped: true,
                             reason,
                             duplicateOf: dup ? { id: dup.id, content: dup.content, score: dup.score } : undefined,
-                            survivingCandidateIds,
                         };
                     }
                 } catch {
@@ -824,7 +820,7 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
             console.error('[Memory] Dedup LLM call failed, proceeding with add:', err);
         }
 
-        return { skipped: false, survivingCandidateIds };
+        return { skipped: false };
     }
 
     // Two-stage dedup-aware insert. Stage 1 vector-searches for similar memories;
@@ -884,17 +880,31 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
             excludeIds: [...new Set([...(options?.excludeIds ?? []), ...uniqueReplaceIds])],
         });
 
+        if (dedup.skipped && !dedup.duplicateOf) {
+            console.warn('[Memory] Ambiguous duplicate verdict without valid duplicateOf; aborting replacement to preserve existing memory');
+            return {
+                memory: null,
+                skipped: true,
+                deletedIds: [],
+                reason: dedup.reason,
+            };
+        }
+
         const tx = this.sqlite.transaction((): ReplaceMemoryWithDedupResult => {
             let skipInsert = false;
             if (dedup.skipped) {
-                const checkIds = dedup.duplicateOf ? [dedup.duplicateOf.id] : dedup.survivingCandidateIds;
-                const existsStmt = this.sqlite!.prepare('SELECT 1 FROM memories WHERE id = ? LIMIT 1');
-                for (const id of checkIds) {
-                    if (existsStmt.get(id) !== undefined) {
-                        skipInsert = true;
-                        break;
-                    }
+                const dupId = dedup.duplicateOf!.id;
+                const dupExists = this.sqlite!.prepare('SELECT 1 FROM memories WHERE id = ? LIMIT 1').get(dupId) !== undefined;
+                if (!dupExists) {
+                    console.warn(`[Memory] Duplicate target ${dupId} no longer exists; aborting replacement to preserve existing memory`);
+                    return {
+                        memory: null,
+                        skipped: true,
+                        deletedIds: [],
+                        reason: dedup.reason,
+                    };
                 }
+                skipInsert = true;
             }
 
             const memory = skipInsert ? null : this.insertMemorySync(trimmed, embedding, options);

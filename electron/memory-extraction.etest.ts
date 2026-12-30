@@ -176,4 +176,71 @@ describe('memory extraction replacement atomicity (real SQLite)', () => {
         expect(res.deleted).toEqual([{ id: old.id, content: 'I prefer violet folders.' }]);
         expect(service.getAllMemories().map(m => m.content)).toEqual(['I prefer green folders.']);
     });
+
+    it.each([
+        ['missing duplicateOf', '{"isDuplicate":true}'],
+        ['out-of-range duplicateOf', '{"isDuplicate":true,"duplicateOf":2}'],
+        ['non-positive duplicateOf', '{"isDuplicate":true,"duplicateOf":0}'],
+    ])('aborts replacement and preserves old memory on ambiguous duplicate verdict (%s)', async (_label, dedupReply) => {
+        const { service, sqlite } = await open();
+        const old = await service.addMemory('I prefer violet folders.', folderVec, { metadata: { durability: 'permanent' } });
+        // Unrelated surviving candidate with cosine similarity 0.8: ranked #2
+        // behind old for delete search and still above 0.3 for dedup.
+        await service.addMemory('I prefer dot-grid notebooks.', [0.8, 0.6, 0, 0], { metadata: { durability: 'permanent' } });
+        mockGenerateText.mockResolvedValueOnce({ text: '[1]' }).mockResolvedValueOnce({ text: dedupReply });
+
+        const ops = parseMemoryResponse(
+            JSON.stringify([{ operation: 'replace', replaces: 'violet folders', content: 'I prefer green folders.', durability: 'permanent' }])
+        );
+        const res = await applyMemoryOperations({
+            operations: ops,
+            memoryService: service,
+            aiModel: dummyModel,
+            embeddingProvider: dummyProvider,
+        });
+
+        expect(res.errors).toEqual([]);
+        expect(res.created).toEqual([]);
+        expect(res.deleted).toEqual([]);
+        expect([...res.preservedIds]).toEqual([old.id]);
+        expect(
+            service
+                .getAllMemories()
+                .map(m => m.content)
+                .sort()
+        ).toEqual(['I prefer dot-grid notebooks.', 'I prefer violet folders.']);
+        expect((sqlite.prepare('SELECT COUNT(*) as c FROM memory_embeddings').get() as { c: number }).c).toBe(2);
+        expect((sqlite.prepare('SELECT COUNT(*) as c FROM memory_embeddings WHERE memory_id = ?').get(old.id) as { c: number }).c).toBe(1);
+        expect(service.countArchive()).toBe(0);
+    });
+
+    it('aborts replacement and preserves old memory if the duplicateOf target disappears before commit', async () => {
+        const { service, sqlite } = await open();
+        const old = await service.addMemory('I prefer violet folders.', folderVec, { metadata: { durability: 'permanent' } });
+        const existingGreen = await service.addMemory('I prefer green folders.', [0.8, 0.6, 0, 0], {
+            metadata: { durability: 'permanent' },
+        });
+        mockGenerateText.mockResolvedValueOnce({ text: '[1]' }).mockImplementationOnce(async () => {
+            service.deleteMemory(existingGreen.id);
+            return { text: '{"isDuplicate":true,"duplicateOf":1,"reason":"already stored"}' };
+        });
+
+        const ops = parseMemoryResponse(
+            JSON.stringify([{ operation: 'replace', replaces: 'violet folders', content: 'I prefer green folders.', durability: 'permanent' }])
+        );
+        const res = await applyMemoryOperations({
+            operations: ops,
+            memoryService: service,
+            aiModel: dummyModel,
+            embeddingProvider: dummyProvider,
+        });
+
+        expect(res.errors).toEqual([]);
+        expect(res.created).toEqual([]);
+        expect(res.deleted).toEqual([]);
+        expect([...res.preservedIds]).toEqual([old.id]);
+        expect(service.getAllMemories().map(m => m.content)).toEqual(['I prefer violet folders.']);
+        expect((sqlite.prepare('SELECT COUNT(*) as c FROM memory_embeddings WHERE memory_id = ?').get(old.id) as { c: number }).c).toBe(1);
+        expect(service.countArchive()).toBe(0);
+    });
 });
