@@ -2331,3 +2331,30 @@ func TestConcurrentOppositeAttaches(t *testing.T) {
 		t.Fatal("rejected attach changed the hierarchy")
 	}
 }
+
+func TestHandoffFromSSHRemotePaneForwardsWorkspaceAndCwd(t *testing.T) {
+	r := newRig(t)
+	r.f.panes = append(r.f.panes, Pane{
+		ID:          "hc:box/t1",
+		WorkspaceID: "hc:sp1",
+		Agent:       "agy",
+		AgentStatus: "idle",
+		TurnTitle:   "Remote Worktree",
+		Cwd:         "/data2/xxx/alma/worktrees/project/xxx",
+	})
+	must(r.svc.Handoff(r.ctx, obj(t, `{"from":"herdr:hc:box/t1","to":{"agent":"codex"},"note":"continue on remote worktree"}`)))
+	if len(r.f.sentRemote) != 0 {
+		t.Fatalf("SSH remote pane handoff should use local hub, got remote calls: %v", r.f.sentRemote)
+	}
+	starts := r.f.starts()
+	if len(starts) != 1 {
+		t.Fatalf("expected 1 local herdr start, got %d", len(starts))
+	}
+	s0 := starts[0]
+	if s0.Val("cwd") != "/data2/xxx/alma/worktrees/project/xxx" || s0.Val("caller_workspace") != "hc:sp1" {
+		t.Fatalf("unexpected SSH remote handoff body: %s", jsonx.MarshalString(s0))
+	}
+	if s0.Has("new_workspace") {
+		t.Fatalf("unexpected new_workspace on SSH remote handoff: %s", jsonx.MarshalString(s0))
+	}
+}

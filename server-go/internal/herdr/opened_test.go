@@ -135,3 +135,117 @@ func TestTaskCwdInWsl(t *testing.T) {
 		t.Fatalf("workspace.create %s (%s)", created, js(got))
 	}
 }
+
+// Handing off a chat in an SSH remote workspace (and its remote worktree) must
+// not reject the remote cwd against this computer's filesystem or rewrite it
+// through local ~ / WSL path helpers (GitHub: #1371, @sourceag).
+func TestTaskRemoteMachineWorkspace(t *testing.T) {
+	oldHome, oldHost, oldDir := lookupHome, hostDir, isDir
+	defer func() {
+		lookupHome, hostDir, isDir = oldHome, oldHost, oldDir
+	}()
+	lookupHome = func() (string, bool) { return "/Users/mac", true }
+	hostDir = func(p string) string {
+		// Simulate a Windows host where WSL path probing would rewrite POSIX paths.
+		if strings.HasPrefix(p, "/") {
+			return `\\wsl.localhost\Ubuntu` + strings.ReplaceAll(p, "/", `\`)
+		}
+		return ""
+	}
+	isDir = func(string) bool { return false }
+
+	snap := `{
+		"workspaces": [
+			{"workspace_id": "hc:local1", "label": "local-proj", "folder": "/home/dev/project"},
+			{"workspace_id": "hc:sp1", "label": "project", "folder": "/data2/xxx/project", "machine": "box"},
+			{"workspace_id": "hc:remote-same", "label": "remote-proj", "folder": "/home/dev/project", "machine": "box"}
+		],
+		"tabs": [
+			{"tab_id": "hc:tb1", "workspace_id": "hc:local1", "number": 1},
+			{"tab_id": "hc:tb2", "workspace_id": "hc:sp1", "number": 1},
+			{"tab_id": "hc:tb3", "workspace_id": "hc:sp1", "number": 2},
+			{"tab_id": "hc:tb4", "workspace_id": "hc:remote-same", "number": 1}
+		],
+		"panes": [
+			{"pane_id": "hc:t0", "tab_id": "hc:tb1", "workspace_id": "hc:local1", "agent": "claude", "agent_status": "idle", "cwd": "/home/dev/project"},
+			{"pane_id": "hc:box/t1", "tab_id": "hc:tb2", "workspace_id": "hc:sp1", "agent": "agy", "agent_status": "idle", "cwd": "/data2/xxx/alma/worktrees/project/xxx"},
+			{"pane_id": "hc:box/t2", "tab_id": "hc:tb3", "workspace_id": "hc:sp1", "agent": "agy", "agent_status": "idle", "cwd": "/data2/custom-wt/feat-a"},
+			{"pane_id": "hc:box/t3", "tab_id": "hc:tb4", "workspace_id": "hc:remote-same", "agent": "agy", "agent_status": "idle", "cwd": "/home/dev/project"}
+		]
+	}`
+	_, reg, _, tabCreates, wsCreates := setupPlanBHub(t, snap)
+
+	// 1. Remote managed worktree handoff with caller_workspace folds into hc:sp1
+	// and forwards the remote POSIX cwd untouched.
+	got := routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/data2/xxx/alma/worktrees/project/xxx","caller_workspace":"hc:sp1","agent":"codex","text":"handoff"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("remote worktree handoff failed: %s", js(got))
+	}
+	if len(*wsCreates) != 0 || len(*tabCreates) != 1 {
+		t.Fatalf("expected 1 tab.create and 0 workspace.create, got tabs=%v ws=%v", *tabCreates, *wsCreates)
+	}
+	if want := `{"workspace_id":"hc:sp1","focus":false,"cwd":"/data2/xxx/alma/worktrees/project/xxx"}`; (*tabCreates)[0] != want {
+		t.Fatalf("tab.create[0] = %s, want %s", (*tabCreates)[0], want)
+	}
+
+	// 2. Remote custom worktree outside /alma/worktrees/ folds into hc:sp1 via
+	// matching remote pane cwd (both with and without caller_workspace).
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/data2/custom-wt/feat-a","caller_workspace":"hc:sp1","agent":"claude","text":"handoff"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("remote custom worktree with caller_workspace failed: %s", js(got))
+	}
+	if want := `{"workspace_id":"hc:sp1","focus":false,"cwd":"/data2/custom-wt/feat-a"}`; (*tabCreates)[1] != want {
+		t.Fatalf("tab.create[1] = %s, want %s", (*tabCreates)[1], want)
+	}
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/data2/custom-wt/feat-a","agent":"claude","text":"direct"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("remote custom worktree direct match failed: %s", js(got))
+	}
+	if want := `{"workspace_id":"hc:sp1","focus":false,"cwd":"/data2/custom-wt/feat-a"}`; (*tabCreates)[2] != want {
+		t.Fatalf("tab.create[2] = %s, want %s", (*tabCreates)[2], want)
+	}
+
+	// 3. Explicit remote workspace keeps ~/ paths unexpanded for remote resolution.
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"workspace":"hc:sp1","cwd":"~/repo","agent":"claude","text":"go"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("explicit remote workspace with ~ cwd failed: %s", js(got))
+	}
+	if want := `{"workspace_id":"hc:sp1","focus":false,"cwd":"~/repo"}`; (*tabCreates)[3] != want {
+		t.Fatalf("tab.create[3] = %s, want %s", (*tabCreates)[3], want)
+	}
+
+	// 4. Direct match under remote workspace folder skips local isDir.
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/data2/xxx/project/sub","agent":"claude","text":"go"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("remote workspace subdir failed: %s", js(got))
+	}
+	if want := `{"workspace_id":"hc:sp1","focus":false,"cwd":"/data2/xxx/project/sub"}`; (*tabCreates)[4] != want {
+		t.Fatalf("tab.create[4] = %s, want %s", (*tabCreates)[4], want)
+	}
+
+	// 5. Same path open locally and remotely stays on caller's remote workspace.
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/home/dev/project","caller_workspace":"hc:remote-same","agent":"codex","text":"handoff"}`, 200)
+	if got.Val("error") != nil {
+		t.Fatalf("same-path remote handoff failed: %s", js(got))
+	}
+	if want := `{"workspace_id":"hc:remote-same","focus":false,"cwd":"/home/dev/project"}`; (*tabCreates)[5] != want {
+		t.Fatalf("tab.create[5] = %s, want %s", (*tabCreates)[5], want)
+	}
+
+	// 6. Missing local folders are still rejected, even when targeting a local workspace.
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"workspace":"hc:local1","cwd":"/Users/mac/does-not-exist","agent":"claude","text":"go"}`, 200)
+	wantJSON(t, got, `{"error":{"code":"not_found","message":"there is no folder /Users/mac/does-not-exist here"}}`)
+	got = routetest.Obj(t, reg, "POST", "/api/herdr/task",
+		`{"cwd":"/data2/does-not-exist","agent":"claude","text":"go"}`, 200)
+	wantJSON(t, got, `{"error":{"code":"not_found","message":"there is no folder /data2/does-not-exist here"}}`)
+	if len(*wsCreates) != 0 || len(*tabCreates) != 6 {
+		t.Fatalf("missing local folders must not open tabs/workspaces: tabs=%v ws=%v", *tabCreates, *wsCreates)
+	}
+}

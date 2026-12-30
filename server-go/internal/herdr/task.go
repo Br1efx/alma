@@ -29,7 +29,7 @@ import (
 )
 
 type snapWorkspace struct {
-	id, label, folder, checkout, repoRoot string
+	id, label, folder, checkout, repoRoot, machine string
 }
 
 type snapTab struct {
@@ -111,11 +111,12 @@ func parseSnap(v any) (*herdrSnap, bool) {
 	}
 	for _, w := range wss {
 		var x snapWorkspace
-		var ok, okL, okF bool
+		var ok, okL, okF, okM bool
 		x.id, ok = reqStr(w, "workspace_id")
 		x.label, okL = optStr(w, "label")
 		x.folder, okF = optStr(w, "folder")
-		if !ok || !okL || !okF || slashesOnly(x.folder) {
+		x.machine, okM = optStr(w, "machine")
+		if !ok || !okL || !okF || !okM || slashesOnly(x.folder) {
 			return nil, false
 		}
 		switch wt := w.Val("worktree").(type) {
@@ -196,8 +197,8 @@ type chatSummary struct {
 }
 
 type workspaceSummary struct {
-	id, label, folder string // folder "" is null
-	chats             []chatSummary
+	id, label, folder, machine string // folder "" is null; machine "" is this computer
+	chats                      []chatSummary
 }
 
 func nullable(s string) any {
@@ -283,7 +284,7 @@ func listWorkspaces(s *herdrSnap) []workspaceSummary {
 	}
 	out := []workspaceSummary{}
 	for _, ws := range s.workspaces {
-		w := workspaceSummary{id: ws.id, label: ws.label, folder: folderOf(ws, s.panes), chats: []chatSummary{}}
+		w := workspaceSummary{id: ws.id, label: ws.label, folder: folderOf(ws, s.panes), machine: ws.machine, chats: []chatSummary{}}
 		if w.label == "" {
 			w.label = ws.id
 		}
@@ -479,6 +480,9 @@ func isTempOrWorktreeDir(cwd string, isWorktree bool) bool {
 	}
 	if cwd == "" {
 		return false
+	}
+	if isManagedWorktreePath(cwd) {
+		return true
 	}
 	raw := trimSlash(cwd)
 	candidates := []string{raw}
@@ -1113,6 +1117,50 @@ func (h *hubSession) startAgent(pane, agent string, args []string) (string, erro
 	return "", nil
 }
 
+// workspaceMachine reports the non-WSL remote machine name a workspace runs on
+// ("" for local or WSL workspaces).
+func (h *hubSession) workspaceMachine(ws *workspaceSummary) string {
+	if ws == nil {
+		return ""
+	}
+	if ws.machine != "" {
+		return ws.machine
+	}
+	if h.s != nil && h.s.Runtime != nil && h.s.Runtime.Router != nil {
+		for _, c := range ws.chats {
+			if addr := h.s.Runtime.Router.elsewhere(c.pane); addr != "" {
+				return MachineOf(addr)
+			}
+		}
+	}
+	return ""
+}
+
+// workspaceHoldsDir reports whether dir equals or lives inside folder
+// (ignoring home and / as parents, matching findWorkspace).
+func workspaceHoldsDir(dir, folder, homeTrim string) bool {
+	if dir == "" || folder == "" {
+		return false
+	}
+	q := parseNormWorkspacePath(dir)
+	w := parseNormWorkspacePath(folder)
+	return sameWorkspaceFolder(q, w) || holdingWorkspaceFolderLen(q, w, homeTrim) >= 0
+}
+
+// workspaceHasPaneCwd reports whether any pane in ws has a cwd equal to or
+// holding dir (for remote worktrees whose .git cannot be inspected locally).
+func workspaceHasPaneCwd(ws *workspaceSummary, dir, homeTrim string) bool {
+	if ws == nil || dir == "" {
+		return false
+	}
+	for _, c := range ws.chats {
+		if workspaceHoldsDir(dir, c.cwd, homeTrim) {
+			return true
+		}
+	}
+	return false
+}
+
 // taskSleep is task's deps.sleep: a kick, then the wait.
 func (h *hubSession) taskSleep(ms int) {
 	h.kick()
@@ -1184,9 +1232,16 @@ func (h *hubSession) sendTask(req taskRequest) (*taskResult, error) {
 		return res, nil
 	}
 
-	// `~/code` from a caller on another computer (alma herdr --computer)
-	// is this computer's home; herdr takes no ~.
-	if tildeRe.MatchString(req.cwd) {
+	if req.workspace == "" && req.cwd == "" {
+		return nil, rpcErr("bad_request", "say where: --pane, --workspace or --cwd")
+	}
+
+	// Expand ~ against this computer's home only for local targets; remote SSH
+	// workspaces resolve ~ on the remote machine (openShellOn -> farFolder).
+	expandLocalCwd := func(cwd string) (string, bool) {
+		if !tildeRe.MatchString(cwd) {
+			return cwd, true
+		}
 		home, _ := lookupHome()
 		if home == "" {
 			home = os.Getenv("USERPROFILE")
@@ -1195,17 +1250,25 @@ func (h *hubSession) sendTask(req taskRequest) (*taskResult, error) {
 			home = "~"
 		}
 		if strings.Contains(home, "$") {
-			return nil, errHubDefer // a replacement pattern
+			return "", false // a replacement pattern
 		}
-		req.cwd = home + req.cwd[1:]
+		return home + cwd[1:], true
 	}
-	// herdr's shell cannot start in a folder that is not there, and says only
-	// `cannot start "/bin/zsh": No such file or directory` (a handoff from
-	// another computer, with that computer's folder).
-	// A folder in WSL on Windows is named the Linux way, from a pane there
-	// or from a Mac handing a chat over to it (Discord: -。-).
-	if req.cwd != "" && !req.asleep && !isDir(hereDir(req.cwd)) {
-		return nil, rpcErr("not_found", "there is no folder "+trimSlash(req.cwd)+" here")
+
+	callerWsSummary := func() (*workspaceSummary, bool) {
+		callerWs := req.callerWorkspace
+		if callerWs == "" && req.callerPane != "" {
+			for j := range snap.panes {
+				if snap.panes[j].id == req.callerPane {
+					callerWs = snap.panes[j].workspace
+					break
+				}
+			}
+		}
+		if callerWs == "" {
+			return nil, true
+		}
+		return findWorkspace(all, callerWs)
 	}
 
 	var ws *workspaceSummary
@@ -1214,25 +1277,41 @@ func (h *hubSession) sendTask(req taskRequest) (*taskResult, error) {
 		if !ok {
 			return nil, errHubDefer
 		}
-		if ws == nil {
-			if req.cwd == "" {
-				return nil, rpcErr("not_found", "no herdr workspace matches \""+req.workspace+"\"; run `alma herdr workspaces`, or pass --cwd <folder> --new-workspace to create one")
-			}
-			if !req.newWorkspace {
-				return nil, rpcErr("not_found", "no open herdr workspace matches \""+req.workspace+"\"; run `alma herdr workspaces` to see open workspaces, or pass --new-workspace to create a new workspace")
-			}
+	} else {
+		// Resolve a local-expanded copy for local workspace/worktree matching
+		// without mutating req.cwd yet (in case a remote workspace matches).
+		localCwd, expandedOK := expandLocalCwd(req.cwd)
+		matchCwd := req.cwd
+		if expandedOK {
+			matchCwd = localCwd
 		}
-	} else if req.cwd != "" {
-		// Step A: direct match (including symlink-canonical fallback in findWorkspace).
-		ws, ok = findWorkspace(all, req.cwd)
+		cws, ok := callerWsSummary()
 		if !ok {
 			return nil, errHubDefer
 		}
+		home, hasHome := lookupHome()
+		if !hasHome {
+			home = "~"
+		}
+		homeTrim := trimSlash(strings.ReplaceAll(home, `\`, "/"))
+
+		// Step A: direct match (including symlink-canonical fallback in findWorkspace).
+		ws, ok = findWorkspace(all, matchCwd)
+		if !ok {
+			return nil, errHubDefer
+		}
+		// If caller's workspace is on a different machine and also matches
+		// req.cwd (e.g. identical paths on two machines), stay on caller's machine.
+		if ws != nil && cws != nil && ws.id != cws.id && h.workspaceMachine(ws) != h.workspaceMachine(cws) {
+			if workspaceHoldsDir(req.cwd, cws.folder, homeTrim) || (h.workspaceMachine(cws) != "" && workspaceHasPaneCwd(cws, req.cwd, homeTrim)) {
+				ws = cws
+			}
+		}
 		// Step B: git worktree -> main repository checkout workspace.
 		var isWorktree bool
-		if ws == nil {
+		if ws == nil && expandedOK {
 			var mainRoot string
-			mainRoot, isWorktree = worktreeMainRoot(req.cwd)
+			mainRoot, isWorktree = worktreeMainRoot(localCwd)
 			if mainRoot != "" {
 				ws, ok = findWorkspace(all, mainRoot)
 				if !ok {
@@ -1241,29 +1320,62 @@ func (h *hubSession) sendTask(req taskRequest) (*taskResult, error) {
 			}
 		}
 		// Step C: temp or worktree dir -> caller's workspace (if open).
-		if ws == nil && isTempOrWorktreeDir(req.cwd, isWorktree) {
-			callerWs := req.callerWorkspace
-			if callerWs == "" && req.callerPane != "" {
-				for j := range snap.panes {
-					if snap.panes[j].id == req.callerPane {
-						callerWs = snap.panes[j].workspace
-						break
-					}
-				}
-			}
-			if callerWs != "" {
-				ws, ok = findWorkspace(all, callerWs)
-				if !ok {
-					return nil, errHubDefer
-				}
+		// For a remote workspace whose worktree .git lives on the remote host,
+		// also fold when one of its panes is already in req.cwd.
+		if ws == nil && cws != nil {
+			if (expandedOK && isTempOrWorktreeDir(localCwd, isWorktree)) ||
+				(h.workspaceMachine(cws) != "" && (isTempOrWorktreeDir(req.cwd, false) || workspaceHasPaneCwd(cws, req.cwd, homeTrim))) {
+				ws = cws
 			}
 		}
-		// Step D: refuse implicit workspace creation unless explicitly requested.
-		if ws == nil && !req.newWorkspace {
+		// Step C2: remote pane cwd fallback when no caller workspace was given
+		// (e.g. targeting a remote worktree directory directly).
+		if ws == nil {
+			var remoteMatches []*workspaceSummary
+			for i := range all {
+				if h.workspaceMachine(&all[i]) != "" && workspaceHasPaneCwd(&all[i], req.cwd, homeTrim) {
+					remoteMatches = append(remoteMatches, &all[i])
+				}
+			}
+			if len(remoteMatches) == 1 {
+				ws = remoteMatches[0]
+			}
+		}
+	}
+
+	remoteMachine := h.workspaceMachine(ws)
+	if remoteMachine == "" {
+		// `~/code` from a caller on another computer (alma herdr --computer)
+		// is this computer's home; herdr takes no ~.
+		if req.cwd != "" {
+			expanded, expandedOK := expandLocalCwd(req.cwd)
+			if !expandedOK {
+				return nil, errHubDefer // a replacement pattern
+			}
+			req.cwd = expanded
+		}
+		// herdr's shell cannot start in a folder that is not there, and says only
+		// `cannot start "/bin/zsh": No such file or directory` (a handoff from
+		// another computer, with that computer's folder).
+		// A folder in WSL on Windows is named the Linux way, from a pane there
+		// or from a Mac handing a chat over to it (Discord: -。-).
+		if req.cwd != "" && !req.asleep && !isDir(hereDir(req.cwd)) {
+			return nil, rpcErr("not_found", "there is no folder "+trimSlash(req.cwd)+" here")
+		}
+	}
+
+	if ws == nil {
+		if req.workspace != "" {
+			if req.cwd == "" {
+				return nil, rpcErr("not_found", "no herdr workspace matches \""+req.workspace+"\"; run `alma herdr workspaces`, or pass --cwd <folder> --new-workspace to create one")
+			}
+			if !req.newWorkspace {
+				return nil, rpcErr("not_found", "no open herdr workspace matches \""+req.workspace+"\"; run `alma herdr workspaces` to see open workspaces, or pass --new-workspace to create a new workspace")
+			}
+		} else if !req.newWorkspace {
+			// Step D: refuse implicit workspace creation unless explicitly requested.
 			return nil, rpcErr("not_found", "no open herdr workspace matches \""+trimSlash(req.cwd)+"\"; run `alma herdr workspaces` and pass --workspace <name|id> to open a tab in an existing workspace, or pass --new-workspace to create a new workspace")
 		}
-	} else {
-		return nil, rpcErr("bad_request", "say where: --pane, --workspace or --cwd")
 	}
 
 	var pane, workspaceID, label, branch string
@@ -1288,7 +1400,11 @@ func (h *hubSession) sendTask(req taskRequest) (*taskResult, error) {
 		p.Set("workspace_id", ws.id)
 		p.Set("focus", false)
 		if cwd != nil && *cwd != "" {
-			p.Set("cwd", hereDir(*cwd))
+			if remoteMachine != "" {
+				p.Set("cwd", *cwd)
+			} else {
+				p.Set("cwd", hereDir(*cwd))
+			}
 		}
 		if isCoreID(ws.id) && isCoreID(req.parentPane) {
 			p.Set(CoreParentParam, req.parentPane)
