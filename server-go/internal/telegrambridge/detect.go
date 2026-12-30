@@ -213,9 +213,21 @@ func (b *Bot) processDetection(chatID int64) {
 	if len(pending) == 0 {
 		return
 	}
+	mode := b.groupMode(b.ctx, chatID)
+	mentionOnly := mode == "on_mention" || mode == "silent"
+	silent := mode == "silent"
+	if silent {
+		b.mu.Lock()
+		b.addSkippedLocked(chatID, pending, nowMS())
+		b.mu.Unlock()
+		return
+	}
 	mention := func(t string) bool {
 		t = jsLower(t)
-		return strings.Contains(t, "alma") || botUsername != "" && strings.Contains(t, "@"+jsLower(botUsername))
+		if botUsername != "" && strings.Contains(t, "@"+jsLower(botUsername)) {
+			return true
+		}
+		return !mentionOnly && strings.Contains(t, "alma")
 	}
 	explicitMention := false
 	isReplyToAlma := false
@@ -228,18 +240,23 @@ func (b *Bot) processDetection(chatID int64) {
 	}
 	allText := strings.Join(texts, " ")
 	mentionsOtherBot := otherBotRe.MatchString(allText)
-	mentionsAlma := strings.Contains(allText, "alma") || botUsername != "" && strings.Contains(allText, "@"+jsLower(botUsername))
+	mentionsAlma := (botUsername != "" && strings.Contains(allText, "@"+jsLower(botUsername))) || (!mentionOnly && strings.Contains(allText, "alma"))
 
 	var lastReply float64
-	if l := b.s.ledger(); l != nil {
-		l.mu.Lock()
-		v, ok := l.lastReply[chatID]
-		l.mu.Unlock()
-		if f := jsNum(v, ok); ok && f == f && f != 0 {
-			lastReply = f
+	if !mentionOnly {
+		if l := b.s.ledger(); l != nil {
+			l.mu.Lock()
+			v, ok := l.lastReply[chatID]
+			l.mu.Unlock()
+			if f := jsNum(v, ok); ok && f == f && f != 0 {
+				lastReply = f
+			}
 		}
 	}
-	continueMS := continueWindowMS(groupSettingNum(chatID, "continueSeconds", 120))
+	continueMS := 0.0
+	if !mentionOnly {
+		continueMS = continueWindowMS(groupSettingNum(chatID, "continueSeconds", 120))
+	}
 	isRecent := continueMS > 0 && float64(nowMS())-lastReply < continueMS
 
 	if mentionsOtherBot && !mentionsAlma && !isReplyToAlma {
@@ -271,7 +288,9 @@ func (b *Bot) processDetection(chatID int64) {
 		photos = photos || hasPhoto(p.msg)
 	}
 	var directed bool
-	if photos {
+	if mentionOnly {
+		directed = explicitMention || isReplyToAlma
+	} else if photos {
 		// node is goDecideWithImages; called is false when the call failed
 		// (the batch is then dropped, not tracked as skipped).
 		node := func() (directed, called bool) {

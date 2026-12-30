@@ -155,6 +155,24 @@ func TestRegistryCRUDTemplatesProposalsGroupsAndSpend(t *testing.T) {
 	if len(triggered) != 1 || triggered[0].ID != designer.ID {
 		t.Fatalf("expected designer triggered, got %+v", triggered)
 	}
+	// Default bot (alma) in on_mention must not match bare "alma" substring in ordinary chat.
+	if _, err := reg.JoinGroup(ctx, DefaultBotID, JoinGroupInput{
+		TargetKind: "external_group", Platform: "telegram", TargetID: "-100123", Mode: "on_mention",
+	}); err != nil {
+		t.Fatalf("JoinGroup alma: %v", err)
+	}
+	if bareAlma := reg.ResolveExternalGroupBots(ctx, "telegram", "-100123", "we are talking about alma config", "", 2); len(bareAlma) != 0 {
+		t.Fatalf("expected bare alma not to match default bot in on_mention, got %+v", bareAlma)
+	}
+	// Silent bot must never match even when explicitly mentioned.
+	if _, err := reg.JoinGroup(ctx, created.ID, JoinGroupInput{
+		TargetKind: "external_group", Platform: "telegram", TargetID: "-100123", Mode: "silent",
+	}); err != nil {
+		t.Fatalf("JoinGroup silent: %v", err)
+	}
+	if silentHit := reg.ResolveExternalGroupBots(ctx, "telegram", "-100123", "hey @"+created.Slug+" check this", "", 2); len(silentHit) != 0 {
+		t.Fatalf("expected silent bot not to match mention, got %+v", silentHit)
+	}
 	formatted := FormatExternalBotReply(designer, "Looks clean!")
 	if !strings.HasPrefix(formatted, "[Designer] ") {
 		t.Fatalf("unexpected prefix for face avatar: %q", formatted)

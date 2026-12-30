@@ -431,6 +431,8 @@ export class MessageBridge {
 
         this.bot = new TelegramBot(this.settings.botToken, {
             allowedUserIds: this.settings.allowedUserIds,
+            replyToMentions: this.settings.replyToMentions,
+            ignoreNonMentionMessages: this.settings.ignoreNonMentionMessages,
             onMessage: (chatId, userId, text, username, messageId, voiceFileId, imagePaths, topicId, filePaths) =>
                 this.handleMessage(chatId, userId, text, username, messageId, voiceFileId, imagePaths, topicId, filePaths),
             onCommand: (chatId, userId, command, args) => this.handleCommand(chatId, userId, command, args),
@@ -542,6 +544,8 @@ export class MessageBridge {
         };
         this.bot = new TelegramBot(this.settings.botToken, {
             allowedUserIds: this.settings.allowedUserIds,
+            replyToMentions: this.settings.replyToMentions,
+            ignoreNonMentionMessages: this.settings.ignoreNonMentionMessages,
             onMessage: (chatId, userId, text, username, messageId, voiceFileId, imagePaths, topicId, filePaths) =>
                 forward({
                     op: 'message',

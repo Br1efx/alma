@@ -1663,11 +1663,21 @@ func (r *Registry) ResolveExternalGroupBots(ctx context.Context, platform, chatI
 	if maxCount <= 0 {
 		maxCount = 2
 	}
-	bots := make([]BotProfile, len(entries))
-	for i, e := range entries {
-		bots[i] = e.Bot
+	var customBots, defaultBots []BotProfile
+	for _, e := range entries {
+		if e.Membership.Mode == "silent" {
+			continue
+		}
+		if e.Bot.IsDefault {
+			defaultBots = append(defaultBots, e.Bot)
+		} else {
+			customBots = append(customBots, e.Bot)
+		}
 	}
-	if mentioned := ExtractMentionedBots(text, bots, "", maxCount, true); len(mentioned) > 0 {
+	if mentioned := ExtractMentionedBots(text, customBots, "", maxCount, true); len(mentioned) > 0 {
+		return mentioned
+	}
+	if mentioned := ExtractMentionedBots(text, defaultBots, "", maxCount, false); len(mentioned) > 0 {
 		return mentioned
 	}
 	if replyToSlug != "" {

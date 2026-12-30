@@ -85,11 +85,57 @@ export function continueWindowMs(seconds: unknown): number {
     return Math.max(0, n) * 1000;
 }
 
+export type TelegramGroupMode = 'on_mention' | 'active' | 'silent';
+
+export function normalizeTelegramGroupMode(v: unknown): TelegramGroupMode | null {
+    if (typeof v !== 'string') return null;
+    const s = v.trim().toLowerCase();
+    if (s === 'on_mention' || s === 'active' || s === 'silent') return s;
+    return null;
+}
+
+/**
+ * Resolve the effective participation mode for the default Alma bot in a Telegram group.
+ * Precedence (lowest to highest):
+ * 1. Default ('active')
+ * 2. Channel settings (settings.telegram.ignoreNonMentionMessages / replyToMentions)
+ * 3. group-settings.json defaults (mode / strictMentionOnly)
+ * 4. bot_group_memberships row for the default bot ('alma') on this group
+ * 5. group-settings.json per-group override (groups[chatId].mode / strictMentionOnly)
+ */
+export function resolveTelegramGroupMode(opts: {
+    channelMentionOnly?: boolean;
+    defaultMode?: unknown;
+    defaultStrictMentionOnly?: unknown;
+    membershipMode?: unknown;
+    perGroupMode?: unknown;
+    perGroupStrictMentionOnly?: unknown;
+}): TelegramGroupMode {
+    let mode: TelegramGroupMode = opts.channelMentionOnly ? 'on_mention' : 'active';
+    const defMode = normalizeTelegramGroupMode(opts.defaultMode);
+    if (defMode) mode = defMode;
+    if (typeof opts.defaultStrictMentionOnly === 'boolean') {
+        if (opts.defaultStrictMentionOnly && mode !== 'silent') mode = 'on_mention';
+        else if (!opts.defaultStrictMentionOnly && mode === 'on_mention') mode = 'active';
+    }
+    const memMode = normalizeTelegramGroupMode(opts.membershipMode);
+    if (memMode) mode = memMode;
+    const grpMode = normalizeTelegramGroupMode(opts.perGroupMode);
+    if (grpMode) mode = grpMode;
+    if (typeof opts.perGroupStrictMentionOnly === 'boolean') {
+        if (opts.perGroupStrictMentionOnly && mode !== 'silent') mode = 'on_mention';
+        else if (!opts.perGroupStrictMentionOnly && mode === 'on_mention') mode = 'active';
+    }
+    return mode;
+}
+
 export interface TelegramSettings {
     enabled: boolean;
     botToken: string;
     allowedUserIds?: string[] | string; // If empty, all users allowed
     ownerId?: string; // Owner's Telegram user ID — used for private gossip DMs etc.
+    replyToMentions?: boolean;
+    ignoreNonMentionMessages?: boolean;
 }
 
 interface TelegramUpdate {
@@ -229,6 +275,9 @@ export class TelegramBot {
     private onCallbackQuery?: (callbackQueryId: string, chatId: number, userId: number, data: string, messageId?: number) => void;
     private onExternal?: (m: TelegramExternalMessage) => void;
     private ownerId?: () => string | undefined;
+    private replyToMentions: boolean;
+    private ignoreNonMentionMessages: boolean;
+    private groupModeOverride?: (chatId: number) => TelegramGroupMode | null | undefined;
     /** Learned from the owner's own messages, to spot @mentions of them. */
     private ownerUsername: string | null = null;
 
@@ -236,6 +285,9 @@ export class TelegramBot {
         token: string,
         opts: {
             allowedUserIds?: string[] | string;
+            replyToMentions?: boolean;
+            ignoreNonMentionMessages?: boolean;
+            groupMode?: (chatId: number) => TelegramGroupMode | null | undefined;
             onMessage: (
                 chatId: number,
                 userId: number,
@@ -277,6 +329,9 @@ export class TelegramBot {
         this.onCallbackQuery = opts.onCallbackQuery;
         this.onExternal = opts.onExternal;
         this.ownerId = opts.ownerId;
+        this.replyToMentions = !!opts.replyToMentions;
+        this.ignoreNonMentionMessages = !!opts.ignoreNonMentionMessages;
+        this.groupModeOverride = opts.groupMode;
         this.goBrainId = opts.goBrainId;
         this.goLedger = !!opts.goLedger;
         this.goDetect = this.goLedger && !!opts.goDetect;
@@ -1327,9 +1382,12 @@ export class TelegramBot {
         if (isGroup) {
             const text = msg.text || msg.caption || '';
             const botUsername = this.botUsername;
+            const groupMode = this.resolveGroupMode(chatId);
+            const mentionOnly = groupMode === 'on_mention' || groupMode === 'silent';
+            const silent = groupMode === 'silent';
             const isReplyToBot = msg.reply_to_message?.from?.id === this.botId;
             const isMentioned = botUsername && text.toLowerCase().includes(`@${botUsername.toLowerCase()}`);
-            const isNameMentioned = text.toLowerCase().includes('alma');
+            const isNameMentioned = !mentionOnly && text.toLowerCase().includes('alma');
             // In groups, only treat commands explicitly directed at this bot (e.g. /start@alma_bot or /start)
             // Ignore commands directed at other bots (e.g. /bot bob)
             const isCommand =
@@ -1475,17 +1533,21 @@ export class TelegramBot {
             }
             this.addToGroupHistory(chatId, senderName, (text || '[media]') + groupMediaInfo, false, msg.from.username, msg.from.is_bot, userId, msg.message_id);
 
+            const directForAlma = !silent && Boolean(isReplyToBot || isMentioned || isNameMentioned || isCommand);
+
             // Extract link content from group messages (non-blocking)
-            if (text) {
+            if (text && (!mentionOnly || directForAlma)) {
                 this.extractAndInjectLinkContent(chatId, text).catch(() => {});
             }
 
-            // Debounced emotion analysis (non-blocking)
-            this.debouncedEmotionAnalysis(chatId);
+            if (!mentionOnly) {
+                // Debounced emotion analysis (non-blocking)
+                this.debouncedEmotionAnalysis(chatId);
 
-            // Passive reaction: occasionally react to interesting group messages (non-blocking)
-            if (text && !msg.from.is_bot && msg.message_id) {
-                this.maybePassiveReaction(chatId, msg.message_id, senderName, text, msg.date).catch(() => {});
+                // Passive reaction: occasionally react to interesting group messages (non-blocking)
+                if (text && !msg.from.is_bot && msg.message_id) {
+                    this.maybePassiveReaction(chatId, msg.message_id, senderName, text, msg.date).catch(() => {});
+                }
             }
 
             // Cache avatar + ensure profile exists + enrich with getChatMember (non-blocking)
@@ -1494,7 +1556,7 @@ export class TelegramBot {
             this.cacheUserAvatar(userId, uname).catch(() => {});
             this.enrichUserProfile(chatId, userId).catch(() => {});
 
-            if (!isReplyToBot && !isMentioned && !isNameMentioned && !isCommand) {
+            if (!directForAlma) {
                 // Not for the bot, but maybe for its owner: a reply to them or an @mention of them.
                 if (!fromOwner && !msg.from.is_bot && ownerId && text) {
                     const replyToOwner = String(msg.reply_to_message?.from?.id ?? '') === ownerId;
@@ -1528,6 +1590,13 @@ export class TelegramBot {
                 if (!detectionText && msg.document) detectionText = `[sent a file: ${msg.document.file_name || 'document'}]`;
                 if (!detectionText && (msg as Record<string, unknown>).sticker) detectionText = '[sent a sticker]';
                 if (!detectionText && (msg.voice || msg.audio)) detectionText = '[sent a voice message]';
+                if (mentionOnly) {
+                    if (!this.skippedMessages.has(chatId)) this.skippedMessages.set(chatId, []);
+                    const skipped = this.skippedMessages.get(chatId)!;
+                    skipped.push({ from: senderName, text: detectionText || '[media]', isBot: false, timestamp: Date.now() });
+                    while (skipped.length > 20) skipped.shift();
+                    return;
+                }
                 this.queueForDetection(chatId, senderName, detectionText, msg);
                 return;
             }
@@ -2661,25 +2730,39 @@ export class TelegramBot {
 
         if (pending.length === 0) return;
 
+        const groupMode = this.resolveGroupMode(chatId);
+        const mentionOnly = groupMode === 'on_mention' || groupMode === 'silent';
+        const silent = groupMode === 'silent';
+        if (silent) {
+            for (const p of pending) {
+                if (!this.skippedMessages.has(chatId)) this.skippedMessages.set(chatId, []);
+                const skipped = this.skippedMessages.get(chatId)!;
+                skipped.push({ from: p.senderName, text: p.text, isBot: false, timestamp: Date.now() });
+                while (skipped.length > 20) skipped.shift();
+            }
+            return;
+        }
+
         // Check if any pending message explicitly mentions Alma (skip AI detection — always respond)
         const botUsername = this.botUsername;
         const explicitMention = pending.some(p => {
             const t = (p.text || '').toLowerCase();
-            return t.includes('alma') || (botUsername && t.includes(`@${botUsername.toLowerCase()}`));
+            if (botUsername && t.includes(`@${botUsername.toLowerCase()}`)) return true;
+            return !mentionOnly && t.includes('alma');
         });
 
         // Hard filter: a message that @mentions another bot (Telegram bot usernames end in "bot")
         const allText = pending.map(p => (p.text || '').toLowerCase()).join(' ');
         const mentionsOtherBot = /@[a-z0-9_]*bot\b/.test(allText);
-        const mentionsAlma = allText.includes('alma') || (botUsername && allText.includes(`@${botUsername.toLowerCase()}`));
+        const mentionsAlma = Boolean(botUsername && allText.includes(`@${botUsername.toLowerCase()}`)) || (!mentionOnly && allText.includes('alma'));
         // Check if any message is a reply to Alma's message
         const isReplyToAlma = pending.some(p => p.msg.reply_to_message?.from?.id === this.botId);
 
         // Conversation continuity: if Alma replied in this group very recently
-        // (continueSeconds, default 120; 0 turns it off), treat follow-up messages
-        // as likely still directed at Alma
-        const lastReply = (await this.ledgerView(chatId)).lastReply.get(chatId) || 0;
-        const continueMs = continueWindowMs(this.loadGroupSettings(chatId).continueSeconds);
+        // (continueSeconds, default 120; 0 turns it off; disabled in on_mention),
+        // treat follow-up messages as likely still directed at Alma
+        const lastReply = mentionOnly ? 0 : (await this.ledgerView(chatId)).lastReply.get(chatId) || 0;
+        const continueMs = mentionOnly ? 0 : continueWindowMs(this.loadGroupSettings(chatId).continueSeconds);
         const isRecentConversation = continueMs > 0 && Date.now() - lastReply < continueMs;
 
         if (mentionsOtherBot && !mentionsAlma && !isReplyToAlma) {
@@ -2702,18 +2785,23 @@ export class TelegramBot {
         const latest = pending[pending.length - 1];
         const combinedText = pending.map(p => `[${p.senderName}]: ${p.text}`).join('\n');
 
-        // Collect image data from pending messages for vision-based detection
-        const detectionImages = await this.detectionImages(pending);
+        let directed: boolean;
+        if (mentionOnly) {
+            directed = explicitMention || isReplyToAlma;
+        } else {
+            // Collect image data from pending messages for vision-based detection
+            const detectionImages = await this.detectionImages(pending);
 
-        console.log(
-            `[TelegramBot] Debounced detection: ${pending.length} messages from group ${chatId}, explicitMention: ${explicitMention}, images: ${detectionImages.length}`
-        );
+            console.log(
+                `[TelegramBot] Debounced detection: ${pending.length} messages from group ${chatId}, explicitMention: ${explicitMention}, images: ${detectionImages.length}`
+            );
 
-        const directed =
-            explicitMention ||
-            isReplyToAlma ||
-            isRecentConversation ||
-            (await this.isDirectedAtBot(chatId, latest.senderName, combinedText, detectionImages, isReplyToOtherPerson));
+            directed =
+                explicitMention ||
+                isReplyToAlma ||
+                isRecentConversation ||
+                (await this.isDirectedAtBot(chatId, latest.senderName, combinedText, detectionImages, isReplyToOtherPerson));
+        }
         if (isRecentConversation && !explicitMention && !isReplyToAlma) {
             console.log(`[TelegramBot] Conversation continuity: Alma replied <${continueMs / 1000}s ago in ${chatId}, treating as directed`);
         }
@@ -3058,11 +3146,12 @@ export class TelegramBot {
         date: number;
         new_reaction: Array<{ type: string; emoji?: string }>;
     }): Promise<void> {
-        // go-bridge(tg sentiment): Go decides, with the shared cooldown.
-        if (this.goSentiment) return this.ledgerWrite('reaction', { reaction, botId: this.botId });
         const chatId = reaction.chat.id;
         // Only in group chats
         if (chatId >= 0) return;
+        if (this.isGroupMentionOnly(chatId)) return;
+        // go-bridge(tg sentiment): Go decides, with the shared cooldown.
+        if (this.goSentiment) return this.ledgerWrite('reaction', { reaction, botId: this.botId });
         // Don't follow our own reactions
         if (reaction.user?.id === this.botId) return;
         // Skip stale reactions
@@ -3265,6 +3354,7 @@ Available reactions: 😂 🤣 😆 ❤️ 🥰 💕 👍 💪 🔥 💯 😢 �
     }
 
     private async maybePassiveReaction(chatId: number, messageId: number, senderName: string, text: string, messageDate?: number): Promise<void> {
+        if (this.isGroupMentionOnly(chatId)) return;
         // go-bridge(tg sentiment): Go decides, with the shared cooldown.
         if (this.goSentiment) return this.ledgerWrite('passive', { chatId, messageId, senderName, text, messageDate });
         // Skip stale messages (older than 2 minutes) — e.g. from polling reconnect
@@ -3335,6 +3425,7 @@ Be genuine. Don't force reactions. Real people react to maybe 1 in 5 messages.`,
     private static readonly EMOTION_DEBOUNCE_MS = 5000; // Analyze emotion every 5s at most
 
     private debouncedEmotionAnalysis(chatId: number): void {
+        if (this.isGroupMentionOnly(chatId)) return;
         // go-bridge(tg sentiment): Go keeps the debounce and writes the emotion file.
         if (this.goSentiment) return this.ledgerWrite('emotion', { chatId });
         const existing = this.emotionDebounce.get(chatId);
@@ -3728,6 +3819,8 @@ neutral|5|普通闲聊`,
         enabled?: boolean;
         reactionRate?: number;
         continueSeconds?: number;
+        strictMentionOnly?: boolean;
+        mode?: TelegramGroupMode;
     } {
         try {
             const settingsPath = path.join(os.homedir(), '.config', 'alma', 'group-settings.json');
@@ -3739,6 +3832,71 @@ neutral|5|普通闲聊`,
         } catch {
             return {};
         }
+    }
+
+    private defaultBotMembershipMode(chatId: number): TelegramGroupMode | null {
+        if (this.groupModeOverride) {
+            return normalizeTelegramGroupMode(this.groupModeOverride(chatId));
+        }
+        try {
+            const sqlite = typeof databaseService?.getSqlite === 'function' ? databaseService.getSqlite() : null;
+            if (!sqlite) return null;
+            const row = sqlite
+                .prepare(
+                    `SELECT mode FROM bot_group_memberships
+                     WHERE bot_id = 'alma'
+                       AND target_kind = 'external_group'
+                       AND platform = 'telegram'
+                       AND target_id = ?
+                       AND enabled = 1
+                     LIMIT 1`
+                )
+                .get(String(chatId)) as { mode?: unknown } | undefined;
+            return normalizeTelegramGroupMode(row?.mode);
+        } catch {
+            return null;
+        }
+    }
+
+    private resolveGroupMode(chatId: number): TelegramGroupMode {
+        let defaultMode: unknown;
+        let defaultStrictMentionOnly: unknown;
+        let perGroupMode: unknown;
+        let perGroupStrictMentionOnly: unknown;
+        let hasFile = false;
+        try {
+            const settingsPath = path.join(os.homedir(), '.config', 'alma', 'group-settings.json');
+            if (fs.existsSync(settingsPath)) {
+                hasFile = true;
+                const data = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+                const defaults = data?.defaults || {};
+                const perGroup = data?.groups?.[String(chatId)] || {};
+                defaultMode = defaults.mode;
+                defaultStrictMentionOnly = defaults.strictMentionOnly;
+                perGroupMode = perGroup.mode;
+                perGroupStrictMentionOnly = perGroup.strictMentionOnly;
+            }
+        } catch {
+            /* ignore */
+        }
+        if (!hasFile) {
+            const gs = this.loadGroupSettings(chatId);
+            if (gs.mode !== undefined) perGroupMode = gs.mode;
+            if (gs.strictMentionOnly !== undefined) perGroupStrictMentionOnly = gs.strictMentionOnly;
+        }
+        return resolveTelegramGroupMode({
+            channelMentionOnly: this.ignoreNonMentionMessages || this.replyToMentions,
+            defaultMode,
+            defaultStrictMentionOnly,
+            membershipMode: this.defaultBotMembershipMode(chatId),
+            perGroupMode,
+            perGroupStrictMentionOnly,
+        });
+    }
+
+    private isGroupMentionOnly(chatId: number): boolean {
+        const mode = this.resolveGroupMode(chatId);
+        return mode === 'on_mention' || mode === 'silent';
     }
 
     private async isDirectedAtBot(

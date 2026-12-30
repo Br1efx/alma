@@ -206,6 +206,9 @@ func firstEmoji(s string) string {
 // passive is maybePassiveReaction.
 func (b *Bot) passive(body *jsonx.Object) {
 	chatID := num(body.Val("chatId"))
+	if b.isMentionOnly(b.ctx, chatID) {
+		return
+	}
 	if d, ok := body.Get("messageDate"); ok && jsTruthy(d) {
 		if float64(nowMS())-jsNum(d, true)*1000 > staleMS {
 			return
@@ -254,6 +257,9 @@ func (b *Bot) reaction(body *jsonx.Object) {
 		return
 	}
 	chatID := int64(id)
+	if b.isMentionOnly(b.ctx, chatID) {
+		return
+	}
 	uid, uok := getP(r, "user", "id")
 	if strictEq(uid, uok, body.Val("botId")) {
 		return
@@ -374,6 +380,9 @@ func firstGrapheme(s string) (string, bool) {
 
 // queueEmotion is debouncedEmotionAnalysis.
 func (b *Bot) queueEmotion(chatID int64) {
+	if b.isMentionOnly(b.ctx, chatID) {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sent.emotionTimers == nil {

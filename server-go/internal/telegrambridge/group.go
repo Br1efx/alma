@@ -118,9 +118,12 @@ func (b *Bot) groupMessage(ctx context.Context, u, msg any) {
 	}
 
 	text := rawText
+	mode := b.groupMode(ctx, chatID)
+	mentionOnly := mode == "on_mention" || mode == "silent"
+	silent := mode == "silent"
 	isReplyToBot := jsTruthy(botID) && get(msg, "reply_to_message", "from", "id") == botID
 	isMentioned := botUsername != "" && strings.Contains(jsLower(text), "@"+jsLower(botUsername))
-	isNameMentioned := strings.Contains(jsLower(text), "alma")
+	isNameMentioned := !mentionOnly && strings.Contains(jsLower(text), "alma")
 	isCommand := false
 	if strings.HasPrefix(text, "/") {
 		first := text // text.split(/\s/)[0]
@@ -152,25 +155,28 @@ func (b *Bot) groupMessage(ctx context.Context, u, msg any) {
 		go b.groupVoice(chatID, audioPath, senderName, messageID)
 	}
 	b.addHistory(chatID, senderName, or2(text, "[media]")+mediaInfo, false, nilIfEmpty(username), fromBot, float64(userID), optF(messageID))
-	if text != "" {
-		go b.linkSummaries(chatID, text)
-	}
-	b.queueEmotion(chatID)
-	if text != "" && !fromBot && messageID != 0 {
-		go b.passive(obj("chatId", float64(chatID), "messageId", float64(messageID), "senderName", senderName, "text", text, "messageDate", get(msg, "date")))
-	}
 	uname := or2(username, senderName)
 	go b.ensureUserProfile(userID, senderName, username)
 	go b.cacheUserAvatar(userID, uname)
 	go b.enrichUserProfile(chatID, userID)
 
+	directForAlma := !silent && (isReplyToBot || isMentioned || isNameMentioned || isCommand)
 	customBotMatched := false
-	if !isReplyToBot && !isMentioned && !isNameMentioned && !isCommand && text != "" && b.s.cfg.ResolveGroupBot != nil {
-		if _, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "telegram", strconv.FormatInt(chatID, 10), text); ok {
+	if !directForAlma && text != "" && b.s.cfg.ResolveGroupBot != nil {
+		if matchedBotID, _, _, ok := b.s.cfg.ResolveGroupBot(ctx, "telegram", strconv.FormatInt(chatID, 10), text); ok && matchedBotID != "" && matchedBotID != "alma" {
 			customBotMatched = true
 		}
 	}
-	if !isReplyToBot && !isMentioned && !isNameMentioned && !isCommand && !customBotMatched {
+	if text != "" && (!mentionOnly || directForAlma || customBotMatched) {
+		go b.linkSummaries(chatID, text)
+	}
+	if !mentionOnly {
+		b.queueEmotion(chatID)
+		if text != "" && !fromBot && messageID != 0 {
+			go b.passive(obj("chatId", float64(chatID), "messageId", float64(messageID), "senderName", senderName, "text", text, "messageDate", get(msg, "date")))
+		}
+	}
+	if !directForAlma && !customBotMatched {
 		if !fromOwner && !fromBot && ownerID != "" && text != "" {
 			replyToOwner := jsonx.ToString(get(msg, "reply_to_message", "from", "id")) == ownerID && get(msg, "reply_to_message", "from", "id") != nil
 			ownerUsername := ""
@@ -204,11 +210,165 @@ func (b *Bot) groupMessage(ctx context.Context, u, msg any) {
 		case jsTruthy(get(msg, "voice")) || jsTruthy(get(msg, "audio")):
 			detectionText = "[sent a voice message]"
 		}
+		if mentionOnly {
+			b.mu.Lock()
+			b.addSkippedLocked(chatID, []detectItem{{senderName: senderName, text: or2(detectionText, "[media]"), msg: msg}}, nowMS())
+			b.mu.Unlock()
+			return
+		}
 		b.queueDetection(obj("chatId", float64(chatID), "senderName", senderName, "text", detectionText, "msg", msg, "botId", botID, "botUsername", botUsername))
 		return
 	}
 
 	b.addressed(ctx, msg, true)
+}
+
+type groupPolicyFile struct {
+	defaultMode    string
+	defaultStrict  *bool
+	perGroupMode   string
+	perGroupStrict *bool
+}
+
+func normalizeGroupMode(v any) string {
+	s, _ := v.(string)
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "on_mention", "active", "silent":
+		return strings.ToLower(strings.TrimSpace(s))
+	default:
+		return ""
+	}
+}
+
+func readGroupPolicyFile(chatID int64) groupPolicyFile {
+	var out groupPolicyFile
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return out
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".config", "alma", "group-settings.json"))
+	if err != nil {
+		return out
+	}
+	v, err := jsonx.Parse([]byte(jsonx.DecodeUTF8(data)))
+	if err != nil {
+		return out
+	}
+	root, ok := jsonx.AsObject(v)
+	if !ok {
+		return out
+	}
+	if d, ok := jsonx.AsObject(root.Val("defaults")); ok {
+		out.defaultMode = normalizeGroupMode(d.Val("mode"))
+		if b, ok := d.Val("strictMentionOnly").(bool); ok {
+			out.defaultStrict = &b
+		}
+	}
+	if g, ok := jsonx.AsObject(root.Val("groups")); ok {
+		if p, ok := jsonx.AsObject(g.Val(jsonx.FormatNumber(float64(chatID)))); ok {
+			out.perGroupMode = normalizeGroupMode(p.Val("mode"))
+			if b, ok := p.Val("strictMentionOnly").(bool); ok {
+				out.perGroupStrict = &b
+			}
+		}
+	}
+	return out
+}
+
+func (b *Bot) defaultBotMembershipMode(ctx context.Context, chatID int64) string {
+	if b == nil || b.s == nil || b.s.cfg.DB == nil {
+		return ""
+	}
+	db := b.s.cfg.DB()
+	if db == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var mode string
+	err := db.QueryRowContext(qctx, `
+		SELECT mode FROM bot_group_memberships
+		WHERE bot_id = 'alma'
+		  AND target_kind = 'external_group'
+		  AND platform = 'telegram'
+		  AND target_id = ?
+		  AND enabled = 1
+		LIMIT 1`, strconv.FormatInt(chatID, 10)).Scan(&mode)
+	if err != nil {
+		return ""
+	}
+	return normalizeGroupMode(mode)
+}
+
+func (b *Bot) channelMentionOnly(ctx context.Context) bool {
+	if b == nil {
+		return false
+	}
+	if b.own != nil {
+		return b.own.ignoreNonMentions || b.own.replyToMentions
+	}
+	if b.s == nil || b.s.cfg.Settings == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	st, err := b.s.cfg.Settings(qctx)
+	if err != nil || st == nil {
+		return false
+	}
+	_, _, _, _, replyToMentions, ignoreNonMentions := telegramSettings(st)
+	return replyToMentions || ignoreNonMentions
+}
+
+// groupMode resolves the effective participation mode ("active", "on_mention",
+// or "silent") for the default Alma bot in a Telegram group.
+// Precedence (lowest to highest):
+//  1. Default ("active")
+//  2. Channel settings (settings.telegram.ignoreNonMentionMessages / replyToMentions)
+//  3. group-settings.json defaults (mode / strictMentionOnly)
+//  4. bot_group_memberships row for the default bot ("alma") on this group
+//  5. group-settings.json per-group override (groups[chatId].mode / strictMentionOnly)
+func (b *Bot) groupMode(ctx context.Context, chatID int64) string {
+	mode := "active"
+	if b.channelMentionOnly(ctx) {
+		mode = "on_mention"
+	}
+	pf := readGroupPolicyFile(chatID)
+	if pf.defaultMode != "" {
+		mode = pf.defaultMode
+	}
+	if pf.defaultStrict != nil {
+		if *pf.defaultStrict && mode != "silent" {
+			mode = "on_mention"
+		} else if !*pf.defaultStrict && mode == "on_mention" {
+			mode = "active"
+		}
+	}
+	if memMode := b.defaultBotMembershipMode(ctx, chatID); memMode != "" {
+		mode = memMode
+	}
+	if pf.perGroupMode != "" {
+		mode = pf.perGroupMode
+	}
+	if pf.perGroupStrict != nil {
+		if *pf.perGroupStrict && mode != "silent" {
+			mode = "on_mention"
+		} else if !*pf.perGroupStrict && mode == "on_mention" {
+			mode = "active"
+		}
+	}
+	return mode
+}
+
+func (b *Bot) isMentionOnly(ctx context.Context, chatID int64) bool {
+	m := b.groupMode(ctx, chatID)
+	return m == "on_mention" || m == "silent"
 }
 
 var nonWord = lazyre.New(`\W`)

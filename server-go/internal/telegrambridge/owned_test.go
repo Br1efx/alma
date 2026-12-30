@@ -259,14 +259,14 @@ func TestG39ReplyContextAndForward(t *testing.T) {
 }
 
 func TestG39TelegramSettings(t *testing.T) {
-	st, _ := jsonx.AsObject(parsed(t, `{"telegram":{"enabled":true,"botToken":"x","allowedUserIds":["1",2],"ownerId":42}}`))
-	on, tok, allowed, owner := telegramSettings(st)
-	if !on || tok != "x" || !allowed["1"] || allowed["2"] || len(allowed) != 1 || owner != "42" {
-		t.Fatalf("%v %q %v %q", on, tok, allowed, owner)
+	st, _ := jsonx.AsObject(parsed(t, `{"telegram":{"enabled":true,"botToken":"x","allowedUserIds":["1",2],"ownerId":42,"replyToMentions":true,"ignoreNonMentionMessages":false}}`))
+	on, tok, allowed, owner, replyToMentions, ignoreNonMentions := telegramSettings(st)
+	if !on || tok != "x" || !allowed["1"] || allowed["2"] || len(allowed) != 1 || owner != "42" || !replyToMentions || ignoreNonMentions {
+		t.Fatalf("%v %q %v %q %v %v", on, tok, allowed, owner, replyToMentions, ignoreNonMentions)
 	}
-	st, _ = jsonx.AsObject(parsed(t, `{"telegram":{"enabled":1,"botToken":"x","allowedUserIds":"[\"3\"]"}}`))
-	on, _, allowed, owner = telegramSettings(st)
-	if !on || !allowed["3"] || owner != "" {
-		t.Fatalf("%v %v %q", on, allowed, owner)
+	st, _ = jsonx.AsObject(parsed(t, `{"telegram":{"enabled":1,"botToken":"x","allowedUserIds":"[\"3\"]","ignoreNonMentionMessages":true}}`))
+	on, _, allowed, owner, replyToMentions, ignoreNonMentions = telegramSettings(st)
+	if !on || !allowed["3"] || owner != "" || replyToMentions || !ignoreNonMentions {
+		t.Fatalf("%v %v %q %v %v", on, allowed, owner, replyToMentions, ignoreNonMentions)
 	}
 }

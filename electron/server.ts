@@ -4697,6 +4697,8 @@ export class APIServer {
                         botToken: telegram.botToken,
                         allowedUserIds: typeof telegram.allowedUserIds === 'string' ? JSON.parse(telegram.allowedUserIds) : telegram.allowedUserIds || [],
                         ownerId: telegram.ownerId,
+                        replyToMentions: !!telegram.replyToMentions,
+                        ignoreNonMentionMessages: !!telegram.ignoreNonMentionMessages,
                     },
                     this.port,
                     { onExternal: m => this.routeTelegramToPersonal(m) }
@@ -43965,6 +43967,8 @@ ${result.logs}
                     botToken: telegram.botToken,
                     allowedUserIds: typeof telegram.allowedUserIds === 'string' ? JSON.parse(telegram.allowedUserIds) : telegram.allowedUserIds || [],
                     ownerId: telegram.ownerId,
+                    replyToMentions: !!telegram.replyToMentions,
+                    ignoreNonMentionMessages: !!telegram.ignoreNonMentionMessages,
                 },
                 this.port,
                 { onExternal: m => this.routeTelegramToPersonal(m) }

@@ -65,11 +65,13 @@ type ExternalMsg struct {
 
 // ownedState is the TelegramBot fields of Go's own bot.
 type ownedState struct {
-	token   string
-	allowed map[string]bool // allowedUserIds: Set.has(String(userId)) matches string entries only
-	ownerID string          // settings.telegram.ownerId
-	queue   chan any
-	done    chan struct{}
+	token             string
+	allowed           map[string]bool // allowedUserIds: Set.has(String(userId)) matches string entries only
+	ownerID           string          // settings.telegram.ownerId
+	replyToMentions   bool            // settings.telegram.replyToMentions
+	ignoreNonMentions bool            // settings.telegram.ignoreNonMentionMessages
+	queue             chan any
+	done              chan struct{}
 
 	profiled    map[int64]bool  // profiledGroups (guarded by Bot.mu)
 	fetchedURLs map[string]bool // recentlyFetchedUrls (guarded by Bot.mu)
@@ -146,10 +148,12 @@ func (s *Service) stopOwnedLocked() {
 }
 
 // telegramSettings is initializeTelegramBot's read of settings.telegram.
-func telegramSettings(st *jsonx.Object) (enabled bool, token string, allowed map[string]bool, ownerID string) {
+func telegramSettings(st *jsonx.Object) (enabled bool, token string, allowed map[string]bool, ownerID string, replyToMentions, ignoreNonMentions bool) {
 	tg := get(st, "telegram")
 	token, _ = get(tg, "botToken").(string)
 	enabled = jsTruthy(get(tg, "enabled"))
+	replyToMentions = jsTruthy(get(tg, "replyToMentions"))
+	ignoreNonMentions = jsTruthy(get(tg, "ignoreNonMentionMessages"))
 	allowed = map[string]bool{}
 	ids := get(tg, "allowedUserIds")
 	if s, ok := ids.(string); ok {
@@ -185,14 +189,14 @@ func (s *Service) initOwnedLocked() {
 		s.cfg.Logf("[TelegramBot] Init error: %v", err)
 		return
 	}
-	enabled, token, allowed, ownerID := telegramSettings(st)
+	enabled, token, allowed, ownerID, replyToMentions, ignoreNonMentions := telegramSettings(st)
 	if !enabled || token == "" {
 		return
 	}
 	s.reloadLedger()
 	b := newBot(s, OwnedID)
-	b.own = &ownedState{token: token, allowed: allowed, ownerID: ownerID, queue: make(chan any, 1024), done: make(chan struct{}),
-		gate: newGroupGate(groupGatePath())}
+	b.own = &ownedState{token: token, allowed: allowed, ownerID: ownerID, replyToMentions: replyToMentions, ignoreNonMentions: ignoreNonMentions,
+		queue: make(chan any, 1024), done: make(chan struct{}), gate: newGroupGate(groupGatePath())}
 	s.identify(b)
 	s.mu.Lock()
 	old := s.bots[OwnedID]
