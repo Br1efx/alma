@@ -178,9 +178,12 @@ func controlOf(msg []byte, decision string) (kind string, f *clientFrame) {
 		if branch && decision == genreg.DecisionSupersede && !truthy(cf.Data.Source) {
 			return "supersede", &cf
 		}
-		// shouldAttemptSteerFold; a frame with a source (channels, the
-		// personal agent) keeps Node's own path.
-		if !truthy(cf.Data.UserMessage) || truthy(cf.Data.RetryOfMessageID) || truthy(cf.Data.ReplaceMessageID) || truthy(cf.Data.Source) {
+		// shouldAttemptSteerFold; a generate_response with a source (goal,
+		// steering-followup, background-resume, channels) keeps Node's own
+		// path, whereas an explicit steer_generation carrying a source (e.g.
+		// G393's personalSteerFrame, whose source only suppresses main-thread
+		// forking) is always a steer.
+		if !truthy(cf.Data.UserMessage) || truthy(cf.Data.RetryOfMessageID) || truthy(cf.Data.ReplaceMessageID) || (cf.Type != "steer_generation" && truthy(cf.Data.Source)) {
 			return "", nil
 		}
 		return "steer", &cf
@@ -605,6 +608,23 @@ func (s *Service) onClaimEnd(env envelope) {
 	s.ctl.Gen.Release(env.ClaimID, env.Outcome)
 }
 
+// abortSupersededNodeLess stops a Node-less Go turn that Node just replaced
+// in the registry. Node holds no controller for a Node-less turn, so without
+// this abort the old turn keeps streaming and calling tools alongside Node's
+// new generation.
+func (s *Service) abortSupersededNodeLess(threadID, turnID string) {
+	if turnID == "" || s.ctl == nil {
+		return
+	}
+	nl, ok := s.ctl.Runner.(nodeLessRunner)
+	if !ok || !nl.NodeLess(turnID) {
+		return
+	}
+	if nl.StopLocal(turnID) {
+		log.Printf("[genctl] thread %s: aborted superseded Node-less go turn %s (owner node)", threadID, turnID)
+	}
+}
+
 // genEnvelope is Node's registry change ({op:"gen"}).
 func (s *Service) onGen(env envelope) {
 	if s.ctl == nil {
@@ -612,16 +632,35 @@ func (s *Service) onGen(env envelope) {
 	}
 	switch env.Action {
 	case "set":
+		prev, had := s.ctl.Gen.Get(env.ThreadID)
 		s.ctl.Gen.NodeSetGen(env.ThreadID, env.Gid)
+		if had && prev.Owner == genreg.OwnerGo {
+			s.abortSupersededNodeLess(env.ThreadID, prev.TurnID)
+		}
 	case "create":
+		prev, had := s.ctl.Gen.Get(env.ThreadID)
 		// Lifecycle endgame F1: the controller of a generation Go reserved.
 		s.ctl.Gen.Create(env.ThreadID, env.Gid)
+		if had && prev.Owner == genreg.OwnerGo {
+			s.abortSupersededNodeLess(env.ThreadID, prev.TurnID)
+		}
 	case "delete":
 		s.ctl.Gen.NodeDelete(env.ThreadID)
 	case "clear":
 		s.ctl.Gen.NodeClear()
 	case "sync":
+		var superseded []struct{ threadID, turnID string }
+		for _, id := range env.IDs {
+			if prev, had := s.ctl.Gen.Get(id); had && prev.Owner == genreg.OwnerGo && s.nodeLessTurn(prev.TurnID) {
+				superseded = append(superseded, struct{ threadID, turnID string }{id, prev.TurnID})
+			}
+		}
 		s.ctl.Gen.NodeSyncGen(env.IDs, env.Gids)
+		for _, old := range superseded {
+			if cur, ok := s.ctl.Gen.Get(old.threadID); !ok || cur.Owner != genreg.OwnerGo || cur.TurnID != old.turnID {
+				s.abortSupersededNodeLess(old.threadID, old.turnID)
+			}
+		}
 	}
 }
 

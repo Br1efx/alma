@@ -57,21 +57,29 @@ func (s *Service) serveSteerInGo(f *clientFrame, turnID string) (served bool, wh
 		return false, "kill switch"
 	}
 	tr, ok := s.ctl.Runner.(steerTurnReader)
-	if !ok || s.SteerSave == nil || s.ctl.PersonalMain == nil {
+	if !ok || s.SteerSave == nil {
 		return false, "off"
 	}
 	threadID := f.Data.ThreadID
 	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
 	defer cancel()
-	main, known := s.ctl.PersonalMain(ctx)
-	switch {
-	case !known:
-		return false, "personal agent"
-	case main == threadID && !s.busyForkInGo():
-		return false, "personal-main"
+	sourced := truthy(f.Data.Source)
+	var main string
+	if !sourced {
+		if s.ctl.PersonalMain == nil {
+			return false, "off"
+		}
+		var known bool
+		main, known = s.ctl.PersonalMain(ctx)
+		switch {
+		case !known:
+			return false, "personal agent"
+		case main == threadID && !s.busyForkInGo():
+			return false, "personal-main"
+		}
 	}
 	live, bg := tr.SteerTurn(turnID)
-	if main == threadID && live && !truthy(f.Data.Source) && (!s.nodeLessTurn(turnID) || localSteerInGo()) {
+	if !sourced && main == threadID && live && (!s.nodeLessTurn(turnID) || localSteerInGo()) {
 		// G249: the main conversation never makes the user wait; a send
 		// the fork does not take is a steer, as forkBusyMainTurn's false.
 		switch forked, why := s.busyFork(ctx, f, turnID); {

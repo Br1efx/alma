@@ -40,14 +40,15 @@ var (
 // personalStart is the startTurn op's inputs Go reads, so a test can fake
 // them.
 type personalStart struct {
-	controls  func() bool
-	db        func() *sql.DB
-	pick      func(ctx context.Context, db *sql.DB, threadID, preferred string) (model string, standIn, ok bool)
-	startTurn func(threadID string, frame []byte) (claim string, sent, busy bool)
-	busy      func(threadID string) bool
-	steer     func(frame []byte) (served, live bool) // nil: Node steers
-	sleep     func(time.Duration)
-	now       func() time.Time
+	controls     func() bool
+	db           func() *sql.DB
+	pick         func(ctx context.Context, db *sql.DB, threadID, preferred string) (model string, standIn, ok bool)
+	startTurn    func(threadID string, frame []byte) (claim string, sent, busy bool)
+	busy         func(threadID string) bool
+	steer        func(frame []byte) (served, live bool) // nil: Node steers
+	stopNodeLess func(threadID string) bool             // revokes an unsteered Node-less Go turn before Node handoff
+	sleep        func(time.Duration)
+	now          func() time.Time
 }
 
 func (s *Server) personalStartTurnGo(h *personal.NodeHost) {
@@ -69,11 +70,12 @@ func (s *Server) personalStartTurnGo(h *personal.NodeHost) {
 			}
 			return model, standIn, true
 		},
-		startTurn: s.Threads.StartTurn,
-		busy:      s.Threads.Busy,
-		steer:     s.Threads.SteerSend,
-		sleep:     time.Sleep,
-		now:       time.Now,
+		startTurn:    s.Threads.StartTurn,
+		busy:         s.Threads.Busy,
+		steer:        s.Threads.SteerSend,
+		stopNodeLess: s.Threads.SupersedeNodeLess,
+		sleep:        time.Sleep,
+		now:          time.Now,
 	}
 	h.GoStartTurn = p.start
 	h.GoStopGeneration = s.Threads.StopIdle // G181: threads/stopidle.go
@@ -99,6 +101,12 @@ func (p personalStart) start(ctx context.Context, threadID, model, text, source 
 				log.Printf("[Personal] thread %s: %s text steered into the running turn from Go", threadID, source)
 				return true, nil
 			}
+		}
+		// Node holds no controller for a Node-less Go turn and will start a
+		// new generation instead of steering it; revoke the old turn before
+		// handing off so two turns never execute tools concurrently.
+		if p.stopNodeLess != nil && p.stopNodeLess(threadID) {
+			log.Printf("[Personal] thread %s: stopped unsteered Node-less Go turn before Node handoff", threadID)
 		}
 		return false, httpx.DeferBecause("thread busy, Node steers")
 	}

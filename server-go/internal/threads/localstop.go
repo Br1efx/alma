@@ -116,3 +116,35 @@ func (s *Service) localStopTurn(threadID string) bool {
 	s.resetStop(ctx, threadID)
 	return true
 }
+
+// SupersedeNodeLess aborts a running Node-less Go turn and drops its registry
+// entry without broadcasting generation_stopped or writing is_generating=0,
+// so execution can safely hand off to Node without two turns running tools
+// concurrently on the same thread.
+func (s *Service) SupersedeNodeLess(threadID string) bool {
+	if s == nil || s.ctl == nil || threadID == "" {
+		return false
+	}
+	turnID := s.goTurnOf(threadID)
+	if turnID == "" || !s.nodeLessTurn(turnID) {
+		return false
+	}
+	nl, ok := s.ctl.Runner.(nodeLessRunner)
+	if !ok {
+		return false
+	}
+	release, held := s.ctl.Runner.HoldStop(turnID)
+	if !held {
+		return false
+	}
+	defer release()
+	if !nl.StopLocal(turnID) {
+		return false
+	}
+	s.ctl.Gen.SteerDelete(threadID)
+	if _, ok := s.ctl.Gen.EndGoTurn(threadID, turnID); !ok {
+		log.Printf("[genctl] thread %s: registry no longer names Node-less turn %s at handoff", threadID, turnID)
+	}
+	log.Printf("[genctl] thread %s: aborted Node-less turn %s before Node handoff", threadID, turnID)
+	return true
+}
