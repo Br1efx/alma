@@ -311,10 +311,8 @@ func (t *Titles) prepareTitle(ctx context.Context, db *sql.DB, threadID string, 
 		}
 		lines[i] = role + ": " + text
 	}
-	job.conversation = strings.Join(lines, "\n\n") + titleLanguageHint(userTexts)
-
-	// chat.titleInstructions; a lone surrogate anywhere in the settings
-	// row stays Node's.
+	// chat.titleInstructions and general.language; a lone surrogate anywhere
+	// in the settings row stays Node's.
 	var raw any
 	if err := db.QueryRowContext(ctx, `SELECT "settings_data" FROM "app_settings" WHERE "id" = 'default' LIMIT 1`).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, errTitleNode
@@ -331,29 +329,88 @@ func (t *Titles) prepareTitle(ctx context.Context, db *sql.DB, threadID string, 
 			return nil, errTitleNode
 		}
 	}
+	var uiLocale string
+	if lv, err := toolmodel.Setting(db, "general", "language"); err != nil {
+		return nil, errTitleNode
+	} else if s, ok := lv.(string); ok {
+		uiLocale = s
+	}
+	job.conversation = strings.Join(lines, "\n\n") + titleLanguageHint(userTexts, uiLocale)
 	return job, nil
 }
 
 const titleInstructions = `You are a helpful assistant that generates concise, descriptive titles for chat conversations.
 Generate a short title (3-8 words) that captures the main topic or purpose of the conversation.
 The title should be clear and informative, not generic.
-IMPORTANT: The title MUST be in the same language as the user's message. If the user writes in Chinese, respond with a Chinese title. If the user writes in Japanese, respond with a Japanese title. If the user writes in English, respond with an English title. And so on for any other language.
+IMPORTANT: The title MUST be in the same language and writing system as the user's message. If the user writes in Traditional Chinese (zh-TW), respond with a Traditional Chinese title. If the user writes in Simplified Chinese (zh-CN), respond with a Simplified Chinese title. If the user writes in Japanese, respond with a Japanese title. If the user writes in English, respond with an English title. And so on for any other language.
 Do NOT use quotes around the title.
 Do NOT include any explanation, just output the title directly.`
 
+// Simplified / Traditional pairs of common characters that differ cleanly
+// (neither character is standard in the other script). Mirrors
+// electron/title-language.ts.
+const (
+	zhTitlePairs = "这這个個们們说說时時为為会會来來对對发發过過还還问問题題应應该該实實现現点點开開关關经經样樣么麼进進种種动動让讓没沒从從两兩话話认認东東长長车車门門马馬书書见見专專业業务務网網络絡页頁设設计計机機电電脑腦请請输輸选選择擇项項错錯误誤显顯执執码碼线線将將层層数數据據库庫测測试試档檔处處运運环環变變载載写寫读讀删刪复複盘盤储儲连連断斷缓緩图圖标標签簽帮幫难難简簡体體万萬与與产產级級节節结結构構组組闪閃烁爍广廣爱愛无無听聽观觀华華国國学學气氣汉漢语語记記备備统統调調报報战戰钟鐘旧舊买買卖賣钱錢银銀闭閉间間闻聞际際视視览覽历歷压壓达達远遠适適递遞边邊链鏈键鍵锁鎖频頻颜顏风風飞飛验驗区區单單头頭导導尽盡属屬币幣师師带帶废廢张張归歸当當录錄态態总總扩擴扫掃护護换換损損权權杂雜条條极極检檢欢歡毕畢汇匯浏瀏灵靈热熱状狀独獨画畫监監础礎确確离離积積称稱稳穩类類紧緊红紅纪紀约約纯純纸紙练練细細终終绑綁给給绝絕继繼续續维維编編缩縮职職联聯胜勝艺藝获獲营營虑慮虽雖补補装裝规規觉覺订訂训訓议議讲講许許论論访訪证證评評识識词詞译譯详詳课課谁誰谈談谢謝负負质質购購费費资資转轉轮輪软軟轻輕较較辑輯违違释釋钮鈕销銷阅閱队隊阶階险險随隨隐隱静靜顶頂顺順须須预預领領馈饋驱驅" +
+		"吗嗎传傳阵陣号號启啟异異栏欄侧側优優响響弹彈触觸击擊径徑账帳坏壞举舉寻尋杀殺湾灣乱亂满滿净淨脏髒"
+	zhTitleHansOnly = "帐"
+	zhTitleHantOnly = "製後裡復準"
+)
+
+var zhTitleHans, zhTitleHant = func() (map[rune]bool, map[rune]bool) {
+	s, t := map[rune]bool{}, map[rune]bool{}
+	for _, r := range zhTitleHansOnly {
+		s[r] = true
+	}
+	for _, r := range zhTitleHantOnly {
+		t[r] = true
+	}
+	rs := []rune(zhTitlePairs)
+	for i := 0; i+1 < len(rs); i += 2 {
+		s[rs[i]] = true
+		t[rs[i+1]] = true
+	}
+	return s, t
+}()
+
+func localeChineseVariant(locale string) string {
+	l := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(locale)), "_", "-")
+	if l == "zh" {
+		return "Simplified Chinese"
+	}
+	if !strings.HasPrefix(l, "zh-") {
+		return ""
+	}
+	rest := l[3:]
+	if i := strings.IndexByte(rest, '-'); i >= 0 {
+		rest = rest[:i]
+	}
+	switch rest {
+	case "hant", "tw", "hk", "mo":
+		return "Traditional Chinese"
+	}
+	return "Simplified Chinese"
+}
+
 // titleLanguage is electron/title-language.ts titleLanguage: the language
-// of the user messages as far as their script tells — Chinese, Japanese or
-// Korean — or "" (Latin text, fewer than two CJK characters). The title
-// prompt names it, since a small tool model handed a Chinese chat and the
-// instruction "the same language as the user's message" still answered in
-// Japanese, both written in kanji. (Discord: Lifesign)
-func titleLanguage(texts []string) string {
-	han, kana, hangul := 0, 0, 0
+// of the user messages as far as their script tells — Traditional Chinese,
+// Simplified Chinese, Chinese, Japanese or Korean — or "" (Latin text,
+// fewer than two CJK characters). The title prompt names it, since a small
+// tool model handed a Chinese chat and the instruction "the same language
+// as the user's message" still answered in Japanese (Discord: Lifesign),
+// and handed a Traditional Chinese chat still answered in Simplified
+// Chinese (GitHub: NeKoOuO).
+func titleLanguage(texts []string, uiLocale ...string) string {
+	han, kana, hangul, hans, hant := 0, 0, 0, 0, 0
 	for _, text := range texts {
 		for _, c := range text {
 			switch {
 			case c >= 0x4e00 && c <= 0x9fff, c >= 0x3400 && c <= 0x4dbf, c >= 0xf900 && c <= 0xfaff, c >= 0x20000 && c <= 0x2ffff:
 				han++
+				if zhTitleHans[c] {
+					hans++
+				} else if zhTitleHant[c] {
+					hant++
+				}
 			case c >= 0x3040 && c <= 0x30ff && c != 0x30fb, c >= 0x31f0 && c <= 0x31ff, c >= 0xff66 && c <= 0xff9f:
 				kana++
 			case c >= 0xac00 && c <= 0xd7af, c >= 0x1100 && c <= 0x11ff, c >= 0x3130 && c <= 0x318f:
@@ -369,6 +426,17 @@ func titleLanguage(texts []string) string {
 	case kana > 0 && kana*10 >= han+kana: // Japanese prose is rarely under a tenth kana; Chinese has none.
 		return "Japanese"
 	case han > 0:
+		if hant > hans {
+			return "Traditional Chinese"
+		}
+		if hans > hant {
+			return "Simplified Chinese"
+		}
+		if len(uiLocale) > 0 {
+			if v := localeChineseVariant(uiLocale[0]); v != "" {
+				return v
+			}
+		}
 		return "Chinese"
 	}
 	return ""
@@ -376,15 +444,23 @@ func titleLanguage(texts []string) string {
 
 // TitleLanguageHint is titleLanguageHint for other prompts (G162: a
 // board card's name).
-func TitleLanguageHint(texts []string) string { return titleLanguageHint(texts) }
+func TitleLanguageHint(texts []string, uiLocale ...string) string {
+	return titleLanguageHint(texts, uiLocale...)
+}
 
 // titleLanguageHint is the line the title prompt ends with for
 // titleLanguage's answer ("" for none).
-func titleLanguageHint(texts []string) string {
-	if lang := titleLanguage(texts); lang != "" {
+func titleLanguageHint(texts []string, uiLocale ...string) string {
+	switch lang := titleLanguage(texts, uiLocale...); lang {
+	case "":
+		return ""
+	case "Traditional Chinese":
+		return "\n\nThe user writes in Traditional Chinese: write the title in Traditional Chinese (zh-TW)."
+	case "Simplified Chinese":
+		return "\n\nThe user writes in Simplified Chinese: write the title in Simplified Chinese (zh-CN)."
+	default:
 		return "\n\nThe user writes in " + lang + ": write the title in " + lang + "."
 	}
-	return ""
 }
 
 func titleEvent(id string, title *string, generating bool) *jsonx.Object {

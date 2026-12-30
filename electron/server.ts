@@ -26915,12 +26915,20 @@ One line, in the language of the user's message. Match the storage format. No qu
         if (!parsed) return null;
         const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId);
         if (!aiModel) return null;
+        const uiLocale = (() => {
+            try {
+                const v = parseStoredSettings(databaseService.getSettings())?.general?.language;
+                return typeof v === 'string' ? v : undefined;
+            } catch {
+                return undefined;
+            }
+        })();
         const result = await generateText({
             model: aiModel,
             instructions: `You name tasks on a kanban board. Given what the task is, answer with a short title for its card (3-8 words) that says what is to be done.
-The title MUST be in the same language as the task.
+The title MUST be in the same language and writing system as the task (e.g. Traditional Chinese for Traditional Chinese, Simplified Chinese for Simplified Chinese).
 Do NOT use quotes around the title. Do NOT include any explanation, just output the title.`,
-            messages: [{ role: 'user', content: `${details.slice(0, 2000)}${titleLanguageHint([details])}` }],
+            messages: [{ role: 'user', content: `${details.slice(0, 2000)}${titleLanguageHint([details], uiLocale)}` }],
         });
         const title = unquoteTitle(result.text).trim();
         return title || null;
@@ -26999,14 +27007,15 @@ Do NOT use quotes around the title. Do NOT include any explanation, just output 
             // Settings → General → Tool Model → Title instructions: the
             // user's own wording rules (as T3Code), after the defaults so
             // they win where the two disagree.
-            const custom = (() => {
+            const storedSettings = (() => {
                 try {
-                    const v = parseStoredSettings(databaseService.getSettings())?.chat?.titleInstructions;
-                    return typeof v === 'string' ? v.trim().slice(0, 2000) : '';
+                    return parseStoredSettings(databaseService.getSettings());
                 } catch {
-                    return '';
+                    return null;
                 }
             })();
+            const custom = typeof storedSettings?.chat?.titleInstructions === 'string' ? storedSettings.chat.titleInstructions.trim().slice(0, 2000) : '';
+            const uiLocale = typeof storedSettings?.general?.language === 'string' ? storedSettings.general.language : undefined;
             console.log(`[TitleGen] Calling generateText with conversation text (${conversationText.length} chars)...`);
             const result = await generateText({
                 model: aiModel,
@@ -27015,7 +27024,7 @@ Do NOT use quotes around the title. Do NOT include any explanation, just output 
                 instructions: `You are a helpful assistant that generates concise, descriptive titles for chat conversations.
 Generate a short title (3-8 words) that captures the main topic or purpose of the conversation.
 The title should be clear and informative, not generic.
-IMPORTANT: The title MUST be in the same language as the user's message. If the user writes in Chinese, respond with a Chinese title. If the user writes in Japanese, respond with a Japanese title. If the user writes in English, respond with an English title. And so on for any other language.
+IMPORTANT: The title MUST be in the same language and writing system as the user's message. If the user writes in Traditional Chinese (zh-TW), respond with a Traditional Chinese title. If the user writes in Simplified Chinese (zh-CN), respond with a Simplified Chinese title. If the user writes in Japanese, respond with a Japanese title. If the user writes in English, respond with an English title. And so on for any other language.
 Do NOT use quotes around the title.
 Do NOT include any explanation, just output the title directly.${
                     follow
@@ -27026,7 +27035,8 @@ Do NOT include any explanation, just output the title directly.${
                     {
                         role: 'user',
                         content: `${follow ? `Current title: ${expected}\n\nKeep it or give a new title for this conversation:` : 'Generate a concise title for this conversation:'}\n\n${conversationText}${titleLanguageHint(
-                            picked.filter(m => m.role === 'user').map(m => this.extractTextFromUIMessage(m))
+                            picked.filter(m => m.role === 'user').map(m => this.extractTextFromUIMessage(m)),
+                            uiLocale
                         )}`,
                     },
                 ],

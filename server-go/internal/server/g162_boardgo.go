@@ -27,6 +27,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 	"github.com/yetone/alma/server-go/internal/titlequotes"
 	"github.com/yetone/alma/server-go/internal/toolgen"
+	"github.com/yetone/alma/server-go/internal/toolmodel"
 )
 
 const (
@@ -36,7 +37,7 @@ const (
 
 // boardNameSystem is nameBoardCard's instructions.
 const boardNameSystem = `You name tasks on a kanban board. Given what the task is, answer with a short title for its card (3-8 words) that says what is to be done.
-The title MUST be in the same language as the task.
+The title MUST be in the same language and writing system as the task (e.g. Traditional Chinese for Traditional Chinese, Simplified Chinese for Simplified Chinese).
 Do NOT use quotes around the title. Do NOT include any explanation, just output the title.`
 
 // boardNameTimeout bounds the call; the service gives up on it sooner.
@@ -61,7 +62,15 @@ func (s *Server) boardGoRegister(r *router.Registry) {
 		File: filepath.Join(dir, "boards.json"),
 		Host: func() board.Host { return boardHost{s, s.herdrRT, s.herdrSvc} },
 		NameCard: func(_ context.Context, details string) (string, error) {
-			text, err := ask(slice16G162(details, 2000) + threadshttp.TitleLanguageHint([]string{details}))
+			var uiLocale string
+			if db := s.DB(); db != nil {
+				if lv, err := toolmodel.Setting(db, "general", "language"); err == nil {
+					if l, ok := lv.(string); ok {
+						uiLocale = l
+					}
+				}
+			}
+			text, err := ask(slice16G162(details, 2000) + threadshttp.TitleLanguageHint([]string{details}, uiLocale))
 			if err != nil {
 				return "", err
 			}
