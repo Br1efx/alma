@@ -149,6 +149,9 @@ type searchOpts struct {
 	// ownOnly leaves out the memories of no user too: with userIDs, those a
 	// channel user may change (extract.go's guest).
 	ownOnly bool
+	// skipAccess defers accessCount/lastAccessedAt updates to the caller
+	// (e.g. retrieve after dedup and truncation to limit).
+	skipAccess bool
 }
 
 // hides is the SQL condition for the memories userIDs and ownOnly leave out,
@@ -383,7 +386,7 @@ func searchTx(db *sql.DB, tx *sql.Tx, vec []float32, o searchOpts) ([]any, error
 func (o searchOpts) byProject() bool { return o.project.id != "" || o.onlyProject != "" }
 
 // resultsTx is the memories behind hits: those o lets through, best first,
-// at most limit of them (0 = all), each counted as accessed.
+// at most limit of them (0 = all), each counted as accessed unless o.skipAccess.
 func resultsTx(tx *sql.Tx, hits []scored, o searchOpts, limit int64) ([]any, error) {
 	if len(hits) == 0 {
 		return []any{}, nil
@@ -478,17 +481,39 @@ func resultsTx(tx *sql.Tx, hits []scored, o searchOpts, limit int64) ([]any, err
 	if limit > 0 && int64(len(results)) > limit {
 		results = results[:limit]
 	}
+	out := make([]any, len(results))
+	for i, m := range results {
+		out[i] = m
+	}
+	if !o.skipAccess {
+		if err := recordAccessTx(tx, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// recordAccessTx increments accessCount and sets lastAccessedAt for each
+// returned memory inside tx, mirroring MemoryService.recordMemoryAccess.
+func recordAccessTx(tx *sql.Tx, results []any) error {
+	if len(results) == 0 {
+		return nil
+	}
 	now := dbrow.Now()
-	for _, m := range results {
+	for _, r := range results {
+		m, ok := r.(*jsonx.Object)
+		if !ok {
+			continue
+		}
 		meta, ok := jsonx.AsObject(m.Val("metadata"))
 		if !ok {
-			return nil, errDefer
+			return errDefer
 		}
 		count := 0.0
 		if c := meta.Val("accessCount"); jsonx.Truthy(c) {
 			f, isNum := c.(float64)
 			if !isNum {
-				return nil, errDefer // `"3" + 1`
+				return errDefer // `"3" + 1`
 			}
 			count = f
 		}
@@ -497,14 +522,10 @@ func resultsTx(tx *sql.Tx, hits []scored, o searchOpts, limit int64) ([]any, err
 		next.Set("accessCount", count+1)
 		if _, err := tx.Exec(`UPDATE "memories" SET "metadata" = ?, "updated_at" = ? WHERE "memories"."id" = ?`,
 			string(jsonx.Marshal(next)), now, m.Val("id")); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	out := make([]any, len(results))
-	for i, m := range results {
-		out[i] = m
-	}
-	return out, nil
+	return nil
 }
 
 // search ports searchMemories.

@@ -25,44 +25,23 @@ describe('dedupeRetrievedMemories', () => {
         expect(got.map(m => m.id)).toEqual(['manual-1', 'other-1']);
     });
 
-    it('collapses semantically near-duplicate entries using embeddings and keeps manual', () => {
+    it('preserves distinct facts even when phrasing is closely related across manual and auto', () => {
         const items = [
-            { id: 'auto-1', content: '用户会自己切换选项，没有默认设置', score: 0.91, metadata: { source: 'auto' } },
-            { id: 'manual-1', content: '我会自己切换选项，没有固定默认值', score: 0.86, metadata: { source: 'manual' } },
-            { id: 'distinct-1', content: '用户使用 Windows 电脑', score: 0.65, metadata: { source: 'auto' } },
+            { id: 'manual-1', content: 'A 负责排版，B 负责校对', score: 0.96, metadata: { source: 'manual' } },
+            { id: 'auto-1', content: 'B 负责排版，A 负责校对', score: 0.92, metadata: { source: 'auto' } },
+            { id: 'manual-2', content: '不要糖', score: 0.91, metadata: { source: 'manual' } },
+            { id: 'auto-2', content: '不要糖和奶', score: 0.89, metadata: { source: 'auto' } },
         ];
-        const embeddings = new Map<string, Float32Array>([
-            ['auto-1', new Float32Array([0.9, 0.4, 0])],
-            ['manual-1', new Float32Array([0.89, 0.45, 0])],
-            ['distinct-1', new Float32Array([0, 0, 1])],
-        ]);
-        const got = dedupeRetrievedMemories(items, 2, embeddings, 0.88);
-        expect(got.map(m => m.id)).toEqual(['manual-1', 'distinct-1']);
+        const got = dedupeRetrievedMemories(items, 5);
+        expect(got.map(m => m.id)).toEqual(['manual-1', 'auto-1', 'manual-2', 'auto-2']);
     });
 
-    it('keeps two distinct manual entries even when their embeddings are close', () => {
+    it('keeps higher-scored entry when identical normalized duplicates share the same source', () => {
         const items = [
-            { id: 'manual-1', content: 'Rule A for tool foo', score: 0.92, metadata: { source: 'manual' } },
-            { id: 'manual-2', content: 'Rule B for tool foo', score: 0.89, metadata: { source: 'manual' } },
+            { id: 'auto-hi', content: 'User prefers green tea', score: 0.95, metadata: { source: 'auto' } },
+            { id: 'auto-lo', content: '  user  prefers green tea ', score: 0.8, metadata: { source: 'auto' } },
         ];
-        const embeddings = new Map<string, Float32Array>([
-            ['manual-1', new Float32Array([1, 0])],
-            ['manual-2', new Float32Array([0.99, 0.1])],
-        ]);
-        const got = dedupeRetrievedMemories(items, 5, embeddings, 0.88);
-        expect(got.map(m => m.id)).toEqual(['manual-1', 'manual-2']);
-    });
-
-    it('keeps higher-scored entry when both are auto', () => {
-        const items = [
-            { id: 'auto-hi', content: 'A', score: 0.95, metadata: { source: 'auto' } },
-            { id: 'auto-lo', content: 'B', score: 0.8, metadata: { source: 'auto' } },
-        ];
-        const embeddings = new Map<string, Float32Array>([
-            ['auto-hi', new Float32Array([1, 0])],
-            ['auto-lo', new Float32Array([0.99, 0.1])],
-        ]);
-        const got = dedupeRetrievedMemories(items, 5, embeddings, 0.88);
+        const got = dedupeRetrievedMemories(items, 5);
         expect(got.map(m => m.id)).toEqual(['auto-hi']);
     });
 });

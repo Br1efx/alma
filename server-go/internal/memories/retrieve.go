@@ -266,6 +266,7 @@ func (s *Service) retrieve(ctx context.Context, req retrieveRequest, progress fu
 	if fetchOpts.limit > 0 {
 		fetchOpts.limit *= 2
 	}
+	fetchOpts.skipAccess = true
 	err = writeTx(ctx, db, func(tx *sql.Tx) error {
 		err := store.WithScanCache(tx, func() (err error) {
 			results, err = searchTx(db, tx, vec, fetchOpts)
@@ -274,7 +275,11 @@ func (s *Service) retrieve(ctx context.Context, req retrieveRequest, progress fu
 		if errors.As(err, &mismatch) {
 			return errDefer
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		results = dedupeRetrievedMemories(results, opts.limit)
+		return recordAccessTx(tx, results)
 	})
 	if mismatch != nil {
 		log.Printf("Error retrieving memories: %v", mismatch)
@@ -282,11 +287,6 @@ func (s *Service) retrieve(ctx context.Context, req retrieveRequest, progress fu
 	}
 	if err != nil {
 		return none, errDefer
-	}
-	if len(results) > 1 {
-		results = dedupeRetrievedMemories(results, opts.limit, embeddingsByIDs(ctx, db, results), recallDedupThreshold)
-	} else if opts.limit > 0 && int64(len(results)) > opts.limit {
-		results = results[:opts.limit]
 	}
 	if len(results) == 0 {
 		progress("ready", "No memories found", []Memory{})
@@ -344,50 +344,12 @@ func (s *Service) Related(ctx context.Context, query string) (memories []string,
 	return memories, true
 }
 
-const recallDedupThreshold = 0.88
-
-func embeddingsByIDs(ctx context.Context, db *sql.DB, items []any) map[string][]float32 {
-	out := make(map[string][]float32, len(items))
-	if db == nil || len(items) == 0 {
-		return out
-	}
-	marks := make([]string, 0, len(items))
-	args := make([]any, 0, len(items))
-	for _, it := range items {
-		o, ok := it.(*jsonx.Object)
-		if !ok {
-			continue
-		}
-		if id, ok := o.Val("id").(string); ok && id != "" {
-			marks = append(marks, "?")
-			args = append(args, id)
-		}
-	}
-	if len(args) == 0 {
-		return out
-	}
-	rows, err := db.QueryContext(ctx, `SELECT memory_id, embedding FROM memory_embeddings WHERE memory_id IN (`+strings.Join(marks, ", ")+`)`, args...)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var raw any
-		if err := rows.Scan(&id, &raw); err != nil {
-			continue
-		}
-		if vec, ok := parseEmbedding(raw); ok {
-			out[id] = vec
-		}
-	}
-	return out
-}
-
-// dedupeRetrievedMemories collapses near-duplicate memories before they are
-// injected into chat context, keeping manual (user-confirmed) versions over
-// auto summaries and honoring limit.
-func dedupeRetrievedMemories(items []any, limit int64, embeds map[string][]float32, simThreshold float64) []any {
+// dedupeRetrievedMemories collapses exact-duplicate memories (after content
+// normalization and lowercasing) before they are injected into chat context,
+// keeping manual (user-confirmed) versions over auto summaries and honoring
+// limit. Different wording is intentionally left to ingestion/sleep LLM dedup
+// rather than dropped by a raw cosine threshold on the recall hot path.
+func dedupeRetrievedMemories(items []any, limit int64) []any {
 	if limit <= 0 {
 		return []any{}
 	}
@@ -401,8 +363,7 @@ func dedupeRetrievedMemories(items []any, limit int64, embeds map[string][]float
 		return false
 	}
 	kept := make([]any, 0, len(items))
-	keptIDs := make([]string, 0, len(items))
-	keptNorms := make([]string, 0, len(items))
+	keptIdxByNorm := make(map[string]int, len(items))
 	keptManual := make([]bool, 0, len(items))
 
 	for _, it := range items {
@@ -410,33 +371,16 @@ func dedupeRetrievedMemories(items []any, limit int64, embeds map[string][]float
 		if !ok {
 			continue
 		}
-		id, _ := o.Val("id").(string)
 		content, _ := o.Val("content").(string)
 		norm := strings.ToLower(normalizeMemoryContent(content))
-		vec := embeds[id]
 		manual := isManual(o)
 
-		dupIdx := -1
-		for i := range kept {
-			if norm == keptNorms[i] {
-				dupIdx = i
-				break
-			}
-			kvec := embeds[keptIDs[i]]
-			if !(manual && keptManual[i]) && len(vec) > 0 && len(vec) == len(kvec) && cosineSimilarity(vec, kvec) >= simThreshold {
-				dupIdx = i
-				break
-			}
-		}
-		if dupIdx == -1 {
+		if dupIdx, exists := keptIdxByNorm[norm]; !exists {
+			keptIdxByNorm[norm] = len(kept)
 			kept = append(kept, it)
-			keptIDs = append(keptIDs, id)
-			keptNorms = append(keptNorms, norm)
 			keptManual = append(keptManual, manual)
 		} else if manual && !keptManual[dupIdx] {
 			kept[dupIdx] = it
-			keptIDs[dupIdx] = id
-			keptNorms[dupIdx] = norm
 			keptManual[dupIdx] = true
 		}
 	}

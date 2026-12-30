@@ -16,7 +16,7 @@ import {
 } from './database-schema';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { and, eq, desc, sql } from 'drizzle-orm';
-import { cosineSimilarity, normalizeMemoryContent, survivorRank } from './memory-sleep-helpers';
+import { normalizeMemoryContent, survivorRank } from './memory-sleep-helpers';
 import { MEMORY_TIME_RULES, memoryTemporalContext, temporalDuplicateIdentity } from './memory-chronology';
 import { networkFetch } from './network';
 import { app } from './headless/electron-shim';
@@ -113,6 +113,7 @@ export interface MemorySearchOptions {
     skipActivity?: boolean; // Leave out what the screen activity analyzer taught
     onlyActivity?: boolean; // Keep to it
     ownOnly?: boolean; // With userIds: leave out the memories of no user (the owner's) too
+    trackAccess?: boolean; // Default true; set false to defer accessCount/lastAccessedAt updates until after dedup/truncation
 }
 
 /**
@@ -990,38 +991,59 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
 
         // Update access metadata for retrieved memories in one transaction
         // (avoids N separate autocommit fsyncs on every memory recall).
-        const now = new Date().toISOString();
-        if (results.length > 0) {
-            const tx = this.sqlite.transaction(() => {
-                for (const memory of results) {
-                    const currentMetadata = memory.metadata as MemoryMetadata;
-                    const updatedMetadata: MemoryMetadata = {
-                        ...currentMetadata,
-                        lastAccessedAt: now,
-                        accessCount: (currentMetadata.accessCount || 0) + 1,
-                    };
-                    this.db!.update(memories).set({ metadata: updatedMetadata, updatedAt: now }).where(eq(memories.id, memory.id)).run();
-                }
-            });
-            tx();
+        if (options?.trackAccess !== false && results.length > 0) {
+            this.recordMemoryAccess(results.map(m => m.id));
         }
 
         return results;
     }
 
-    // Fetch stored embeddings for a specific set of memory IDs.
-    getMemoryEmbeddingsByIds(ids: string[]): Map<string, Float32Array> {
-        const result = new Map<string, Float32Array>();
-        if (!this.sqlite || ids.length === 0) return result;
-        const placeholders = ids.map(() => '?').join(', ');
-        const rows = this.sqlite
-            .prepare(`SELECT memory_id, embedding FROM memory_embeddings WHERE memory_id IN (${placeholders})`)
-            .all(...ids) as Array<{ memory_id: string; embedding: Buffer | string }>;
-        for (const row of rows) {
-            const vec = parseEmbedding(row.embedding);
-            if (vec) result.set(row.memory_id, vec);
+    // Update access metadata (lastAccessedAt / accessCount) for memories that
+    // actually enter context, in a single transaction.
+    recordMemoryAccess(memoryIds: string[]): void {
+        if (!this.db || !this.sqlite || memoryIds.length === 0) return;
+        const uniqueIds = Array.from(new Set(memoryIds));
+        const now = new Date().toISOString();
+        const tx = this.sqlite.transaction(() => {
+            const rows = this.db!.select({ id: memories.id, metadata: memories.metadata })
+                .from(memories)
+                .where(
+                    sql`${memories.id} IN (${sql.join(
+                        uniqueIds.map(id => sql`${id}`),
+                        sql`, `
+                    )})`
+                )
+                .all();
+            for (const row of rows) {
+                const currentMetadata = (row.metadata as MemoryMetadata | null) ?? ({} as MemoryMetadata);
+                const updatedMetadata: MemoryMetadata = {
+                    ...currentMetadata,
+                    lastAccessedAt: now,
+                    accessCount: (currentMetadata.accessCount || 0) + 1,
+                };
+                this.db!.update(memories).set({ metadata: updatedMetadata, updatedAt: now }).where(eq(memories.id, row.id)).run();
+            }
+        });
+        tx();
+    }
+
+    // Recall memories for chat context: over-fetch candidates without bumping
+    // access stats, collapse normalized exact duplicates (preferring manual
+    // over auto) and truncate to limit, then record access only for the final
+    // memories returned into context.
+    async recallMemories(queryEmbedding: number[], options?: MemorySearchOptions): Promise<MemoryWithScore[]> {
+        const limit = options?.limit ?? 10;
+        if (limit <= 0) return [];
+        const rawMemories = await this.searchMemories(queryEmbedding, {
+            ...options,
+            limit: limit * 2,
+            trackAccess: false,
+        });
+        const relevantMemories = dedupeRetrievedMemories(rawMemories, limit);
+        if (relevantMemories.length > 0 && options?.trackAccess !== false) {
+            this.recordMemoryAccess(relevantMemories.map(m => m.id));
         }
-        return result;
+        return relevantMemories;
     }
 
     // Get all memories with optional filters
@@ -1494,51 +1516,27 @@ function parseEmbedding(value: Buffer | string | number[] | unknown): Float32Arr
     return null;
 }
 
-export const MEMORY_RECALL_DEDUP_THRESHOLD = 0.88;
-
-// Collapse near-duplicate memories before injecting them into chat context so
-// a manual entry and a paraphrased auto summary don't consume multiple slots.
-// When two memories match (normalized text equality or high cosine similarity),
-// a manual (user-confirmed) entry wins over an auto entry; otherwise the higher-
-// scored entry is kept.
-export function dedupeRetrievedMemories<T extends { id: string; content: string; score: number; metadata?: unknown }>(
-    items: T[],
-    limit: number,
-    embeddingsById?: Map<string, Float32Array>,
-    simThreshold = MEMORY_RECALL_DEDUP_THRESHOLD
-): T[] {
-    if (items.length <= 1 || limit <= 0) return items.slice(0, Math.max(limit, 0));
+// Collapse exact-duplicate memories (after content normalization and
+// lowercasing) before injecting them into chat context. When two memories
+// normalize to the same text, a manual (user-confirmed) entry wins over an
+// auto entry; otherwise the higher-scored entry is kept. Different wording is
+// intentionally left to ingestion/sleep LLM dedup rather than dropped by a raw
+// cosine threshold on the recall hot path.
+export function dedupeRetrievedMemories<T extends { id: string; content: string; score: number; metadata?: unknown }>(items: T[], limit: number): T[] {
+    if (limit <= 0) return [];
+    if (items.length <= 1) return items.slice();
     const isManual = (m: T) => (m.metadata as { source?: string } | null | undefined)?.source === 'manual';
     const kept: T[] = [];
-    const keptNorms: string[] = [];
+    const keptIdxByNorm = new Map<string, number>();
 
     for (const candidate of items) {
         const norm = normalizeMemoryContent(candidate.content).toLowerCase();
-        const vec = embeddingsById?.get(candidate.id);
-        let dupIndex = -1;
-        for (let i = 0; i < kept.length; i++) {
-            if (norm === keptNorms[i]) {
-                dupIndex = i;
-                break;
-            }
-            const keptVec = embeddingsById?.get(kept[i].id);
-            if (
-                !(isManual(candidate) && isManual(kept[i])) &&
-                vec &&
-                keptVec &&
-                vec.length === keptVec.length &&
-                cosineSimilarity(vec, keptVec) >= simThreshold
-            ) {
-                dupIndex = i;
-                break;
-            }
-        }
-        if (dupIndex === -1) {
+        const dupIndex = keptIdxByNorm.get(norm);
+        if (dupIndex === undefined) {
+            keptIdxByNorm.set(norm, kept.length);
             kept.push(candidate);
-            keptNorms.push(norm);
         } else if (isManual(candidate) && !isManual(kept[dupIndex])) {
             kept[dupIndex] = candidate;
-            keptNorms[dupIndex] = norm;
         }
     }
     return kept.slice(0, limit);
