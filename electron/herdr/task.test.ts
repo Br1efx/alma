@@ -535,11 +535,33 @@ describe('withSkipPermissions (Discord: 毛丁)', () => {
 });
 
 describe('skipPermissionsOn', () => {
-    it('is on only for general.herdrSkipPermissions === true', () => {
+    it('follows general.herdrSkipPermissions and falls back to security.defaultToolMode === bypass', () => {
         expect(skipPermissionsOn({ general: { herdrSkipPermissions: true } })).toBe(true);
         expect(skipPermissionsOn({ general: { herdrSkipPermissions: 'yes' } })).toBe(false);
         expect(skipPermissionsOn({ general: {} })).toBe(false);
         expect(skipPermissionsOn(null)).toBe(false);
+        expect(skipPermissionsOn({ security: { defaultToolMode: 'bypass' } })).toBe(true);
+        expect(skipPermissionsOn({ security: { defaultToolMode: 'ask' } })).toBe(false);
+        expect(skipPermissionsOn({ security: { defaultToolMode: 'auto' } })).toBe(false);
+        expect(skipPermissionsOn({ security: { autoApproveToolRequests: true } })).toBe(true);
+        expect(skipPermissionsOn({ general: { herdrSkipPermissions: true }, security: { defaultToolMode: 'ask' } })).toBe(true);
+        expect(skipPermissionsOn({ general: { herdrSkipPermissions: false }, security: { defaultToolMode: 'bypass' } })).toBe(false);
+    });
+
+    it('attaches --dangerously-bypass-approvals-and-sandbox for codex under defaultToolMode=bypass and omits it under ask', async () => {
+        for (const mode of ['bypass', 'ask'] as const) {
+            const { deps, calls } = fakeDeps();
+            deps.skipPermissions = () => skipPermissionsOn({ security: { defaultToolMode: mode } });
+            await sendTask(deps, { workspace: 'alma', agent: 'codex', args: ['--model', 'gpt-5'], text: 'hi' });
+            const start = calls.find(c => c.method === 'agent.start');
+            const args = (start?.params.args as string[] | undefined) ?? [];
+            if (mode === 'bypass') {
+                expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
+            } else {
+                expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+            }
+            expect(args).toContain('--model');
+        }
     });
 });
 

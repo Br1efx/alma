@@ -3,9 +3,12 @@ package herdr
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/routetest"
 )
 
@@ -162,6 +165,13 @@ func TestSkipPermissions(t *testing.T) {
 		{`{"general":{"herdrSkipPermissions":"yes"}}`, false},
 		{`{"general":{"herdrSkipPermissions":false}}`, false},
 		{`{"general":{"herdrSkipPermissions":true}}`, true},
+		{`{"security":{"defaultToolMode":"ask"}}`, false},
+		{`{"security":{"defaultToolMode":"auto"}}`, false},
+		{`{"security":{"defaultToolMode":"bypass"}}`, true},
+		{`{"security":{"autoApproveToolRequests":true}}`, true},
+		{`{"security":{"defaultToolMode":"ask","autoApproveToolRequests":true}}`, true},
+		{`{"general":{"herdrSkipPermissions":true},"security":{"defaultToolMode":"ask"}}`, true},
+		{`{"general":{"herdrSkipPermissions":false},"security":{"defaultToolMode":"bypass"}}`, false},
 	} {
 		if _, err := db.Exec(`INSERT OR REPLACE INTO app_settings (id, settings_data) VALUES ('default', ?)`, c.data); err != nil {
 			t.Fatal(err)
@@ -216,5 +226,96 @@ func TestHerdrAgentForCodeBuddy(t *testing.T) {
 		if got := herdrAgentForAcpCommand(c[0], c[1:]); got != "codebuddy" {
 			t.Errorf("%v: %q", c, got)
 		}
+	}
+}
+
+// Issue #1346: security.defaultToolMode=bypass must attach the bypass flag for
+// codex (matching agy) when launching via /api/herdr/task (Legion/Lead/Herdr)
+// and report defaultPermissionMode="bypass" from /api/herdr/models.
+func TestCodexDefaultToolModeBypassAndAsk(t *testing.T) {
+	db := routetest.DB(t, defaultAgentSchema)
+	for _, tc := range []struct {
+		name            string
+		settings        string
+		wantCodexBypass bool
+		wantAgyBypass   bool
+		wantDefaultPerm string
+	}{
+		{
+			name:            "bypass",
+			settings:        `{"security":{"defaultToolMode":"bypass"}}`,
+			wantCodexBypass: true,
+			wantAgyBypass:   true,
+			wantDefaultPerm: PermissionModeBypass,
+		},
+		{
+			name:            "ask",
+			settings:        `{"security":{"defaultToolMode":"ask"}}`,
+			wantCodexBypass: false,
+			wantAgyBypass:   false,
+			wantDefaultPerm: PermissionModeAsk,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(`INSERT OR REPLACE INTO app_settings (id, settings_data) VALUES ('default', ?)`, tc.settings); err != nil {
+				t.Fatal(err)
+			}
+			for _, ag := range []struct {
+				kind       string
+				bypassFlag string
+				wantBypass bool
+			}{
+				{"codex", "--dangerously-bypass-approvals-and-sandbox", tc.wantCodexBypass},
+				{"agy", "--dangerously-skip-permissions", tc.wantAgyBypass},
+			} {
+				f := newHub()
+				f.snap = testSnap()
+				var startedArgs []string
+				f.calls["tab.create"] = func(*jsonx.Object) (any, *jsonx.Object) {
+					return map[string]any{"tab": map[string]any{"tab_id": "t9"}, "root_pane": map[string]any{"pane_id": "p9"}}, nil
+				}
+				f.calls["agent.start"] = func(p *jsonx.Object) (any, *jsonx.Object) {
+					startedArgs = strsOf(p.Val("args"))
+					return map[string]any{}, nil
+				}
+				f.calls["agent.prompt"] = func(*jsonx.Object) (any, *jsonx.Object) {
+					return map[string]any{"started": true}, nil
+				}
+				f.calls["pane.read"] = func(*jsonx.Object) (any, *jsonx.Object) {
+					return map[string]any{"read": map[string]any{"text": ""}}, nil
+				}
+				f.calls["tab.rename"] = func(*jsonx.Object) (any, *jsonx.Object) {
+					return map[string]any{"ok": true}, nil
+				}
+				reg, svc := hubReg(f)
+				svc.DB = func() *sql.DB { return db }
+				routetest.Obj(t, reg, "POST", "/api/herdr/task", `{"workspace":"Alma","agent":"`+ag.kind+`","args":["--model","m1"],"text":"hi"}`, 200)
+				hasBypass := slices.Contains(startedArgs, ag.bypassFlag)
+				if hasBypass != ag.wantBypass {
+					t.Fatalf("%s (%s): args=%v, has %s=%v, want %v", ag.kind, tc.name, startedArgs, ag.bypassFlag, hasBypass, ag.wantBypass)
+				}
+				wantMode := PermissionModeAsk
+				if ag.wantBypass {
+					wantMode = PermissionModeBypass
+				}
+				if gotMode := PermissionModeFromArgs(ag.kind, startedArgs); gotMode != wantMode {
+					t.Fatalf("%s (%s): PermissionModeFromArgs(%v) = %q, want %q", ag.kind, tc.name, startedArgs, gotMode, wantMode)
+				}
+
+				req := httptest.NewRequest(http.MethodGet, "/api/herdr/models?agent="+ag.kind, nil)
+				w := httptest.NewRecorder()
+				if err := svc.agentModelsRoute(w, req, nil, false); err != nil {
+					t.Fatal(err)
+				}
+				v, err := jsonx.Parse(w.Body.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				o, _ := jsonx.AsObject(v)
+				if got, _ := o.Val("defaultPermissionMode").(string); got != tc.wantDefaultPerm {
+					t.Fatalf("%s (%s): /api/herdr/models defaultPermissionMode = %q, want %q", ag.kind, tc.name, got, tc.wantDefaultPerm)
+				}
+			}
+		})
 	}
 }

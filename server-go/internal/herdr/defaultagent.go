@@ -23,6 +23,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/toolapproval"
 )
 
 var (
@@ -247,9 +248,25 @@ func versionBins(root string) []string {
 	return out
 }
 
+// skipPermissionsFromSettings reports whether coding agents started by Herdr
+// should skip permission prompts: explicit general.herdrSkipPermissions wins
+// when set, otherwise security.defaultToolMode == "bypass" (or legacy
+// security.autoApproveToolRequests == true) enables bypass.
+func skipPermissionsFromSettings(settings *jsonx.Object) bool {
+	if settings == nil {
+		return false
+	}
+	if general, ok := jsonx.AsObject(settings.Val("general")); ok {
+		if on, ok := general.Val("herdrSkipPermissions").(bool); ok {
+			return on
+		}
+	}
+	return toolapproval.DefaultModeOf(settings) == toolapproval.ModeBypass || toolapproval.AutoApproveOn(settings)
+}
+
 // skipPermissions is Settings → General's "Start Claude Code and Codex
-// without permission prompts" (general.herdrSkipPermissions), off when it
-// can't be read.
+// without permission prompts" (general.herdrSkipPermissions), falling back to
+// security.defaultToolMode == "bypass" when unset; off when it can't be read.
 func (s *Service) skipPermissions(ctx context.Context) bool {
 	if s.DB == nil || s.DB() == nil {
 		return false
@@ -263,13 +280,5 @@ func (s *Service) skipPermissions(ctx context.Context) bool {
 		return false
 	}
 	settings, _ := jsonx.AsObject(v)
-	if settings == nil {
-		return false
-	}
-	general, _ := jsonx.AsObject(settings.Val("general"))
-	if general == nil {
-		return false
-	}
-	on, _ := general.Val("herdrSkipPermissions").(bool)
-	return on
+	return skipPermissionsFromSettings(settings)
 }

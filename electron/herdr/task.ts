@@ -620,9 +620,18 @@ export function withSkipPermissions(agent: string, args: string[] | undefined): 
     return [...flags, ...(args ?? [])];
 }
 
-/** Settings → General's general.herdrSkipPermissions: on only when set to true. */
+/**
+ * Whether coding agents started by Herdr should skip permission prompts:
+ * explicit general.herdrSkipPermissions wins when set, otherwise
+ * security.defaultToolMode === 'bypass' (or legacy security.autoApproveToolRequests).
+ */
 export function skipPermissionsOn(settings: unknown): boolean {
-    return (settings as { general?: { herdrSkipPermissions?: unknown } } | null | undefined)?.general?.herdrSkipPermissions === true;
+    const s = settings as {
+        general?: { herdrSkipPermissions?: unknown };
+        security?: { defaultToolMode?: unknown; autoApproveToolRequests?: unknown };
+    } | null | undefined;
+    if (typeof s?.general?.herdrSkipPermissions === 'boolean') return s.general.herdrSkipPermissions;
+    return s?.security?.defaultToolMode === 'bypass' || s?.security?.autoApproveToolRequests === true;
 }
 
 /** Opens an agent in a fresh pane; returns the name herdr knows it by, if it started it. */
