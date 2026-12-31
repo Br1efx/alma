@@ -1024,7 +1024,7 @@ Prefer keeping the store clean: when the new memory adds no genuinely new inform
                 this.db!.update(memories).set({ metadata: updatedMetadata, updatedAt: now }).where(eq(memories.id, row.id)).run();
             }
         });
-        tx();
+        tx.immediate();
     }
 
     // Recall memories for chat context: over-fetch candidates without bumping
