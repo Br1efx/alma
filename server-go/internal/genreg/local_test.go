@@ -131,3 +131,38 @@ func TestSteerAppendTake(t *testing.T) {
 		t.Fatalf("misaligned append: %v %s", ids, b)
 	}
 }
+
+func TestResetDroppedPreservesLocalClaimsAndReportsDropped(t *testing.T) {
+	var r Registry
+	localTurn(t, &r, "loc-turn", "turn-local")
+	r.NodeSetGen("node-running", 5)
+	r.NodeSetGen("go-nonlocal", 6)
+	r.GoOwnGen("go-nonlocal", "turn-nonlocal", 6)
+
+	if !r.ClaimIdle("lane-node", "c-node") {
+		t.Fatal("claim lane-node failed")
+	}
+	gidNode := r.Reserve("lane-node", "c-node")
+	if !r.ClaimIdle("lane-local", "c-local") {
+		t.Fatal("claim lane-local failed")
+	}
+	gidLocal := r.Reserve("lane-local", "c-local")
+
+	turns, dropped := r.ResetDropped(func(cid string) bool { return cid == "c-local" })
+	if !reflect.DeepEqual(turns, []string{"turn-nonlocal"}) {
+		t.Fatalf("turns = %v, want [turn-nonlocal]", turns)
+	}
+	wantDropped := []string{"go-nonlocal", "lane-node", "node-running"}
+	if !reflect.DeepEqual(dropped, wantDropped) {
+		t.Fatalf("dropped = %v, want %v", dropped, wantDropped)
+	}
+	if !r.Local("loc-turn") {
+		t.Fatal("local running turn was dropped")
+	}
+	if !r.Claimed("lane-local") || !r.Reserved(gidLocal) {
+		t.Fatal("local-prepare claim or its reservation was dropped")
+	}
+	if r.Claimed("lane-node") || r.Reserved(gidNode) {
+		t.Fatal("Node-bound claim or its reservation survived reset")
+	}
+}

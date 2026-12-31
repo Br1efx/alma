@@ -2,6 +2,7 @@ package threads
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/yetone/alma/server-go/internal/genreg"
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
+	"github.com/yetone/alma/server-go/internal/routetest"
 )
 
 // ctlLog is the order of everything Node and the runner saw.
@@ -656,5 +659,116 @@ func TestGoExecutedSupersedeHandedBack(t *testing.T) {
 	evs := h.log.snapshot()
 	if indexOf(evs, "abort u1") >= 0 || indexOf(evs, "release u1") < 0 || indexOf(evs, "release u1") > indexOf(evs, "node:message generate_response") {
 		t.Fatalf("events %v", evs)
+	}
+}
+
+func TestBridgeDownNotifiesDroppedRoomClaimsAndPreservesLocalPrepare(t *testing.T) {
+	h := newCtlHarness(t)
+	var mu sync.Mutex
+	var events []struct{ typ, tid string }
+	h.svc.OnBroadcast = func(frame []byte) {
+		v, err := jsonx.Parse(frame)
+		if err != nil {
+			return
+		}
+		top, ok := jsonx.AsObject(v)
+		if !ok {
+			return
+		}
+		typ, _ := top.Val("type").(string)
+		data, _ := jsonx.AsObject(top.Val("data"))
+		if data == nil {
+			return
+		}
+		tid, _ := data.Val("threadId").(string)
+		if tid == "" {
+			tid, _ = data.Val("id").(string)
+		}
+		mu.Lock()
+		events = append(events, struct{ typ, tid string }{typ, tid})
+		mu.Unlock()
+	}
+
+	// Simulate two Room wakes forwarded to Node (claims in flight) and one
+	// claim still being prepared locally in Go.
+	_, sent1, _ := h.svc.StartTurn("lane-1", []byte(`{"type":"generate_response","data":{"threadId":"lane-1","source":"bot-room","userMessage":{"role":"user","parts":[{"type":"text","text":"hi"}]}}}`))
+	_, sent2, _ := h.svc.StartTurn("lane-2", []byte(`{"type":"generate_response","data":{"threadId":"lane-2","source":"bot-room","userMessage":{"role":"user","parts":[{"type":"text","text":"hi"}]}}}`))
+	if !sent1 || !sent2 {
+		t.Fatalf("expected StartTurn to send both wakes: %v %v", sent1, sent2)
+	}
+	h.nextMessage(t)
+	h.nextMessage(t)
+
+	localCID, ok := h.svc.ClaimIdle("lane-local")
+	if !ok {
+		t.Fatal("ClaimIdle(lane-local) failed")
+	}
+	h.svc.localClaims.Store(localCID, struct{}{})
+	defer h.svc.localClaims.Delete(localCID)
+
+	h.up.Close(websocket.StatusGoingAway, "")
+	h.waitBusy(t, "lane-1", false)
+	h.waitBusy(t, "lane-2", false)
+
+	if !h.svc.Busy("lane-local") {
+		t.Fatal("local-prepare claim should survive bridge disconnect")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		gotErr := map[string]bool{}
+		gotGenFalse := map[string]bool{}
+		for _, ev := range events {
+			if ev.typ == "generation_error" {
+				gotErr[ev.tid] = true
+			}
+			if ev.typ == "thread_generating" {
+				gotGenFalse[ev.tid] = true
+			}
+		}
+		done := gotErr["lane-1"] && gotErr["lane-2"] && gotGenFalse["lane-1"] && gotGenFalse["lane-2"]
+		badLocal := gotErr["lane-local"] || gotGenFalse["lane-local"]
+		snap := append([]struct{ typ, tid string }(nil), events...)
+		mu.Unlock()
+		if badLocal {
+			t.Fatalf("local-prepare claim must not be notified as dropped: events=%+v", snap)
+		}
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing bridge-down notifications: events=%+v", snap)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestNotifyDroppedTurnResetsDBAndEmitsEvents(t *testing.T) {
+	h := newCtlHarness(t)
+	db := routetest.DB(t, `CREATE TABLE chat_threads (id TEXT PRIMARY KEY, is_generating INTEGER, updated_at TEXT);`)
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, is_generating, updated_at) VALUES ('lane-x', 1, '2026-01-01T00:00:00.000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.ctl.DB = func() *sql.DB { return db }
+	var got []string
+	h.svc.OnBroadcast = func(frame []byte) {
+		v, _ := jsonx.Parse(frame)
+		top, _ := jsonx.AsObject(v)
+		if top != nil {
+			typ, _ := top.Val("type").(string)
+			got = append(got, typ)
+		}
+	}
+
+	h.svc.notifyDroppedTurn("lane-x", "bridge down")
+	var gen int
+	if err := db.QueryRow(`SELECT is_generating FROM chat_threads WHERE id = 'lane-x'`).Scan(&gen); err != nil {
+		t.Fatal(err)
+	}
+	if gen != 0 {
+		t.Fatalf("is_generating = %d, want 0", gen)
+	}
+	if strings.Join(got, ",") != "thread_generating,generation_error" {
+		t.Fatalf("events = %v, want [thread_generating generation_error]", got)
 	}
 }

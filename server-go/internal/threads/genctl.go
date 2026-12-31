@@ -642,7 +642,10 @@ func (s *Service) onTurnRun(raw json.RawMessage, gid uint64) {
 
 // onBridgeDown: Node forgot its turns' controllers (or Node is gone). Its
 // side stops them (GoTurnBridge.dispose) when it is still up; the Go turns
-// stop here, and the registry starts over from Node's sync.
+// stop here, and the registry starts over from Node's sync. In-flight
+// local-prepare claims stay intact; dropped Node-bound claims and turns emit
+// a reset + generation_error to in-process subscribers so waiting callers
+// (such as Bot Room lanes) can retry instead of hanging silently.
 func (s *Service) onBridgeDown() {
 	if s.ctl == nil {
 		return
@@ -651,9 +654,52 @@ func (s *Service) onBridgeDown() {
 	s.failCalls()  // lifecycle endgame F4
 	// G7: a Node that comes back has empty wire-ratio and thrash maps.
 	turnprep.ForgetWireStates()
-	for _, turnID := range s.ctl.Gen.Reset() {
+	turns, droppedThreads := s.ctl.Gen.ResetDropped(func(claimID string) bool {
+		_, ok := s.localClaims.Load(claimID)
+		return ok
+	})
+	for _, turnID := range turns {
 		log.Printf("[genctl] bridge down: go turn %s stopped", turnID)
 		s.ctl.Runner.Abort(turnID)
+	}
+	for _, threadID := range droppedThreads {
+		s.notifyDroppedTurn(threadID, "Internal server bridge disconnected while the turn was in flight.")
+	}
+}
+
+// notifyDroppedTurn clears a stale is_generating flag and delivers a synthetic
+// terminal event to in-process OnBroadcast listeners when a Node-bound turn or
+// claim is lost on bridge disconnect or failed delivery.
+func (s *Service) notifyDroppedTurn(threadID, errMsg string) {
+	if threadID == "" || s.ctl == nil {
+		return
+	}
+	if s.ctl.Gen.Running(threadID) || s.ctl.Gen.Claimed(threadID) {
+		return
+	}
+	if db := s.ctl.DB; db != nil && db() != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = db().ExecContext(rctx, `UPDATE chat_threads SET is_generating = 0, updated_at = ? WHERE id = ? AND is_generating != 0`,
+			time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), threadID)
+		rcancel()
+	}
+	s.emitDroppedEvent("thread_generating", map[string]any{"id": threadID, "isGenerating": false, "reason": "reset"})
+	s.emitDroppedEvent("generation_error", map[string]any{"threadId": threadID, "error": errMsg})
+}
+
+func (s *Service) emitDroppedEvent(typ string, data any) {
+	frame := jsonx.NewObject()
+	frame.Set("type", typ)
+	frame.Set("data", data)
+	frame.Set("timestamp", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	msg := jsonx.Marshal(frame)
+	obj := sideEffectData(typ, data)
+	s.localMu.Lock()
+	s.outcomes.onThreadEvent(typ, obj, time.Now())
+	s.replaces.onThreadEvent(typ, obj)
+	s.localMu.Unlock()
+	if s.OnBroadcast != nil {
+		s.OnBroadcast(msg)
 	}
 }
 
@@ -739,7 +785,9 @@ func (s *Service) idleClaimed(threadID, claimID, clientID string, frame []byte) 
 	if cl.Gid == 0 {
 		return false
 	}
+	s.localClaims.Store(claimID, struct{}{})
 	go func() {
+		defer s.localClaims.Delete(claimID)
 		if s.ctl.Gen.Writing(threadID) {
 			if waited, done := s.ctl.Gen.WaitWrites(threadID, writeWait); done {
 				log.Printf("[genctl] send %s on thread %s: waited %v for a Go write", claimID, threadID, waited.Round(time.Millisecond))
@@ -773,6 +821,9 @@ func (s *Service) idleClaimed(threadID, claimID, clientID string, frame []byte) 
 			defer cancel()
 			err := s.Channel.WaitUpstream(ctx)
 			if err == nil {
+				// Once handed off over the bridge, a subsequent bridge drop
+				// must treat this claim as Node-bound rather than local.
+				s.localClaims.Delete(claimID)
 				err = s.Channel.SendUpstream(ctx, jsonx.Marshal(env))
 			}
 			if err != nil {
@@ -781,6 +832,7 @@ func (s *Service) idleClaimed(threadID, claimID, clientID string, frame []byte) 
 				if fwd != nil {
 					log.Printf("[GoTurn] WARN send %s on thread %s: user row %s written, the frame did not reach Node", claimID, threadID, fwd.ID)
 				}
+				s.notifyDroppedTurn(threadID, "Internal server bridge disconnected before the turn could start.")
 				return
 			}
 			if fwd != nil && fwd.TimeClues {

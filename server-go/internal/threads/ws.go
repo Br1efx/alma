@@ -186,6 +186,10 @@ type Service struct {
 	// G7 (d) (idleprep.go): the idle driver's sends being prepared, by
 	// thread (*idlePrep).
 	preps sync.Map
+	// localClaims tracks claim IDs currently being built locally in Go
+	// (idleClaimed / idleTurn / awakeTurn) before any handoff to Node, so
+	// a transient /ws/threads bridge drop does not wipe them mid-prepare.
+	localClaims sync.Map
 
 	// G7 part 6 (localhub.go): LocalHub reports that Go's hub may serve
 	// the clients alone (the lazy Node child is idle); nil = never. Demand

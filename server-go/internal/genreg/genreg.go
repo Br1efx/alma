@@ -512,35 +512,89 @@ func (r *Registry) OrderedSplit() (all, nonLocal, local []string) {
 // Reset empties the registry (the bridge to Node dropped) and returns the Go
 // turns it held.
 func (r *Registry) Reset() []string {
+	turns, _ := r.ResetDropped(nil)
+	return turns
+}
+
+// ResetDropped empties Node-backed entries and claims when the bridge to Node
+// drops, preserving Node-less turns (r.local) and any in-flight local-prepare
+// claims for which keepClaim returns true. It returns the aborted non-local Go
+// turn IDs and the sorted thread IDs whose in-flight Node turn or turn claim
+// was dropped so callers (such as Bot Room lanes) can recover instead of
+// hanging until timeout.
+func (r *Registry) ResetDropped(keepClaim func(claimID string) bool) (turns, droppedThreads []string) {
 	r.mu.Lock()
 	keep := r.localLocked()
 	kept := make(map[string]bool, len(keep))
 	for _, th := range keep {
 		kept[th] = true
 	}
-	var turns []string
+	droppedSet := map[string]bool{}
 	for th, e := range r.m {
-		if e.Owner == OwnerGo && !kept[th] {
-			turns = append(turns, e.TurnID)
+		if !kept[th] {
+			droppedSet[th] = true
+			if e.Owner == OwnerGo {
+				turns = append(turns, e.TurnID)
+			}
+		}
+	}
+	keptClaims := map[string]bool{}
+	var newClaims map[string]map[string]string
+	var newClaimOf map[string]string
+	for cid, th := range r.claimOf {
+		dec := r.claims[th][cid]
+		if keepClaim != nil && keepClaim(cid) {
+			keptClaims[cid] = true
+			if newClaims == nil {
+				newClaims = map[string]map[string]string{}
+				newClaimOf = map[string]string{}
+			}
+			if newClaims[th] == nil {
+				newClaims[th] = map[string]string{}
+			}
+			newClaims[th][cid] = dec
+			newClaimOf[cid] = th
+			continue
+		}
+		if !kept[th] && (dec == DecisionTurn || dec == DecisionSupersede) {
+			droppedSet[th] = true
+		}
+	}
+	var newReserved map[uint64]reservation
+	if len(keptClaims) > 0 {
+		for gid, res := range r.reserved {
+			if keptClaims[res.claimID] {
+				if newReserved == nil {
+					newReserved = map[uint64]reservation{}
+				}
+				newReserved[gid] = res
+			}
 		}
 	}
 	m, seq, steers, bodies := r.m, r.seq, r.steers, r.bodies
 	r.m, r.seq = nil, nil
-	r.claims, r.claimOf = nil, nil
+	r.claims, r.claimOf = newClaims, newClaimOf
 	r.steers, r.bodies, r.ack = nil, nil, 0
-	r.reserved = nil
+	r.reserved = newReserved
 	// G7 (d): a Node-less turn and its queue do not need Node.
 	for _, th := range keep {
 		r.setLocked(th, m[th])
 		r.seq[th] = seq[th]
 		r.keepQueueLocked(th, steers, bodies)
 	}
-	r.mu.Unlock()
-	sort.Strings(turns)
-	if len(turns) > 0 {
-		log.Printf("[genreg] reset: %d go turn(s) dropped", len(turns))
+	for th := range newClaims {
+		delete(droppedSet, th)
 	}
-	return turns
+	r.mu.Unlock()
+	for th := range droppedSet {
+		droppedThreads = append(droppedThreads, th)
+	}
+	sort.Strings(turns)
+	sort.Strings(droppedThreads)
+	if len(turns) > 0 || len(droppedThreads) > 0 {
+		log.Printf("[genreg] reset: %d go turn(s) dropped, %d thread(s) affected", len(turns), len(droppedThreads))
+	}
+	return turns, droppedThreads
 }
 
 // SteerSet replaces the thread's steering queue (B28: Node's

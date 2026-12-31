@@ -114,6 +114,8 @@ func idleSendThread(msg []byte) string {
 // idleTurn enters the claimed send and runs its Node-less turn, or hands
 // it to Node; it owns the client's frames until it gives them on.
 func (s *Service) idleTurn(st *clientState, id string, msg []byte, cl claimRef) {
+	s.localClaims.Store(cl.ID, struct{}{})
+	defer s.localClaims.Delete(cl.ID)
 	if s.ctl.Gen.Writing(cl.ThreadID) {
 		if waited, done := s.ctl.Gen.WaitWrites(cl.ThreadID, writeWait); done {
 			log.Printf("[genctl] send %s on thread %s: waited %v for a Go write", cl.ID, cl.ThreadID, waited.Round(time.Millisecond))
@@ -138,6 +140,7 @@ func (s *Service) idleTurn(st *clientState, id string, msg []byte, cl claimRef) 
 		if why == "entry" {
 			back = entryWakeWhy(entryWhy) // G452
 		}
+		s.localClaims.Delete(cl.ID)
 		s.attach(st, id, "generate_response (given back: "+back+")")
 	}
 	if s.idleRun(msg, cl, row, toNode) {

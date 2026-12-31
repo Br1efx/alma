@@ -128,6 +128,8 @@ func (s *Service) awakeSend(msg []byte, cl claimRef) bool {
 // awakeTurn is forward for a send awakeSend took: entered as forward
 // enters it, then run Node-less, or forwarded with what was done.
 func (s *Service) awakeTurn(st *clientState, id string, msg []byte, cl claimRef) {
+	s.localClaims.Store(cl.ID, struct{}{})
+	defer s.localClaims.Delete(cl.ID)
 	if s.ctl.Gen.Writing(cl.ThreadID) {
 		if waited, done := s.ctl.Gen.WaitWrites(cl.ThreadID, writeWait); done {
 			log.Printf("[genctl] send %s on thread %s: waited %v for a Go write", cl.ID, cl.ThreadID, waited.Round(time.Millisecond))
@@ -140,6 +142,7 @@ func (s *Service) awakeTurn(st *clientState, id string, msg []byte, cl claimRef)
 	branches := json.Unmarshal(msg, &f) == nil && (awakeBranch(f) != "plain" || awakeChannelInGo() && truthy(f.Data.Source))
 	row := s.entryClaimAs(msg, cl, plugins, branches)
 	if row == nil {
+		s.localClaims.Delete(cl.ID)
 		s.forwardWith(st.c, id, msg, cl, plugins, nil) // entry stays in Node: forward's send
 		return
 	}
@@ -152,6 +155,7 @@ func (s *Service) awakeTurn(st *clientState, id string, msg []byte, cl claimRef)
 		if fwd.ID == "" {
 			fwd = nil // a retry or a regenerate: no row for Node to take
 		}
+		s.localClaims.Delete(cl.ID)
 		s.forwardWith(st.c, id, msg, cl, plugins, fwd)
 	})
 	if ok {
