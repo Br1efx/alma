@@ -70,6 +70,25 @@ func (t *turn) endStateByGo() bool {
 	return ok
 }
 
+// localBroadcaster is threads.Service's in-process broadcast fallback for
+// Node-less turns whose bridge send failed (Node holds no side of them).
+type localBroadcaster interface {
+	BroadcastLocal(typ string, data any)
+}
+
+func (t *turn) broadcastLocalOrBridge(ctx context.Context, typ string, data any) error {
+	err := t.r.Threads.Broadcast(ctx, typ, data, nil)
+	if err == nil || !t.nodeLess() {
+		return err
+	}
+	if lb, ok := t.r.Threads.(localBroadcaster); ok {
+		log.Printf("[turns] go turn %s: %s via bridge failed (%v); broadcasting locally for Node-less turn", t.p.TurnID, typ, err)
+		lb.BroadcastLocal(typ, data)
+		return nil
+	}
+	return err
+}
+
 // writeEndState is finalizeTurn's end-state writes for the finish's
 // EndState id: generation_completed (D3), isGenerating false, then
 // thread_generating false, then the context usage (D3); after a fence (the
@@ -81,11 +100,14 @@ func (t *turn) writeEndState(resp *nodebridge.TurnFinishResponse) {
 	ctx, cancel := context.WithTimeout(context.Background(), bridgeCallTimeout)
 	defer cancel()
 	req := nodebridge.TurnEndStateRequest{ID: resp.EndState}
+	nodeLess := t.nodeLess()
 	ok := true
 	if len(resp.Completed) > 0 {
-		if err := t.r.Threads.Broadcast(ctx, "generation_completed", resp.Completed, nil); err != nil {
+		if err := t.broadcastLocalOrBridge(ctx, "generation_completed", resp.Completed); err != nil {
 			log.Printf("[turns] go turn %s: generation_completed: %v (Node sends it)", t.p.TurnID, err)
-			ok = false
+			if !nodeLess {
+				ok = false
+			}
 		} else {
 			req.Completed = true
 		}
@@ -94,9 +116,11 @@ func (t *turn) writeEndState(resp *nodebridge.TurnFinishResponse) {
 		if _, err := t.r.DB().ExecContext(ctx, `UPDATE chat_threads SET is_generating = 0, updated_at = ? WHERE id = ?`, jsISO(time.Now()), threadID); err != nil {
 			log.Printf("[turns] go turn %s: end state is_generating: %v (Node writes it)", t.p.TurnID, err)
 			ok = false
-		} else if err := t.r.Threads.Broadcast(ctx, "thread_generating", map[string]any{"id": threadID, "isGenerating": false}, nil); err != nil {
+		} else if err := t.broadcastLocalOrBridge(ctx, "thread_generating", map[string]any{"id": threadID, "isGenerating": false}); err != nil {
 			log.Printf("[turns] go turn %s: end state thread_generating: %v (Node writes it)", t.p.TurnID, err)
-			ok = false
+			if !nodeLess {
+				ok = false
+			}
 		} else {
 			req.Written = true
 		}
@@ -110,7 +134,7 @@ func (t *turn) writeEndState(resp *nodebridge.TurnFinishResponse) {
 		}
 	}
 	if ok && len(resp.GenerationError) > 0 {
-		if err := t.r.Threads.Broadcast(ctx, "generation_error", resp.GenerationError, nil); err != nil {
+		if err := t.broadcastLocalOrBridge(ctx, "generation_error", resp.GenerationError); err != nil {
 			log.Printf("[turns] go turn %s: generation_error: %v (Node sends it)", t.p.TurnID, err)
 		} else {
 			req.ErrorSent = true

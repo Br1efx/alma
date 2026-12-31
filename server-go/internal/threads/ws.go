@@ -680,6 +680,14 @@ func (s *Service) Broadcast(ctx context.Context, typ string, data any, partTypes
 	return err
 }
 
+// BroadcastLocal delivers a thread-sync event through Go's local hub
+// (side effects, OnBroadcast, and connected clients) without going through
+// the Node bridge. Used as a fallback for Node-less turns whose bridge send
+// failed while Node is reconnecting or down.
+func (s *Service) BroadcastLocal(typ string, data any) {
+	s.localBroadcast(typ, data)
+}
+
 // wakeBroadcastWait bounds Broadcast's wait for a waking Node's bridge.
 const wakeBroadcastWait = 30 * time.Second
 

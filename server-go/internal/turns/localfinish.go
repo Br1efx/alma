@@ -378,6 +378,9 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 		resp.Completed = jsonx.Marshal(a.completed)
 	} else if a.completedWhy != "" {
 		localGap(t, "generation_completed: "+a.completedWhy)
+		if captured == nil && !t.isAborted() {
+			resp.Completed = jsonx.Marshal(t.localCompletedFallback(o, facts, u, uwhy, hbQuiet))
+		}
 	}
 	switch {
 	case a.usageUpdate != nil:
@@ -512,7 +515,8 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 		text := formatCapturedError(captured)
 		g := t.localErrorHead()
 		g.Set("error", text.Value())
-		if err := t.r.Threads.Broadcast(ctx, "generation_error", jsonx.Marshal(g), nil); err != nil {
+		payload := json.RawMessage(jsonx.Marshal(g))
+		if err := t.broadcastLocalOrBridge(ctx, "generation_error", payload); err != nil {
 			log.Printf("[local-finish] turn %s: generation_error: %v", p.TurnID, err)
 		}
 		if src := t.localSource(); isAutomatedFailureNoticeSource(src) {
@@ -523,6 +527,73 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 		resp.EndState = t.localEndStateID()
 	}
 	return resp
+}
+
+// localCompletedFallback builds a minimal generation_completed payload for a
+// Node-less turn when buildFinishAnswer declined for parity reasons (for
+// example, finalizeGo skipped so finIngredients is nil, trace was disabled, or
+// provider usage omitted token detail sub-objects). Unlike a Node-backed turn,
+// no Node handler exists to emit generation_completed in its place, so leaving
+// resp.Completed empty stalls in-process subscribers such as Bot Rooms until
+// their 30-minute idle timeout.
+func (t *turn) localCompletedFallback(o *nodebridge.TurnOutcome, facts *FinishFacts, u usageNums, uwhy string, hbQuiet bool) *jsonx.Object {
+	p := t.p
+	c := jsonx.NewObject()
+	c.Set("threadId", p.ThreadID)
+	c.Set("assistantMessageId", o.MessageStorageID)
+	src := ""
+	if e := p.GoEntered; e != nil {
+		if e.HasSource {
+			c.Set("source", e.Source)
+			src, _ = e.Source.(string)
+		}
+		if e.HasCronRunID {
+			c.Set("cronRunId", e.CronRunID)
+		}
+		if e.HasCronAttemptID {
+			c.Set("cronAttemptId", e.CronAttemptID)
+		}
+	}
+	if o.AlmaNotificationOverview != nil && *o.AlmaNotificationOverview != "" {
+		c.Set("notificationOverview", *o.AlmaNotificationOverview)
+	}
+	if (facts != nil && facts.ChannelMapped) || isChannelSource(src) {
+		c.Set("channelMapped", true)
+	}
+	quiet := hbQuiet
+	if src == "cron" || src == "recovery" {
+		quiet = quiet || facts == nil || facts.CronForWhy != "" || facts.CronFor
+	}
+	if quiet {
+		c.Set("quiet", true)
+	}
+	c.Set("model", p.ModelID)
+	c.Set("providerId", p.ProviderID)
+	if uwhy == "" && u.present {
+		uo := jsonx.NewObject()
+		setNum(uo, "inputTokens", u.in)
+		setNum(uo, "outputTokens", u.out)
+		setNum(uo, "totalTokens", u.total)
+		setNum(uo, "reasoningTokens", u.reasoning)
+		setNum(uo, "cachedInputTokens", u.cacheRead)
+		setNum(uo, "cacheWriteInputTokens", o.CacheWriteInputTokens)
+		c.Set("usage", uo)
+	}
+	c.Set("toolCallsCount", float64(len(o.ToolTimingTracker.Durations)))
+	dur := 0.0
+	clocks := t.finIngredients
+	if clocks == nil || clocks.PerfOffsetMs == nil || clocks.GenerationRequestedAt == nil {
+		clocks = p.FinalizeWindow
+	}
+	if o.LastStreamAtMs != nil && clocks != nil && clocks.PerfOffsetMs != nil && clocks.GenerationRequestedAt != nil {
+		last := *o.LastStreamAtMs - *clocks.PerfOffsetMs
+		dur = mathRound(last - *clocks.GenerationRequestedAt)
+	}
+	c.Set("durationMs", dur)
+	if o.TurnEndReason != nil {
+		c.Set("turnEndReason", *o.TurnEndReason)
+	}
+	return c
 }
 
 // localUsageNow sends the turn-end context usage at once (a captured error

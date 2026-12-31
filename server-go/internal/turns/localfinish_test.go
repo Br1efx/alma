@@ -433,3 +433,138 @@ func TestLocalErrorEndFinalizesOp(t *testing.T) {
 		t.Fatal(row)
 	}
 }
+
+func TestLocalFinishCompletedFallback(t *testing.T) {
+	tr, _, _, _, _ := localFinishTurn(t)
+	tr.p.GoEntered = &nodebridge.TurnEnteredFacts{Source: "bot-room", HasSource: true}
+	perf, reqAt, last := 0.0, 1000.0, 2250.0
+	tr.p.FinalizeWindow = &nodebridge.TurnFinalizeResponse{PerfOffsetMs: &perf, GenerationRequestedAt: &reqAt}
+	reason := "stop"
+	// finIngredients is nil, TraceByGo is false, and TotalUsage omits token detail sub-objects.
+	o := &nodebridge.TurnOutcome{
+		MessageStorageID: "th--a",
+		TotalUsage:       json.RawMessage(`{"inputTokens":10,"outputTokens":5}`),
+		LastStreamAtMs:   &last,
+		TurnEndReason:    &reason,
+		AllSteps:         json.RawMessage(`[{"finishReason":"stop"}]`),
+	}
+	resp, err := (localBridge{tr}).TurnFinish(context.Background(), nodebridge.TurnFinishRequest{Outcome: o})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Completed) == 0 {
+		t.Fatal("expected fallback generation_completed payload for Node-less turn")
+	}
+	v, err := jsonx.Parse(resp.Completed)
+	if err != nil {
+		t.Fatalf("bad completed JSON %q: %v", string(resp.Completed), err)
+	}
+	c, ok := jsonx.AsObject(v)
+	if !ok || c.Val("threadId") != "th" || c.Val("assistantMessageId") != "th--a" ||
+		c.Val("source") != "bot-room" || c.Val("model") != "m" || c.Val("providerId") != "p" ||
+		c.Val("durationMs") != float64(1250) || c.Val("turnEndReason") != "stop" {
+		t.Fatalf("unexpected fallback completed payload: %s", string(resp.Completed))
+	}
+}
+
+type rawTypeThreads struct {
+	mu          sync.Mutex
+	sent        []sentBroadcast
+	broadcastFn func(typ string, data any) error
+	localSent   []sentBroadcast
+}
+
+func (f *rawTypeThreads) Broadcast(_ context.Context, typ string, data any, _ []string) error {
+	if f.broadcastFn != nil {
+		if err := f.broadcastFn(typ, data); err != nil {
+			return err
+		}
+	}
+	// Encode the exact way threads.Service.localBroadcast does so []byte vs json.RawMessage bugs surface.
+	frame := jsonx.NewObject()
+	frame.Set("type", typ)
+	frame.Set("data", data)
+	f.mu.Lock()
+	f.sent = append(f.sent, sentBroadcast{typ, string(jsonx.Marshal(frame))})
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *rawTypeThreads) BroadcastLocal(typ string, data any) {
+	frame := jsonx.NewObject()
+	frame.Set("type", typ)
+	frame.Set("data", data)
+	f.mu.Lock()
+	f.localSent = append(f.localSent, sentBroadcast{typ, string(jsonx.Marshal(frame))})
+	f.mu.Unlock()
+}
+
+func (f *rawTypeThreads) Fence(context.Context) error { return nil }
+
+func TestLocalFinishCapturedErrorBroadcastsJSONObject(t *testing.T) {
+	tr, _, _, _, _ := localFinishTurn(t)
+	th := &rawTypeThreads{}
+	tr.r.Threads = th
+	tr.p.GoEntered = &nodebridge.TurnEnteredFacts{Source: "bot-room", HasSource: true}
+	o := &nodebridge.TurnOutcome{MessageStorageID: "th--a", TotalUsage: usageJSON(100)}
+	captured := &nodebridge.TurnError{Name: "Error", Message: "bad request"}
+	resp, err := (localBridge{tr}).TurnFinish(context.Background(), nodebridge.TurnFinishRequest{Outcome: o, CapturedError: captured})
+	if err != nil || resp.EndState == "" {
+		t.Fatal(resp, err)
+	}
+	if len(resp.Completed) != 0 {
+		t.Fatalf("captured error must not emit generation_completed: %s", string(resp.Completed))
+	}
+	var gotFrame string
+	for _, s := range th.sent {
+		if s.typ == "generation_error" {
+			gotFrame = s.data
+		}
+	}
+	if gotFrame == "" {
+		t.Fatal("missing generation_error broadcast")
+	}
+	v, err := jsonx.Parse([]byte(gotFrame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, _ := jsonx.AsObject(v)
+	data, ok := jsonx.AsObject(top.Val("data"))
+	errText, _ := data.Val("error").(string)
+	if !ok || data == nil || data.Val("threadId") != "th" || !strings.Contains(errText, "bad request") {
+		t.Fatalf("generation_error data was not a JSON object: %s", gotFrame)
+	}
+}
+
+func TestWriteEndStateNodeLessFallsBackWhenBridgeDown(t *testing.T) {
+	db := routetest.DB(t, `CREATE TABLE chat_threads (id TEXT PRIMARY KEY, is_generating INTEGER, updated_at TEXT);`)
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, is_generating, updated_at) VALUES ('th', 1, '2026-01-01T00:00:00.000Z')`); err != nil {
+		t.Fatal(err)
+	}
+	tr := nodeLessTurn(t, db, t.TempDir())
+	th := &rawTypeThreads{
+		broadcastFn: func(string, any) error { return errors.New("upstream down") },
+	}
+	tr.r.Threads = th
+	resp := &nodebridge.TurnFinishResponse{
+		OK:        true,
+		EndState:  "local:tu",
+		Completed: json.RawMessage(`{"threadId":"th","assistantMessageId":"th--a"}`),
+	}
+	tr.writeEndState(resp)
+
+	var gen int
+	if err := db.QueryRow(`SELECT is_generating FROM chat_threads WHERE id = 'th'`).Scan(&gen); err != nil {
+		t.Fatal(err)
+	}
+	if gen != 0 {
+		t.Fatalf("is_generating = %d, want 0", gen)
+	}
+	var gotTypes []string
+	for _, s := range th.localSent {
+		gotTypes = append(gotTypes, s.typ)
+	}
+	if strings.Join(gotTypes, ",") != "generation_completed,thread_generating" {
+		t.Fatalf("local fallback broadcasts = %v, want generation_completed,thread_generating", gotTypes)
+	}
+}
