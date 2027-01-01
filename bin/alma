@@ -9105,6 +9105,16 @@ Without --squad: the squad of the project this folder is in.`;
             if (o.error) console.log(`It could not start: ${o.error}`);
         };
         const isOn = v => v === 'on' || v === 'true' || v === 'yes';
+        // A switch given bare (--autopilot) or with on/off after it: 'on' when
+        // bare, so the next word is never taken for its value.
+        const onOff = name => {
+            const i = rest.indexOf(name);
+            if (i < 0) return undefined;
+            const v = String(rest[i + 1] ?? '').toLowerCase();
+            const given = ['on', 'true', 'yes', 'off', 'false', 'no', 'none'].includes(v);
+            rest.splice(i, given ? 2 : 1);
+            return given ? v : 'on';
+        };
         // --sync-project off unlinks; a number, owner/number, owner/repo/number or a project URL links. --project-map
         // todo=Backlog,done=Shipped names the options columns stand for (off: the defaults again).
         const projectBody = (ref, field, map) => {
@@ -9204,10 +9214,8 @@ Without --squad: the squad of the project this folder is in.`;
                 }
                 out.verify = v;
             }
-            const apFlag = flag('--autopilot');
-            const apSwitch = apFlag !== undefined ? isOn(apFlag) : has('--autopilot');
-            const keepRev = flag('--keep-or-revert');
-            const keepRevSwitch = keepRev !== undefined ? isOn(keepRev) : has('--keep-or-revert');
+            const apFlag = onOff('--autopilot');
+            const keepRev = onOff('--keep-or-revert');
             const tracksN = flag('--tracks');
             const agentsList = flag('--agents');
             const evolve = has('--evolve');
@@ -9219,12 +9227,12 @@ Without --squad: the squad of the project this folder is in.`;
             const maxFails = flag('--max-fails');
             const rotateAccounts = has('--rotate-accounts');
             const notifyMode = flag('--notify');
-            const anyAp = apFlag !== undefined || apSwitch || keepRev !== undefined || keepRevSwitch || tracksN !== undefined || agentsList !== undefined || syncMode !== undefined || maxTime !== undefined || maxAttempts !== undefined || attemptTimeout !== undefined || maxCost !== undefined || maxFails !== undefined || rotateAccounts || notifyMode !== undefined;
-            if (apFlag === 'off' || apFlag === 'false' || apFlag === 'none') {
+            const anyAp = apFlag !== undefined || keepRev !== undefined || tracksN !== undefined || agentsList !== undefined || syncMode !== undefined || maxTime !== undefined || maxAttempts !== undefined || attemptTimeout !== undefined || maxCost !== undefined || maxFails !== undefined || rotateAccounts || notifyMode !== undefined;
+            if (apFlag !== undefined && !isOn(apFlag)) {
                 out.autopilot = { enabled: false };
             } else if (anyAp) {
                 const pol = { enabled: true };
-                if (keepRev !== undefined || keepRevSwitch) pol.keepOrRevert = keepRev !== undefined ? isOn(keepRev) : true;
+                if (keepRev !== undefined) pol.keepOrRevert = isOn(keepRev);
                 if (syncMode) pol.syncMode = syncMode;
                 if (maxTime !== undefined) pol.maxWallMinutes = Number(maxTime);
                 if (maxAttempts !== undefined) pol.maxAttempts = Number(maxAttempts);
@@ -9518,9 +9526,9 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'set') {
             const name = flag('--name');
             const parallel = flag('--parallel');
-            const follow = flag('--follow');
-            const worktrees = flag('--worktrees');
-            const project = flag('--project');
+            const follow = onOff('--follow');
+            const worktrees = onOff('--worktrees');
+            const project = onOff('--project');
             const pause = flag('--pause');
             const issues = flag('--issues');
             const issueLabel = flag('--issue-label');
